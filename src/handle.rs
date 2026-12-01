@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, TcpStream},
+    sync::watch,
+    task::JoinSet,
     time::{Instant, interval},
 };
 use tracing::{debug, error, info, instrument, warn};
@@ -164,10 +166,63 @@ async fn rollback_rejected_inbound_claim(
         .await;
 }
 
+/// Lifecycle of the inbound accept loop and the setup tasks it owns.
+///
+/// Phases only advance. `Draining` stops accepting but leaves accepted
+/// connections running so the registry's orderly close can finish them;
+/// `Closing` cancels and joins whatever is still owned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ServerPhase {
+    Accepting,
+    Draining,
+    Closing,
+}
+
+/// Shared control block between a `GossipRegistryHandle` and its accept loop.
+struct ServerControl {
+    phase: watch::Sender<ServerPhase>,
+    /// Accepted-connection tasks currently owned by the accept loop
+    /// (running or finished-but-unreaped).
+    #[cfg_attr(not(test), allow(dead_code))]
+    tracked_setup_tasks: std::sync::atomic::AtomicUsize,
+}
+
+impl ServerControl {
+    fn new() -> (Arc<Self>, watch::Receiver<ServerPhase>) {
+        let (phase, rx) = watch::channel(ServerPhase::Accepting);
+        (
+            Arc::new(Self {
+                phase,
+                tracked_setup_tasks: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            rx,
+        )
+    }
+
+    fn set_tracked(&self, tasks: usize) {
+        self.tracked_setup_tasks
+            .store(tasks, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Advance (never rewind) the phase. Nonblocking; safe from `Drop`-adjacent
+    /// and synchronous contexts, and valid even if the accept loop has exited.
+    fn advance(&self, to: ServerPhase) {
+        self.phase.send_if_modified(|phase| {
+            if *phase < to {
+                *phase = to;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
 /// Main API for the gossip registry with vector clocks and separated locks
 pub struct GossipRegistryHandle<T = crate::BuilderTlsBootstrap> {
     pub registry: Arc<GossipRegistry>,
     _server_handle: Option<tokio::task::JoinHandle<()>>,
+    _server_control: Arc<ServerControl>,
     _timer_handle: Option<tokio::task::JoinHandle<()>>,
     _monitor_handle: Option<tokio::task::JoinHandle<()>>,
     _marker: PhantomData<fn() -> T>,
@@ -190,6 +245,10 @@ impl<T> Drop for GossipRegistryHandle<T> {
         // even when the caller never awaits `shutdown()`. Aborting the accept/
         // timer/monitor tasks alone leaves those strong refs installed.
         self.registry.begin_drop_retirement();
+        // Aborting the accept loop drops the `JoinSet` that owns every accepted
+        // connection task, which aborts them. Nothing here blocks; deterministic
+        // joining is reserved for `shutdown_and_wait`.
+        self._server_control.advance(ServerPhase::Closing);
         if let Some(handle) = self._server_handle.take() {
             handle.abort();
         }
@@ -203,6 +262,14 @@ impl<T> Drop for GossipRegistryHandle<T> {
 }
 
 impl<T> GossipRegistryHandle<T> {
+    /// Accepted-connection tasks still owned by the accept loop.
+    #[cfg(test)]
+    fn tracked_setup_tasks(&self) -> usize {
+        self._server_control
+            .tracked_setup_tasks
+            .load(Ordering::Relaxed)
+    }
+
     /// Create and start a new gossip registry using a compile-time transport stack.
     pub async fn new_with_transport_stack(
         bind_addr: SocketAddr,
@@ -212,6 +279,33 @@ impl<T> GossipRegistryHandle<T> {
     ) -> Result<Self>
     where
         T: RegistryTransportBootstrap,
+    {
+        Self::start_with_connection_setup(
+            bind_addr,
+            secret_key,
+            config,
+            transport_stack,
+            handle_connection,
+        )
+        .await
+    }
+
+    /// Shared startup path. `connection_setup` is the per-accepted-connection
+    /// task body; production passes [`handle_connection`], tests inject a
+    /// parked/instrumented future to observe task ownership.
+    async fn start_with_connection_setup<S, Fut>(
+        bind_addr: SocketAddr,
+        secret_key: crate::SecretKey,
+        config: Option<GossipConfig>,
+        transport_stack: T,
+        connection_setup: S,
+    ) -> Result<Self>
+    where
+        T: RegistryTransportBootstrap,
+        S: Fn(TcpStream, SocketAddr, Arc<GossipRegistry>, tokio::sync::OwnedSemaphorePermit) -> Fut
+            + Send
+            + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         let mut config = config.unwrap_or_default();
         if let Some(policy) = transport_stack.connection_recovery_policy() {
@@ -281,8 +375,18 @@ impl<T> GossipRegistryHandle<T> {
 
         // Start the server with the selected wire transport
         let server_registry = registry.clone();
+        let (server_control, server_phase) = ServerControl::new();
+        let accept_control = Arc::clone(&server_control);
         let server_handle = tokio::spawn(async move {
-            if let Err(err) = start_gossip_server_with_listener(server_registry, listener).await {
+            if let Err(err) = start_gossip_server_with_listener(
+                server_registry,
+                listener,
+                connection_setup,
+                accept_control,
+                server_phase,
+            )
+            .await
+            {
                 error!(error = %err, "server error");
             }
         });
@@ -308,6 +412,7 @@ impl<T> GossipRegistryHandle<T> {
         Ok(Self {
             registry,
             _server_handle: Some(server_handle),
+            _server_control: server_control,
             _timer_handle: Some(timer_handle),
             _monitor_handle: monitor_handle,
             _marker: PhantomData,
@@ -651,10 +756,11 @@ impl<T> GossipRegistryHandle<T> {
             .shutdown
             .store(true, std::sync::atomic::Ordering::Release);
 
+        // Stop accepting; accepted connections stay owned by the accept loop so
+        // the orderly close below can finish them.
+        self._server_control.advance(ServerPhase::Draining);
+
         // Cancel background tasks.
-        if let Some(handle) = self._server_handle.as_ref() {
-            handle.abort();
-        }
         if let Some(handle) = self._timer_handle.as_ref() {
             handle.abort();
         }
@@ -664,6 +770,11 @@ impl<T> GossipRegistryHandle<T> {
 
         // Now do full cleanup (closes connections, clears state).
         self.registry.shutdown().await;
+
+        // Hand the remaining accepted-connection tasks to the accept loop to
+        // cancel and join. This does not wait for it (`&self` cannot join the
+        // server task); `shutdown_and_wait` is the deterministic form.
+        self._server_control.advance(ServerPhase::Closing);
     }
 
     /// Shutdown and wait for owned task handles to observe cancellation.
@@ -673,11 +784,10 @@ impl<T> GossipRegistryHandle<T> {
         // during registry cleanup (and to make Ctrl+C return promptly).
         self.registry.shutdown.store(true, Ordering::Release);
 
-        if let Some(handle) = self._server_handle.take() {
-            handle.abort();
-            // Don't risk hanging shutdown on a task stuck in a non-cancellation-safe await.
-            let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
-        }
+        // Stop accepting. Accepted-connection tasks remain owned by the accept
+        // loop so the registry's orderly close below can finish them.
+        self._server_control.advance(ServerPhase::Draining);
+
         if let Some(handle) = self._timer_handle.take() {
             handle.abort();
             let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
@@ -689,6 +799,20 @@ impl<T> GossipRegistryHandle<T> {
 
         // Final cleanup after all background tasks are canceled.
         self.registry.shutdown().await;
+
+        // Cancel and join every accepted-connection task still owned by the
+        // accept loop. This is awaited without a timeout: an aborted task ends
+        // at its next await point, and returning earlier would report success
+        // while a setup task (and the stream and handshake permit it owns) is
+        // still alive.
+        self._server_control.advance(ServerPhase::Closing);
+        if let Some(handle) = self._server_handle.take() {
+            if let Err(err) = handle.await
+                && err.is_panic()
+            {
+                error!(error = %err, "gossip accept loop panicked");
+            }
+        }
     }
 
     /// Drop the bootstrap type parameter marker.
@@ -706,6 +830,7 @@ impl<T> GossipRegistryHandle<T> {
             GossipRegistryHandle {
                 registry: std::ptr::read(&this.registry),
                 _server_handle: std::ptr::read(&this._server_handle),
+                _server_control: std::ptr::read(&this._server_control),
                 _timer_handle: std::ptr::read(&this._timer_handle),
                 _monitor_handle: std::ptr::read(&this._monitor_handle),
                 _marker: PhantomData,
@@ -1077,6 +1202,311 @@ mod tests {
             gossip_interval: Duration::from_millis(25),
             ask_window: 1024,
             ..Default::default()
+        }
+    }
+
+    /// B2b: accepted-connection setup tasks must have an owner that is joined
+    /// by `shutdown_and_wait`. The setup body is injected so the tests can park
+    /// it before publication and observe its destruction with a local probe
+    /// (never process-wide task totals).
+    mod setup_ownership {
+        use super::*;
+        use futures::future::BoxFuture;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::{mpsc, watch};
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Mode {
+            ParkAll,
+            /// The first accepted connection parks; later ones finish at once.
+            ParkFirst,
+        }
+
+        struct SetupProbe {
+            mode: Mode,
+            /// Futures created and not yet destroyed (includes the stream and
+            /// the handshake permit they own).
+            live: AtomicUsize,
+            /// Futures destroyed, by completion or by cancellation.
+            destroyed: AtomicUsize,
+            accepted: AtomicUsize,
+            entered_tx: mpsc::UnboundedSender<()>,
+            release_tx: watch::Sender<bool>,
+        }
+
+        struct Destroyed(Arc<SetupProbe>);
+
+        impl Drop for Destroyed {
+            fn drop(&mut self) {
+                self.0.live.fetch_sub(1, Ordering::SeqCst);
+                self.0.destroyed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        impl SetupProbe {
+            fn new(mode: Mode) -> (Arc<Self>, mpsc::UnboundedReceiver<()>) {
+                let (entered_tx, entered_rx) = mpsc::unbounded_channel();
+                let (release_tx, _) = watch::channel(false);
+                (
+                    Arc::new(Self {
+                        mode,
+                        live: AtomicUsize::new(0),
+                        destroyed: AtomicUsize::new(0),
+                        accepted: AtomicUsize::new(0),
+                        entered_tx,
+                        release_tx,
+                    }),
+                    entered_rx,
+                )
+            }
+
+            fn live(&self) -> usize {
+                self.live.load(Ordering::SeqCst)
+            }
+
+            fn destroyed(&self) -> usize {
+                self.destroyed.load(Ordering::SeqCst)
+            }
+
+            fn setup(
+                self: &Arc<Self>,
+            ) -> impl Fn(
+                TcpStream,
+                SocketAddr,
+                Arc<GossipRegistry>,
+                tokio::sync::OwnedSemaphorePermit,
+            ) -> BoxFuture<'static, ()>
+            + Send
+            + 'static {
+                let probe = Arc::clone(self);
+                move |stream, _peer, _registry, permit| {
+                    // Counted at creation so a future aborted before its first
+                    // poll is still accounted for when it is destroyed.
+                    probe.live.fetch_add(1, Ordering::SeqCst);
+                    let guard = Destroyed(Arc::clone(&probe));
+                    let probe = Arc::clone(&probe);
+                    Box::pin(async move {
+                        let _guard = guard;
+                        let _stream = stream;
+                        let _permit = permit;
+                        let nth = probe.accepted.fetch_add(1, Ordering::SeqCst);
+                        let _ = probe.entered_tx.send(());
+                        let park = match probe.mode {
+                            Mode::ParkAll => true,
+                            Mode::ParkFirst => nth == 0,
+                        };
+                        if park {
+                            // Parked before publication: only cancellation or
+                            // the explicit release ends this future.
+                            let mut rx = probe.release_tx.subscribe();
+                            let _ = rx.wait_for(|released| *released).await;
+                        }
+                    })
+                }
+            }
+        }
+
+        async fn start(
+            seed: &str,
+            probe: &Arc<SetupProbe>,
+        ) -> crate::Result<GossipRegistryHandle<TestNoopBootstrap>> {
+            let keypair = crate::KeyPair::new_for_testing(seed);
+            GossipRegistryHandle::start_with_connection_setup(
+                "127.0.0.1:0".parse().unwrap(),
+                keypair.to_secret_key(),
+                Some(test_cfg()),
+                TestNoopBootstrap,
+                probe.setup(),
+            )
+            .await
+        }
+
+        async fn next_entry(entered: &mut mpsc::UnboundedReceiver<()>) {
+            tokio::time::timeout(Duration::from_secs(10), entered.recv())
+                .await
+                .expect("backstop: setup future never entered")
+                .expect("probe channel closed");
+        }
+
+        async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !cond() {
+                assert!(
+                    Instant::now() < deadline,
+                    "backstop: timed out waiting for {what}"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+
+        async fn assert_peer_closed(client: &mut TcpStream) {
+            let mut buf = [0u8; 1];
+            let read = tokio::time::timeout(Duration::from_secs(10), client.read(&mut buf))
+                .await
+                .expect("backstop: accepted socket was not closed");
+            assert!(
+                matches!(read, Ok(0) | Err(_)),
+                "the accepted socket must be closed once shutdown_and_wait returns"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn shutdown_and_wait_joins_parked_setup_task() -> crate::Result<()> {
+            let (probe, mut entered) = SetupProbe::new(Mode::ParkAll);
+            let handle = start("b2b-parked-join", &probe).await?;
+            let mut client = TcpStream::connect(handle.registry.bind_addr).await?;
+            next_entry(&mut entered).await;
+            assert_eq!(probe.live(), 1, "setup future must be parked and live");
+
+            // Shutdown is requested while the setup future is parked.
+            handle.shutdown_and_wait().await;
+
+            assert_eq!(
+                probe.live(),
+                0,
+                "shutdown_and_wait reported success while a setup task (and the stream and \
+                 handshake permit it owns) was still live"
+            );
+            assert_eq!(probe.destroyed(), 1);
+            assert_peer_closed(&mut client).await;
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn repeated_start_stop_leaves_no_live_setup_tasks() -> crate::Result<()> {
+            let (probe, mut entered) = SetupProbe::new(Mode::ParkAll);
+            for round in 1..=5usize {
+                let handle = start(&format!("b2b-repeat-{round}"), &probe).await?;
+                let mut client = TcpStream::connect(handle.registry.bind_addr).await?;
+                next_entry(&mut entered).await;
+                assert_eq!(probe.live(), 1);
+                handle.shutdown_and_wait().await;
+                assert_eq!(
+                    probe.live(),
+                    0,
+                    "round {round}: setup task outlived shutdown"
+                );
+                assert_eq!(probe.destroyed(), round);
+                assert_peer_closed(&mut client).await;
+            }
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn completed_setup_tasks_are_reaped_while_listener_runs() -> crate::Result<()> {
+            let (probe, mut entered) = SetupProbe::new(Mode::ParkFirst);
+            let handle = start("b2b-reap-running", &probe).await?;
+            let addr = handle.registry.bind_addr;
+
+            // One parked child stays owned; every later child completes.
+            let _parked = TcpStream::connect(addr).await?;
+            next_entry(&mut entered).await;
+            let mut finishing = Vec::new();
+            for _ in 0..24 {
+                finishing.push(TcpStream::connect(addr).await?);
+                next_entry(&mut entered).await;
+            }
+
+            wait_until("finished setup tasks to be reaped", || {
+                handle.tracked_setup_tasks() == 1
+            })
+            .await;
+            assert_eq!(probe.live(), 1, "only the parked child is still live");
+            assert_eq!(probe.destroyed(), 24);
+            assert!(
+                !*probe.release_tx.borrow(),
+                "the parked child was never released: it must still be owned, not reaped"
+            );
+
+            handle.shutdown_and_wait().await;
+            assert_eq!(probe.live(), 0);
+            assert_eq!(probe.destroyed(), 25);
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn early_error_setup_tasks_are_reaped_and_server_keeps_accepting() -> crate::Result<()>
+        {
+            // Production setup body: with no TLS configured `handle_connection`
+            // returns early (the early-error path) and releases stream + permit.
+            let keypair = crate::KeyPair::new_for_testing("b2b-early-error");
+            let mut config = test_cfg();
+            config.max_inflight_inbound_handshakes = 1;
+            let handle = GossipRegistryHandle::<TestNoopBootstrap>::new_with_transport_stack(
+                "127.0.0.1:0".parse().unwrap(),
+                keypair.to_secret_key(),
+                Some(config),
+                TestNoopBootstrap,
+            )
+            .await?;
+            let addr = handle.registry.bind_addr;
+            for _ in 0..8 {
+                let mut client = TcpStream::connect(addr).await?;
+                assert_peer_closed(&mut client).await;
+            }
+            wait_until("failed setup tasks to be reaped", || {
+                handle.tracked_setup_tasks() == 0
+            })
+            .await;
+            handle.shutdown_and_wait().await;
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn normal_completion_then_shutdown_has_nothing_left_to_join() -> crate::Result<()> {
+            let (probe, mut entered) = SetupProbe::new(Mode::ParkAll);
+            let handle = start("b2b-normal-completion", &probe).await?;
+            let _client = TcpStream::connect(handle.registry.bind_addr).await?;
+            next_entry(&mut entered).await;
+            // Normal completion: the setup future returns on its own.
+            probe.release_tx.send_replace(true);
+            wait_until("setup task to complete and be reaped", || {
+                probe.live() == 0 && handle.tracked_setup_tasks() == 0
+            })
+            .await;
+            assert_eq!(probe.destroyed(), 1);
+            handle.shutdown_and_wait().await;
+            assert_eq!(
+                probe.destroyed(),
+                1,
+                "completed task must not be cancelled again"
+            );
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn nonblocking_shutdown_hands_children_to_the_owner_to_cancel() -> crate::Result<()> {
+            let (probe, mut entered) = SetupProbe::new(Mode::ParkAll);
+            let handle = start("b2b-ref-shutdown", &probe).await?;
+            let mut client = TcpStream::connect(handle.registry.bind_addr).await?;
+            next_entry(&mut entered).await;
+
+            handle.shutdown().await;
+            wait_until("owner to cancel the parked setup task", || {
+                probe.live() == 0
+            })
+            .await;
+            assert_peer_closed(&mut client).await;
+            handle.shutdown_and_wait().await;
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn owner_drop_aborts_parked_setup_tasks_without_blocking() -> crate::Result<()> {
+            let (probe, mut entered) = SetupProbe::new(Mode::ParkAll);
+            let handle = start("b2b-owner-drop", &probe).await?;
+            let mut client = TcpStream::connect(handle.registry.bind_addr).await?;
+            next_entry(&mut entered).await;
+
+            // Synchronous drop: returns immediately, cancellation lands later.
+            drop(handle);
+            wait_until("dropped owner to cancel the parked setup task", || {
+                probe.live() == 0
+            })
+            .await;
+            assert_eq!(probe.destroyed(), 1);
+            assert_peer_closed(&mut client).await;
+            Ok(())
         }
     }
 
@@ -3440,11 +3870,20 @@ pub(crate) fn bind_with_reuseaddr(
 }
 
 /// Start the gossip registry server with an existing listener
-#[instrument(skip(registry, listener))]
-async fn start_gossip_server_with_listener(
+#[instrument(skip(registry, listener, connection_setup, control, phase_rx))]
+async fn start_gossip_server_with_listener<S, Fut>(
     registry: Arc<GossipRegistry>,
     listener: TcpListener,
-) -> Result<()> {
+    connection_setup: S,
+    control: Arc<ServerControl>,
+    mut phase_rx: watch::Receiver<ServerPhase>,
+) -> Result<()>
+where
+    S: Fn(TcpStream, SocketAddr, Arc<GossipRegistry>, tokio::sync::OwnedSemaphorePermit) -> Fut
+        + Send
+        + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     let bind_addr = registry.bind_addr;
     info!(bind_addr = %bind_addr, "gossip server started");
 
@@ -3456,44 +3895,106 @@ async fn start_gossip_server_with_listener(
     let inbound_handshake_limit = registry.config.max_inflight_inbound_handshakes.max(1);
     let inbound_handshake_gate = Arc::new(tokio::sync::Semaphore::new(inbound_handshake_limit));
 
-    loop {
-        match listener.accept().await {
-            Ok((stream, peer_addr)) => {
-                // Admission control: reject (drop) the connection when the
-                // half-open handshake budget is exhausted rather than spawning an
-                // unbounded number of handshake tasks.
-                let permit = match inbound_handshake_gate.clone().try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        warn!(
-                            peer_addr = %peer_addr,
-                            limit = inbound_handshake_limit,
-                            "inbound handshake admission limit reached - dropping connection"
-                        );
-                        drop(stream);
-                        continue;
-                    }
+    // B2b: this loop is the single owner of every accepted-connection task.
+    // Finished tasks are reaped while the loop runs, so completed handles never
+    // accumulate; the rest are cancelled and joined on `Closing`. Dropping the
+    // loop (owner `Drop` aborts it) drops the set, which aborts the children
+    // without blocking.
+    let mut children: JoinSet<()> = JoinSet::new();
+    let mut phase = *phase_rx.borrow_and_update();
+
+    while phase == ServerPhase::Accepting {
+        tokio::select! {
+            biased;
+            changed = phase_rx.changed() => {
+                phase = match changed {
+                    Ok(()) => *phase_rx.borrow_and_update(),
+                    // The owner is gone: nothing can request a graceful close.
+                    Err(_) => ServerPhase::Closing,
                 };
+            }
+            Some(finished) = children.join_next(), if !children.is_empty() => {
+                note_setup_task_finished(finished);
+                control.set_tracked(children.len());
+            }
+            accepted = listener.accept() => match accepted {
+                Ok((stream, peer_addr)) => {
+                    // Admission control: reject (drop) the connection when the
+                    // half-open handshake budget is exhausted rather than
+                    // spawning an unbounded number of handshake tasks.
+                    let permit = match inbound_handshake_gate.clone().try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            warn!(
+                                peer_addr = %peer_addr,
+                                limit = inbound_handshake_limit,
+                                "inbound handshake admission limit reached - dropping connection"
+                            );
+                            drop(stream);
+                            continue;
+                        }
+                    };
 
-                info!(peer_addr = %peer_addr, "📥 ACCEPTED incoming connection");
-                // Set TCP_NODELAY for low-latency communication
-                let _ = stream.set_nodelay(true);
-                crate::net::apply_tcp_keepalive(&stream, &registry.config);
+                    info!(peer_addr = %peer_addr, "📥 ACCEPTED incoming connection");
+                    // Set TCP_NODELAY for low-latency communication
+                    let _ = stream.set_nodelay(true);
+                    crate::net::apply_tcp_keepalive(&stream, &registry.config);
 
-                let registry_clone = registry.clone();
-                tokio::spawn(async move {
                     // The permit is released inside the connection handler once
                     // the inbound peer is identified (after TLS accept, hello,
                     // and the first frame) — see R6 below — so an established,
                     // long-lived connection does not keep occupying a half-open
                     // handshake slot. Failed handshakes drop it on early return.
-                    handle_connection(stream, peer_addr, registry_clone, permit).await;
-                });
+                    children.spawn(connection_setup(
+                        stream,
+                        peer_addr,
+                        registry.clone(),
+                        permit,
+                    ));
+                    control.set_tracked(children.len());
+                }
+                Err(err) => {
+                    error!(error = %err, "failed to accept connection");
+                }
+            },
+        }
+    }
+
+    // Draining: stop accepting (closing the listening socket) but keep
+    // reaping, so accepted connections can finish during the registry's
+    // orderly close.
+    drop(listener);
+    while phase != ServerPhase::Closing {
+        tokio::select! {
+            biased;
+            changed = phase_rx.changed() => {
+                phase = match changed {
+                    Ok(()) => *phase_rx.borrow_and_update(),
+                    Err(_) => ServerPhase::Closing,
+                };
             }
-            Err(err) => {
-                error!(error = %err, "failed to accept connection");
+            Some(finished) = children.join_next(), if !children.is_empty() => {
+                note_setup_task_finished(finished);
+                control.set_tracked(children.len());
             }
         }
+    }
+
+    // Closing: cancel what is left and join it, so the task that awaits this
+    // loop observes every child (and the permit and stream it owns) destroyed.
+    children.abort_all();
+    while let Some(finished) = children.join_next().await {
+        note_setup_task_finished(finished);
+        control.set_tracked(children.len());
+    }
+    Ok(())
+}
+
+fn note_setup_task_finished(finished: std::result::Result<(), tokio::task::JoinError>) {
+    if let Err(err) = finished
+        && err.is_panic()
+    {
+        error!(error = %err, "inbound connection task panicked");
     }
 }
 
