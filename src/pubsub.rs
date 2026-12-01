@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -97,43 +96,21 @@ struct HotRouteEntry {
 
 struct SubscriberWorker<T> {
     sender: mpsc::Sender<T>,
-    abort: Option<tokio::task::AbortHandle>,
+    abort: tokio::task::AbortHandle,
 }
 
 impl<T> Drop for SubscriberWorker<T> {
     fn drop(&mut self) {
-        if let Some(abort) = &self.abort {
-            abort.abort();
-        }
+        self.abort.abort();
     }
 }
 
-fn spawn_pubsub_background<F>(runtime: Option<&tokio::runtime::Handle>, future: F)
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    if let Some(runtime) = runtime {
-        runtime.spawn(future);
-    } else if std::thread::Builder::new()
-        .name("icanact-pubsub-background".into())
-        .spawn(move || {
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                warn!("failed to create fallback pubsub background runtime");
-                return;
-            };
-            runtime.block_on(future);
-        })
-        .is_err()
-    {
-        warn!("failed to spawn fallback pubsub background worker");
-    }
-}
-
+/// Spawns the delivery worker on `runtime`, the single runtime captured at
+/// `RoutedPubSub::install`. Never selects the caller's runtime and never
+/// creates a fallback runtime or thread, so it is safe to call from any
+/// thread (including one with no tokio context).
 fn spawn_subscriber_worker<T, F>(
-    runtime: Option<&tokio::runtime::Handle>,
+    runtime: &tokio::runtime::Handle,
     deliver: F,
 ) -> Arc<SubscriberWorker<T>>
 where
@@ -153,32 +130,12 @@ where
 
     let (sender, receiver) = mpsc::channel(SUBSCRIBER_QUEUE_CAPACITY);
     let deliver = Arc::new(deliver);
-    let abort = if let Some(runtime) = runtime {
-        Some(runtime.spawn(drain(receiver, deliver)).abort_handle())
-    } else {
-        if std::thread::Builder::new()
-            .name("icanact-pubsub-delivery".into())
-            .spawn(move || {
-                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    warn!("failed to create fallback pubsub delivery runtime");
-                    return;
-                };
-                runtime.block_on(drain(receiver, deliver));
-            })
-            .is_err()
-        {
-            warn!("failed to spawn fallback pubsub delivery worker");
-        }
-        None
-    };
+    let abort = runtime.spawn(drain(receiver, deliver)).abort_handle();
     Arc::new(SubscriberWorker { sender, abort })
 }
 
 impl SubscriberEntry {
-    fn new<F>(id: u64, runtime: Option<&tokio::runtime::Handle>, deliver: F) -> Self
+    fn new<F>(id: u64, runtime: &tokio::runtime::Handle, deliver: F) -> Self
     where
         F: Fn(Bytes) + Send + Sync + 'static,
     {
@@ -193,7 +150,7 @@ impl SubscriberEntry {
 }
 
 impl BorrowedSubscriberEntry {
-    fn new<F>(id: u64, runtime: Option<&tokio::runtime::Handle>, deliver: F) -> Self
+    fn new<F>(id: u64, runtime: &tokio::runtime::Handle, deliver: F) -> Self
     where
         F: Fn(&[u8]) + Send + Sync + 'static,
     {
@@ -204,7 +161,7 @@ impl BorrowedSubscriberEntry {
         Self { id, worker }
     }
 
-    fn new_with_metadata<F>(id: u64, runtime: Option<&tokio::runtime::Handle>, deliver: F) -> Self
+    fn new_with_metadata<F>(id: u64, runtime: &tokio::runtime::Handle, deliver: F) -> Self
     where
         F: Fn(&[u8], PubSubFrameMetadata) + Send + Sync + 'static,
     {
@@ -224,7 +181,7 @@ impl BorrowedSubscriberEntry {
 }
 
 impl TypeSubscriberEntry {
-    fn new<F>(id: u64, runtime: Option<&tokio::runtime::Handle>, deliver: F) -> Self
+    fn new<F>(id: u64, runtime: &tokio::runtime::Handle, deliver: F) -> Self
     where
         F: Fn(u64, Bytes) + Send + Sync + 'static,
     {
@@ -446,7 +403,61 @@ struct InterestState {
     /// register/unregister calls for the same topic — there is only ever
     /// one registry call for a topic in flight at a time, and the last one
     /// dispatched is always for the most recent generation.
-    dispatch_in_flight: HashSet<TopicKey>,
+    dispatch_in_flight: HashMap<TopicKey, u64>,
+    /// Source of unique per-claim tokens for `dispatch_in_flight`.
+    next_claim_token: u64,
+    #[cfg(test)]
+    dispatch_abort: HashMap<TopicKey, tokio::task::AbortHandle>,
+}
+
+/// Ownership of one topic's single-flight interest-update claim. The claim
+/// is identified by a unique token, and `Drop` releases the claim only if the
+/// token still matches. A cancelled update (aborted task, dropped future, or
+/// a runtime torn down before the task ever polled) therefore frees its own
+/// claim so the next transition can spawn a replacement, while a stale guard
+/// dropping late can never clear a newer update's claim.
+struct InterestClaim {
+    state: Arc<Mutex<InterestState>>,
+    topic_key: TopicKey,
+    token: u64,
+}
+
+impl InterestClaim {
+    /// Takes the claim for `topic_key` if no update currently holds it.
+    fn acquire(
+        state_arc: &Arc<Mutex<InterestState>>,
+        state: &mut InterestState,
+        topic_key: TopicKey,
+    ) -> Option<Self> {
+        if state.dispatch_in_flight.contains_key(&topic_key) {
+            return None;
+        }
+        let token = state.next_claim_token;
+        state.next_claim_token = token.wrapping_add(1);
+        state.dispatch_in_flight.insert(topic_key, token);
+        Some(Self {
+            state: Arc::clone(state_arc),
+            topic_key,
+            token,
+        })
+    }
+
+    /// Releases the claim on an already-locked state (convergence path).
+    fn release_locked(&self, state: &mut InterestState) {
+        if state.dispatch_in_flight.get(&self.topic_key) == Some(&self.token) {
+            state.dispatch_in_flight.remove(&self.topic_key);
+        }
+    }
+}
+
+impl Drop for InterestClaim {
+    fn drop(&mut self) {
+        let mut state = match self.state.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        self.release_locked(&mut state);
+    }
 }
 
 pub struct RoutedPubSub {
@@ -454,6 +465,10 @@ pub struct RoutedPubSub {
     /// can unsubscribe without keeping the engine alive. Always set: every
     /// constructor goes through `Arc::new_cyclic`.
     weak_self: Weak<RoutedPubSub>,
+    /// The single tokio runtime that owns all pubsub background work
+    /// (subscriber delivery workers, interest updates, the control plane).
+    /// Captured once at `install`; never re-derived from the caller.
+    runtime: tokio::runtime::Handle,
     registry: Arc<crate::registry::GossipRegistry>,
     client: crate::GossipClient,
     local_peer_id: PeerId,
@@ -536,9 +551,13 @@ impl RoutedPubSub {
             FAST_FRAME_POOL_BUFFERS,
             FAST_FRAME_POOL_BUFFER_CAPACITY,
         );
+        // The one runtime that owns this engine's background work. `install`
+        // is async, so a runtime context is guaranteed here.
+        let runtime = tokio::runtime::Handle::current();
         let msg_id_epoch = new_msg_id_epoch();
         let this = Arc::new_cyclic(|weak_self| Self {
             weak_self: Weak::clone(weak_self),
+            runtime: runtime.clone(),
             local_peer_id: registry.peer_id.clone(),
             client: crate::GossipClient::from_registry(Arc::clone(&registry)),
             registry,
@@ -617,8 +636,7 @@ impl RoutedPubSub {
         let mut next = (*self.subscribers.load_full()).clone();
         subscriber_rmw_window_hook();
         let mut topic_subs = next.get(&key).map(|subs| subs.to_vec()).unwrap_or_default();
-        let runtime = tokio::runtime::Handle::try_current().ok();
-        topic_subs.push(SubscriberEntry::new(id, runtime.as_ref(), deliver));
+        topic_subs.push(SubscriberEntry::new(id, &self.runtime, deliver));
         next.insert(key, Arc::from(topic_subs.into_boxed_slice()));
         self.subscribers.store(Arc::new(next));
         drop(write_guard);
@@ -644,8 +662,7 @@ impl RoutedPubSub {
         let mut next = (*self.borrowed_subscribers.load_full()).clone();
         subscriber_rmw_window_hook();
         let mut topic_subs = next.get(&key).map(|subs| subs.to_vec()).unwrap_or_default();
-        let runtime = tokio::runtime::Handle::try_current().ok();
-        let entry = BorrowedSubscriberEntry::new(id, runtime.as_ref(), deliver);
+        let entry = BorrowedSubscriberEntry::new(id, &self.runtime, deliver);
         topic_subs.push(entry);
         self.refresh_hot_borrowed_subscriber(key, &topic_subs);
         next.insert(key, Arc::from(topic_subs.into_boxed_slice()));
@@ -673,8 +690,7 @@ impl RoutedPubSub {
         let mut next = (*self.borrowed_subscribers.load_full()).clone();
         subscriber_rmw_window_hook();
         let mut topic_subs = next.get(&key).map(|subs| subs.to_vec()).unwrap_or_default();
-        let runtime = tokio::runtime::Handle::try_current().ok();
-        let entry = BorrowedSubscriberEntry::new_with_metadata(id, runtime.as_ref(), deliver);
+        let entry = BorrowedSubscriberEntry::new_with_metadata(id, &self.runtime, deliver);
         topic_subs.push(entry);
         self.refresh_hot_borrowed_subscriber(key, &topic_subs);
         next.insert(key, Arc::from(topic_subs.into_boxed_slice()));
@@ -703,8 +719,7 @@ impl RoutedPubSub {
             .get(&type_hash)
             .map(|subs| subs.to_vec())
             .unwrap_or_default();
-        let runtime = tokio::runtime::Handle::try_current().ok();
-        subs.push(TypeSubscriberEntry::new(id, runtime.as_ref(), deliver));
+        subs.push(TypeSubscriberEntry::new(id, &self.runtime, deliver));
         next.insert(type_hash, Arc::from(subs.into_boxed_slice()));
         self.type_subscribers.store(Arc::new(next));
         self.make_handle(SubscriptionKind::Type { type_hash }, id)
@@ -1466,7 +1481,7 @@ impl RoutedPubSub {
     }
 
     fn note_interest(&self, topic_key: u64, present: bool) {
-        let should_spawn = {
+        let claim = {
             let mut state = match self.interest_state.lock() {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
@@ -1503,17 +1518,56 @@ impl RoutedPubSub {
             // so it will pick up this transition itself. This is what
             // makes the last dispatched registry call always correspond
             // to the most recent desired state (R6a fix).
-            is_transition && state.dispatch_in_flight.insert(topic_key)
+            if is_transition {
+                InterestClaim::acquire(&self.interest_state, &mut state, topic_key)
+            } else {
+                None
+            }
         };
 
-        if should_spawn {
+        if let Some(claim) = claim {
             let registry = Arc::clone(&self.registry);
             let peer = self.local_peer_id.clone();
             let interest_state = Arc::clone(&self.interest_state);
-            let runtime = tokio::runtime::Handle::try_current().ok();
-            spawn_pubsub_background(runtime.as_ref(), async move {
-                Self::drive_interest_dispatch(interest_state, registry, peer, topic_key).await;
-            });
+            // Always the runtime captured at `install`: never the caller's.
+            // The claim moves into the task so that it is released if the
+            // task is cancelled or dropped without ever running.
+            let _abort = self
+                .runtime
+                .spawn(async move {
+                    Self::drive_interest_dispatch(interest_state, registry, peer, topic_key, claim)
+                        .await;
+                })
+                .abort_handle();
+            #[cfg(test)]
+            {
+                let mut state = match self.interest_state.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                state.dispatch_abort.insert(topic_key, _abort);
+            }
+        }
+    }
+
+    /// Test-only: cancels the in-flight interest-dispatch task for `topic_key`
+    /// (as a dropped future / aborted task would be). Returns whether a task
+    /// was found.
+    #[cfg(test)]
+    fn abort_interest_dispatch_for_test(&self, topic_key: u64) -> bool {
+        let abort = {
+            let mut state = match self.interest_state.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            state.dispatch_abort.remove(&topic_key)
+        };
+        match abort {
+            Some(abort) => {
+                abort.abort();
+                true
+            }
+            None => false,
         }
     }
 
@@ -1540,6 +1594,7 @@ impl RoutedPubSub {
         registry: Arc<crate::registry::GossipRegistry>,
         peer: PeerId,
         topic_key: u64,
+        claim: InterestClaim,
     ) {
         loop {
             let (want_present, generation) = {
@@ -1602,7 +1657,7 @@ impl RoutedPubSub {
             if current_generation == generation {
                 // Converged: nothing changed while we were awaiting the
                 // registry call. Release single-flight ownership.
-                state.dispatch_in_flight.remove(&topic_key);
+                claim.release_locked(&mut state);
                 if !want_present {
                     // The last dispatched (and now converged) state is
                     // "absent" — fold the generation bookkeeping's
@@ -1624,7 +1679,7 @@ impl RoutedPubSub {
         let connection_pool = Arc::clone(&this.registry.connection_pool);
         let provider_revision_signal = Arc::clone(&this.route_provider_revision);
         let provider_changed = Arc::clone(&this.route_provider_change_notify);
-        tokio::spawn(async move {
+        this.runtime.spawn(async move {
             let Some(initial) = weak.upgrade() else {
                 return;
             };
@@ -2142,6 +2197,20 @@ fn parse_interest_name(name: &str) -> Option<(u64, PeerId)> {
 mod tests {
     use super::*;
     use bytes::Buf;
+    use std::future::Future;
+
+    /// Runtime standing in for the install runtime when a synchronous test
+    /// builds a `RoutedPubSub` without a tokio context.
+    fn shared_test_runtime() -> &'static tokio::runtime::Runtime {
+        static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+        })
+    }
 
     fn test_pubsub(registry_peer_seed: &str) -> Arc<RoutedPubSub> {
         crate::typed::prewarm_pooled_byte_buffers(
@@ -2155,8 +2224,11 @@ mod tests {
             config,
         ));
         let msg_id_epoch = new_msg_id_epoch();
+        let runtime = tokio::runtime::Handle::try_current()
+            .unwrap_or_else(|_| shared_test_runtime().handle().clone());
         Arc::new_cyclic(|weak_self| RoutedPubSub {
             weak_self: Weak::clone(weak_self),
+            runtime,
             local_peer_id: registry.peer_id.clone(),
             client: crate::GossipClient::from_registry(Arc::clone(&registry)),
             registry,
@@ -2195,14 +2267,7 @@ mod tests {
         let mut next = (*pubsub.subscribers.load_full()).clone();
         next.insert(
             (topic, type_hash),
-            Arc::from(
-                vec![SubscriberEntry::new(
-                    1,
-                    tokio::runtime::Handle::try_current().ok().as_ref(),
-                    deliver,
-                )]
-                .into_boxed_slice(),
-            ),
+            Arc::from(vec![SubscriberEntry::new(1, &pubsub.runtime, deliver)].into_boxed_slice()),
         );
         pubsub.subscribers.store(Arc::new(next));
     }
@@ -2295,7 +2360,7 @@ mod tests {
             Arc::from(
                 vec![TypeSubscriberEntry::new(
                     2,
-                    tokio::runtime::Handle::try_current().ok().as_ref(),
+                    &pubsub.runtime,
                     move |_topic, bytes| {
                         type_tx.lock().unwrap().send(bytes).unwrap();
                     },
@@ -3153,36 +3218,6 @@ mod tests {
     }
 
     #[test]
-    fn subscriptions_created_outside_tokio_use_fallback_worker() {
-        let pubsub = test_pubsub("pubsub-no-runtime");
-        let topic = topic_key("no-runtime");
-        let type_hash = 204;
-        let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let delivered_for_subscriber = Arc::clone(&delivered);
-        let _subscription = pubsub.subscribe_bytes(topic, type_hash, move |_| {
-            delivered_for_subscriber.store(true, Ordering::Release);
-        });
-
-        pubsub
-            .publish_bytes(
-                topic,
-                type_hash,
-                Bytes::from_static(b"fallback"),
-                PubSubScope::LocalOnly,
-                PubSubDeliveryPolicy::default(),
-            )
-            .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        while !delivered.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(
-            delivered.load(Ordering::Acquire),
-            "fallback subscriber worker should deliver without a Tokio runtime"
-        );
-    }
-
-    #[test]
     fn interest_name_round_trips() {
         let peer = crate::KeyPair::new_for_testing("pubsub-interest").peer_id();
         let topic = topic_key("orders");
@@ -3668,6 +3703,292 @@ mod tests {
             final_len, baseline_len,
             "generations map must return to its baseline size once every churned \
              topic has 0 local subscribers again, not grow by {CHURN_TOPICS} entries"
+        );
+    }
+
+    // --- R2/R3: one runtime owns pubsub work -------------------------------
+
+    fn named_runtime(name: &str) -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name(name)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn registry_for(seed: &str) -> Arc<crate::registry::GossipRegistry> {
+        let mut config = crate::GossipConfig::default();
+        config.key_pair = Some(crate::KeyPair::new_for_testing(seed));
+        Arc::new(crate::registry::GossipRegistry::<()>::new(
+            "127.0.0.1:0".parse().unwrap(),
+            config,
+        ))
+    }
+
+    /// Blocks (from a thread with no runtime context) until the interest actor
+    /// for `name` reaches the wanted presence, polling on `handle`.
+    fn wait_for_interest(
+        handle: &tokio::runtime::Handle,
+        pubsub: &RoutedPubSub,
+        name: &str,
+        present: bool,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let found = handle
+                .block_on(pubsub.registry.lookup_actor(name))
+                .is_some();
+            if found == present {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn thread_name_sender() -> (
+        impl Fn(Bytes) + Send + Sync + 'static,
+        std::sync::mpsc::Receiver<Option<String>>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+        let tx = Mutex::new(tx);
+        (
+            move |_bytes: Bytes| {
+                let name = std::thread::current().name().map(str::to_owned);
+                let _ = tx.lock().unwrap().send(name);
+            },
+            rx,
+        )
+    }
+
+    /// Installed on runtime A, subscribed from runtime B, B destroyed: the
+    /// subscriber worker and the interest update must still run on A.
+    #[test]
+    fn install_runtime_owns_delivery_and_interest_after_caller_runtime_is_destroyed() {
+        let rt_a = named_runtime("rt-a");
+        let rt_b = named_runtime("rt-b");
+        let pubsub = rt_a.block_on(RoutedPubSub::install(registry_for("pubsub-owner-a")));
+        let topic = topic_key("runtime-owner-topic");
+        let type_hash = 501;
+        let name = interest_name(topic, &pubsub.local_peer_id);
+
+        let _hook_guard = crate::test_helpers::PubsubInterestDispatchHookGuard::exclusive();
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        {
+            let reached = Arc::clone(&reached);
+            let release = Arc::clone(&release);
+            crate::test_helpers::install_pubsub_interest_dispatch_hook(Arc::new(
+                move |dispatch_topic, present| {
+                    let reached = Arc::clone(&reached);
+                    let release = Arc::clone(&release);
+                    Box::pin(async move {
+                        if dispatch_topic == topic && present {
+                            reached.notify_one();
+                            release.notified().await;
+                        }
+                    }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+                },
+            ));
+        }
+
+        let (deliver, delivered_rx) = thread_name_sender();
+        let subscription =
+            rt_b.block_on(async { pubsub.subscribe_bytes(topic, type_hash, deliver) });
+
+        // The interest update is parked mid-flight when B goes away.
+        rt_a.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), reached.notified())
+                .await
+                .expect("interest dispatch must start")
+        });
+        rt_b.shutdown_timeout(Duration::from_secs(2));
+        release.notify_one();
+
+        assert!(
+            wait_for_interest(rt_a.handle(), &pubsub, &name, true),
+            "interest must still be advertised after the subscribing runtime is destroyed"
+        );
+
+        pubsub
+            .publish_bytes(
+                topic,
+                type_hash,
+                Bytes::from_static(b"after-b"),
+                PubSubScope::LocalOnly,
+                PubSubDeliveryPolicy::default(),
+            )
+            .unwrap();
+        let thread = delivered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("delivery must still happen after the subscribing runtime is destroyed");
+        assert!(
+            thread.as_deref().is_some_and(|n| n.starts_with("rt-a")),
+            "delivery must run on the install runtime, ran on {thread:?}"
+        );
+        drop(subscription);
+        assert!(
+            wait_for_interest(rt_a.handle(), &pubsub, &name, false),
+            "unsubscribe must withdraw interest on the install runtime"
+        );
+    }
+
+    /// Calls from a plain OS thread (no tokio context) must work, must not
+    /// panic, and must not create a runtime of their own.
+    #[test]
+    fn subscribe_publish_unsubscribe_from_plain_os_thread_use_install_runtime() {
+        let rt_a = named_runtime("rt-a");
+        let pubsub = rt_a.block_on(RoutedPubSub::install(registry_for("pubsub-owner-thread")));
+        let topic = topic_key("plain-thread-topic");
+        let type_hash = 502;
+        let name = interest_name(topic, &pubsub.local_peer_id);
+        let handle = rt_a.handle().clone();
+
+        let worker = {
+            let pubsub = Arc::clone(&pubsub);
+            let name = name.clone();
+            std::thread::Builder::new()
+                .name("plain-os-thread".into())
+                .spawn(move || {
+                    assert!(
+                        tokio::runtime::Handle::try_current().is_err(),
+                        "precondition: no runtime context on this thread"
+                    );
+                    let (deliver, rx) = thread_name_sender();
+                    let sub = pubsub.subscribe_bytes(topic, type_hash, deliver);
+                    assert!(wait_for_interest(&handle, &pubsub, &name, true));
+                    pubsub
+                        .publish_bytes(
+                            topic,
+                            type_hash,
+                            Bytes::from_static(b"plain"),
+                            PubSubScope::LocalOnly,
+                            PubSubDeliveryPolicy::default(),
+                        )
+                        .unwrap();
+                    let thread = rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("delivery from a plain-thread subscription");
+                    assert!(pubsub.unsubscribe(sub));
+                    assert!(wait_for_interest(&handle, &pubsub, &name, false));
+                    thread
+                })
+                .unwrap()
+        };
+        let thread = worker.join().expect("plain OS thread calls must not panic");
+        assert!(
+            thread.as_deref().is_some_and(|n| n.starts_with("rt-a")),
+            "delivery must run on the install runtime (no fallback runtime), ran on {thread:?}"
+        );
+    }
+
+    /// A cancelled in-flight interest update must not leave a stale claim that
+    /// blocks its replacement from converging.
+    #[tokio::test]
+    async fn cancelled_interest_update_does_not_block_replacement() {
+        let pubsub = test_pubsub("pubsub-interest-cancel");
+        let topic = topic_key("interest-cancel-topic");
+        let name = interest_name(topic, &pubsub.local_peer_id);
+        let _hook_guard = crate::test_helpers::PubsubInterestDispatchHookGuard::exclusive();
+
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let first = Arc::new(AtomicBool::new(true));
+        {
+            let reached = Arc::clone(&reached);
+            crate::test_helpers::install_pubsub_interest_dispatch_hook(Arc::new(
+                move |dispatch_topic, _present| {
+                    let reached = Arc::clone(&reached);
+                    let first = Arc::clone(&first);
+                    Box::pin(async move {
+                        if dispatch_topic == topic && first.swap(false, Ordering::AcqRel) {
+                            reached.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                    }) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+                },
+            ));
+        }
+
+        pubsub.note_interest(topic, true);
+        tokio::time::timeout(Duration::from_secs(5), reached.notified())
+            .await
+            .expect("first interest dispatch must start");
+        assert!(pubsub.abort_interest_dispatch_for_test(topic));
+        // Let the cancellation (and any guard drop) land.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Replacement transitions: withdraw then re-add. The final desired
+        // state is "present".
+        pubsub.note_interest(topic, false);
+        pubsub.note_interest(topic, true);
+        assert!(
+            poll_until(
+                || async { pubsub.registry.lookup_actor(&name).await.is_some() },
+                Duration::from_secs(5),
+            )
+            .await,
+            "replacement update must converge to the advertised interest"
+        );
+        assert!(
+            poll_until(
+                || async {
+                    !pubsub
+                        .interest_state
+                        .lock()
+                        .unwrap()
+                        .dispatch_in_flight
+                        .contains_key(&topic)
+                },
+                Duration::from_secs(5),
+            )
+            .await,
+            "no claim may remain once the replacement converged"
+        );
+    }
+
+    /// A superseded guard must release only its own claim: once a newer update
+    /// holds the topic, dropping the older guard leaves the newer claim intact.
+    #[test]
+    fn stale_interest_claim_does_not_release_newer_claim() {
+        let state_arc = Arc::new(Mutex::new(InterestState::default()));
+        let topic = 77;
+        let older = {
+            let mut state = state_arc.lock().unwrap();
+            InterestClaim::acquire(&state_arc, &mut state, topic).expect("first claim")
+        };
+        {
+            let mut state = state_arc.lock().unwrap();
+            assert!(
+                InterestClaim::acquire(&state_arc, &mut state, topic).is_none(),
+                "a held claim must not be taken twice"
+            );
+            // The older update is superseded: its claim is replaced by a newer one.
+            state.dispatch_in_flight.remove(&topic);
+        }
+        let newer = {
+            let mut state = state_arc.lock().unwrap();
+            InterestClaim::acquire(&state_arc, &mut state, topic).expect("replacement claim")
+        };
+        drop(older);
+        assert!(
+            state_arc
+                .lock()
+                .unwrap()
+                .dispatch_in_flight
+                .contains_key(&topic),
+            "a stale guard must not clear the newer update's claim"
+        );
+        drop(newer);
+        assert!(
+            !state_arc
+                .lock()
+                .unwrap()
+                .dispatch_in_flight
+                .contains_key(&topic),
+            "the owning guard releases its own claim"
         );
     }
 }
