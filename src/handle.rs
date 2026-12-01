@@ -3747,11 +3747,18 @@ mod tests {
         }
 
         async fn start(seed: &str) -> GossipRegistryHandle<TestTlsBootstrap> {
+            start_with(seed, maintenance_cfg()).await
+        }
+
+        async fn start_with(
+            seed: &str,
+            cfg: GossipConfig,
+        ) -> GossipRegistryHandle<TestTlsBootstrap> {
             let keypair = crate::KeyPair::new_for_testing(seed);
             GossipRegistryHandle::new_with_transport_stack(
                 "127.0.0.1:0".parse().unwrap(),
                 keypair.to_secret_key(),
-                Some(maintenance_cfg()),
+                Some(cfg),
                 TestTlsBootstrap,
             )
             .await
@@ -4128,6 +4135,67 @@ mod tests {
                 weak_handler.upgrade().is_none(),
                 "shutdown must not retain the handler through a queued/in-flight callback"
             );
+        }
+
+        /// A sweep over more configured peers than the dial limit runs them in
+        /// waves: while every dial is held, at most `limit` are in flight, and
+        /// the rest start as earlier ones release.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn sweep_dial_fan_out_is_bounded_and_progresses_as_dials_release() {
+            const LIMIT: usize = 2;
+            const PEERS: usize = 5;
+            let handle = start_with(
+                "maint-dial-fanout",
+                GossipConfig {
+                    peer_sweep_dial_concurrency: LIMIT,
+                    ..maintenance_cfg()
+                },
+            )
+            .await;
+            // Let the timer's immediate first tick (an empty sweep) finish.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut stalled = Vec::new();
+            for i in 0..PEERS {
+                let peer = StalledPeer::bind().await;
+                let id = crate::KeyPair::new_for_testing(&format!("maint-fanout-{i}")).peer_id();
+                stalled.push((id, peer));
+            }
+            for (id, peer) in &stalled {
+                handle
+                    .registry
+                    .configure_peer(id.clone(), peer.addr)
+                    .await;
+            }
+
+            let dialed = |stalled: &[(crate::PeerId, StalledPeer)]| {
+                stalled.iter().filter(|(_, p)| p.accepted() > 0).count()
+            };
+            eventually("the first wave of dials to arrive", || {
+                dialed(&stalled) >= 1
+            })
+            .await;
+            // Dials are held for the supervisor's per-attempt budget (900ms).
+            // Sample the first ~600ms of the hold: never more than LIMIT.
+            let window = Instant::now();
+            let mut max_in_flight = 0;
+            while window.elapsed() < Duration::from_millis(600) {
+                max_in_flight = max_in_flight.max(dialed(&stalled));
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                max_in_flight <= LIMIT,
+                "at most {LIMIT} dials may be in flight; {max_in_flight} peers were dialed \
+                 while every dial was held"
+            );
+            assert!(max_in_flight >= 1);
+
+            // As the held dials release (budget expiry), later waves start.
+            eventually("every peer to be dialed in a later wave", || {
+                dialed(&stalled) == PEERS
+            })
+            .await;
+
+            handle.shutdown_and_wait().await;
         }
 
         /// Liveness handler whose callback ignores cancellation: it blocks the

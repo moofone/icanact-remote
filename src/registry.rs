@@ -6750,14 +6750,20 @@ impl<T: 'static> GossipRegistry<T> {
         let _gauge = SweepGauge::enter(&self.maintenance_stats);
         let peers = self.connection_pool.list_configured_peers();
         // One peer's held dial (bounded by the per-attempt budget below) must
-        // not delay another peer's step, so the peers are driven concurrently
-        // inside this single sweep. The sweep is still one owned unit of work:
-        // aborting it drops every per-peer future with it.
-        futures::future::join_all(
+        // not delay another peer's step, so peers are driven concurrently
+        // inside this single sweep -- but only `peer_sweep_dial_concurrency`
+        // at a time, so a large peer set cannot start N simultaneous TCP/TLS
+        // handshakes. The sweep is still one owned unit of work: aborting it
+        // drops every per-peer future with it.
+        use futures::StreamExt;
+        let limit = self.config.peer_sweep_dial_concurrency.max(1);
+        futures::stream::iter(
             peers
                 .into_iter()
                 .map(|(peer_id, addr)| self.supervise_configured_peer(peer_id, addr)),
         )
+        .buffer_unordered(limit)
+        .for_each(|()| std::future::ready(()))
         .await;
     }
 
