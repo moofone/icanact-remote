@@ -38436,7 +38436,7 @@ mod maintenance_queue_tests {
     }
 
     fn peer(i: usize) -> crate::PeerId {
-        crate::KeyPair::new_for_testing(&format!("cb-queue-peer-{i}")).peer_id()
+        crate::KeyPair::new_for_testing(format!("cb-queue-peer-{i}")).peer_id()
     }
 
     fn addr() -> SocketAddr {

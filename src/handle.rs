@@ -4274,7 +4274,7 @@ mod tests {
             let mut stalled = Vec::new();
             for i in 0..PEERS {
                 let peer = StalledPeer::bind().await;
-                let id = crate::KeyPair::new_for_testing(&format!("maint-fanout-{i}")).peer_id();
+                let id = crate::KeyPair::new_for_testing(format!("maint-fanout-{i}")).peer_id();
                 stalled.push((id, peer));
             }
             for (id, peer) in &stalled {
