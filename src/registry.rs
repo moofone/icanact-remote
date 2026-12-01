@@ -3071,13 +3071,23 @@ pub(crate) enum SweepSchedule {
     Retired,
 }
 
-/// The ONE owner of the peer-supervisor sweep.
+/// The single-flight owner of one kind of maintenance work (the peer sweep, and
+/// the gossip rounds).
 ///
-/// The maintenance timer does not await a sweep; it asks this slot to run one.
-/// The slot holds at most one sweep task: a tick that finds it still running
-/// schedules nothing (and is counted), so a slow dial can never multiply
-/// sweeps. Retirement is terminal: it aborts the sweep and refuses new ones,
+/// The maintenance timer does not await this work; it asks a slot to run it.
+/// The slot holds at most one task: a request that finds it still running
+/// schedules no second one (and is counted), so a slow dial can never multiply
+/// work. Retirement is terminal: it aborts the task and refuses new ones,
 /// atomically under the slot lock.
+///
+/// Two entry points:
+/// * [`Self::try_start`]: run-once work (the sweep). A request that finds the
+///   task running is dropped; the next tick starts a fresh one.
+/// * [`Self::request_run`]: work whose requests must not be lost (gossip). A
+///   request that finds the task running sets a `rerun` flag; the task runs
+///   one more round before it exits. The exit decision and the flag are both
+///   taken under the slot lock, so a request cannot slip between "no more
+///   work" and "task finished".
 pub(crate) struct SweepSlot {
     state: std::sync::Mutex<SweepSlotState>,
     stats: Arc<MaintenanceStats>,
@@ -3087,6 +3097,15 @@ pub(crate) struct SweepSlot {
 struct SweepSlotState {
     retired: bool,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// A `request_run` arrived while the task was running.
+    rerun: bool,
+    /// The task has decided to exit (no rerun pending) but may not have
+    /// finished yet; a request now must start a new task, not set `rerun`.
+    exiting: bool,
+    /// Tasks that decided to exit and were replaced before finishing. They
+    /// are a few instructions from done, but are kept so retirement still
+    /// owns (and can join) them rather than detaching them.
+    draining: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl SweepSlot {
@@ -3101,104 +3120,241 @@ impl SweepSlot {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Spawn `make()` into the slot unless a sweep is already running or the
-    /// slot is retired. `make` is only called when a sweep will really start.
+    /// Common admission check. `Ok(())` means the slot is idle and the caller
+    /// may install a new task; `Err` is the answer to give instead.
+    fn admit(
+        &self,
+        state: &mut SweepSlotState,
+        rerun_when_busy: bool,
+    ) -> std::result::Result<(), SweepSchedule> {
+        if state.retired {
+            return Err(SweepSchedule::Retired);
+        }
+        state.draining.retain(|task| !task.is_finished());
+        if let Some(task) = state.task.take() {
+            if !task.is_finished() {
+                if state.exiting {
+                    state.draining.push(task);
+                } else {
+                    state.task = Some(task);
+                    if rerun_when_busy {
+                        state.rerun = true;
+                    }
+                    self.stats
+                        .ticks_skipped_busy
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(SweepSchedule::Busy);
+                }
+            } else if let Some(Err(err)) = futures::FutureExt::now_or_never(task)
+                && err.is_panic()
+            {
+                // Finished: collect its result without blocking so a panicked
+                // task is reported instead of silently replaced.
+                error!(error = %err, "maintenance task panicked");
+            }
+        }
+        state.rerun = false;
+        state.exiting = false;
+        Ok(())
+    }
+
+    /// Spawn `make()` into the slot unless a task is already running or the
+    /// slot is retired. `make` is only called when a task will really start.
     pub(crate) fn try_start<Fut>(&self, make: impl FnOnce() -> Fut) -> SweepSchedule
     where
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         let mut state = self.lock();
-        if state.retired {
-            return SweepSchedule::Retired;
-        }
-        if let Some(task) = state.task.take() {
-            if !task.is_finished() {
-                state.task = Some(task);
-                self.stats
-                    .ticks_skipped_busy
-                    .fetch_add(1, Ordering::Relaxed);
-                return SweepSchedule::Busy;
-            }
-            // Finished: collect its result without blocking so a panicked
-            // sweep is reported instead of silently replaced.
-            if let Some(Err(err)) = futures::FutureExt::now_or_never(task)
-                && err.is_panic()
-            {
-                error!(error = %err, "peer supervisor sweep panicked");
-            }
+        if let Err(outcome) = self.admit(&mut state, false) {
+            return outcome;
         }
         state.task = Some(tokio::spawn(make()));
         SweepSchedule::Started
     }
 
-    /// Terminal: abort the running sweep (if any) and refuse new ones. Returns
-    /// the aborted task so an async caller can join it.
-    pub(crate) fn retire(&self) -> Option<tokio::task::JoinHandle<()>> {
+    /// Ask for one more run of `round`, without losing the request. If no task
+    /// is running one is spawned; if one is, a follow-up run is guaranteed
+    /// after it. Each run is one `round()` future; requests that arrive while
+    /// a run is in flight coalesce into a single follow-up run.
+    pub(crate) fn request_run<Fut>(
+        self: &Arc<Self>,
+        round: impl Fn() -> Fut + Send + 'static,
+    ) -> SweepSchedule
+    where
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut state = self.lock();
+        if let Err(outcome) = self.admit(&mut state, true) {
+            return outcome;
+        }
+        let slot = self.clone();
+        state.task = Some(tokio::spawn(async move {
+            loop {
+                {
+                    let _gauge = SweepGauge::enter(&slot.stats);
+                    round().await;
+                }
+                if !slot.finish_or_rerun() {
+                    break;
+                }
+            }
+        }));
+        SweepSchedule::Started
+    }
+
+    /// Called by the task after a run: `true` if a request arrived meanwhile
+    /// (clearing it), else records that the task is exiting. Decided under the
+    /// same lock `request_run` uses.
+    fn finish_or_rerun(&self) -> bool {
+        let mut state = self.lock();
+        if state.retired {
+            return false;
+        }
+        if std::mem::take(&mut state.rerun) {
+            true
+        } else {
+            state.exiting = true;
+            false
+        }
+    }
+
+    /// Terminal: abort the running task(s) (if any) and refuse new ones.
+    /// Returns the aborted tasks so an async caller can join them.
+    pub(crate) fn retire(&self) -> Vec<tokio::task::JoinHandle<()>> {
         let mut state = self.lock();
         state.retired = true;
-        let task = state.task.take();
-        if let Some(task) = &task {
+        let mut tasks: Vec<_> = state.task.take().into_iter().collect();
+        tasks.append(&mut state.draining);
+        for task in &tasks {
             task.abort();
         }
-        task
+        tasks
     }
 }
 
-/// Maximum callbacks queued for the delivery worker.
-pub(crate) const CALLBACK_QUEUE_CAPACITY: usize = 256;
+/// Gossip work kinds requested of the gossip owner; OR-ed into
+/// `GossipRegistry::gossip_requests`.
+pub(crate) const GOSSIP_PERIODIC: u8 = 1;
+pub(crate) const GOSSIP_PEER_LIST: u8 = 2;
+pub(crate) const GOSSIP_IMMEDIATE: u8 = 4;
 
 type CallbackJob = BoxFuture<'static, ()>;
+
+/// What a queued peer callback is about.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum CallbackSubject {
+    Peer(crate::PeerId),
+    /// A connect/disconnect for a connection whose peer identity is not (yet)
+    /// known; keyed by address.
+    Addr(SocketAddr),
+}
+
+/// Which per-peer state a callback reports. Connect and disconnect are ONE
+/// kind: they are two edges of the same connectivity state, so the latest of
+/// them supersedes any earlier one still pending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CallbackKind {
+    Connectivity,
+    Liveness,
+}
+
+/// Coalescing key of a queued callback: (peer, kind).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CallbackKey {
+    subject: CallbackSubject,
+    kind: CallbackKind,
+}
+
+impl CallbackKey {
+    /// Connect / disconnect for a peer (by id when known, else by address).
+    pub(crate) fn connectivity(peer: Option<&crate::PeerId>, addr: SocketAddr) -> Self {
+        Self {
+            subject: peer.map_or(CallbackSubject::Addr(addr), |p| {
+                CallbackSubject::Peer(p.clone())
+            }),
+            kind: CallbackKind::Connectivity,
+        }
+    }
+
+    /// Reachability flip for a peer.
+    pub(crate) fn liveness(peer: &crate::PeerId) -> Self {
+        Self {
+            subject: CallbackSubject::Peer(peer.clone()),
+            kind: CallbackKind::Liveness,
+        }
+    }
+}
 
 /// Outcome of [`CallbackQueue::enqueue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EnqueueOutcome {
+    /// A new pending entry was created for the key.
     Queued,
-    /// Queued, but the queue was full so the OLDEST pending callback was
-    /// dropped to make room.
-    QueuedDroppedOldest,
+    /// An entry for the key was already pending; it now holds this (latest)
+    /// callback and the superseded one was dropped undelivered.
+    Coalesced,
     /// The queue is retired (shutdown); the callback was dropped undelivered.
     Retired,
 }
 
-/// Bounded queue of application callbacks (peer connect / disconnect /
-/// liveness), drained by ONE owned worker task.
+/// Queue of application callbacks (peer connect / disconnect / liveness),
+/// drained by ONE owned worker task.
 ///
 /// Callbacks are arbitrary application async code and may be slow or park, so
 /// no maintenance path awaits one inline: it enqueues and moves on. `enqueue`
 /// never blocks and never awaits.
 ///
-/// Overflow policy: **drop-oldest**. When the queue holds
-/// [`CALLBACK_QUEUE_CAPACITY`] pending callbacks the oldest pending one is
-/// discarded (counted in `dropped`, with a rate-limited warning) so the newest
-/// state change is always delivered and the producer is never made to wait.
+/// **Per-key coalescing, not drop-on-overflow.** Pending work is keyed by
+/// [`CallbackKey`] = (peer, kind) and each key holds only the LATEST callback;
+/// a newer one for the same key replaces the pending one (counted in
+/// `coalesced`). Delivery is FIFO in order of each key's FIRST enqueue (a
+/// replacement keeps its place). Consequences:
+/// * The queue is bounded by the number of distinct (peer, kind) keys (at most
+///   two per peer), never by the number of transitions, so a parked worker
+///   cannot make it grow without bound and no transition is ever discarded
+///   for want of room.
+/// * The final transition of every peer is always delivered; only superseded
+///   intermediate ones are skipped.
 ///
-/// Delivery is FIFO and serialised on the worker; a callback that never
-/// returns blocks later callbacks, but nothing else. The worker is spawned
-/// lazily on first enqueue, is panic-isolated (a panicking callback is
-/// logged and the worker continues), and is aborted by [`Self::retire`], which
-/// also drops every pending callback so none can retain the registry.
+/// How connect and disconnect interleave: they are the two edges of ONE
+/// per-peer connectivity state, so they share one [`CallbackKind::Connectivity`]
+/// slot per peer holding the latest edge. A pending connect followed by a
+/// disconnect delivers only the disconnect (and vice versa), so a consumer
+/// always ends in the state of the peer's last transition. Handlers are
+/// therefore level-triggered ("latest state"): they must not assume every
+/// intermediate edge is observed. Liveness is a separate kind: a peer's
+/// reachability and its connectivity are independent states. A transition made
+/// while that key's previous callback is already IN FLIGHT is a new pending
+/// entry, delivered after it, never merged into it.
+///
+/// The worker is spawned lazily on first enqueue, is panic-isolated (a
+/// panicking callback is logged and the worker continues), and is aborted by
+/// [`Self::retire`], which also drops every pending callback so none can
+/// retain the registry.
 pub(crate) struct CallbackQueue {
     state: std::sync::Mutex<CallbackQueueState>,
     wake: Notify,
-    capacity: usize,
-    dropped: AtomicU64,
+    coalesced: AtomicU64,
     delivered: AtomicU64,
 }
 
 #[derive(Default)]
 struct CallbackQueueState {
     retired: bool,
-    jobs: std::collections::VecDeque<CallbackJob>,
+    /// Latest pending callback per key. Invariant: the key set equals the
+    /// set of keys in `order`.
+    pending: std::collections::HashMap<CallbackKey, CallbackJob>,
+    /// Keys in order of first enqueue.
+    order: std::collections::VecDeque<CallbackKey>,
     worker: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl CallbackQueue {
-    fn new(capacity: usize) -> Self {
+    fn new() -> Self {
         Self {
             state: std::sync::Mutex::new(CallbackQueueState::default()),
             wake: Notify::new(),
-            capacity: capacity.max(1),
-            dropped: AtomicU64::new(0),
+            coalesced: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
         }
     }
@@ -3207,9 +3363,10 @@ impl CallbackQueue {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Superseded callbacks dropped by coalescing.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+    pub(crate) fn coalesced(&self) -> u64 {
+        self.coalesced.load(Ordering::Relaxed)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -3219,19 +3376,20 @@ impl CallbackQueue {
 
     #[cfg(test)]
     pub(crate) fn pending(&self) -> usize {
-        self.lock().jobs.len()
+        self.lock().pending.len()
     }
 
-    /// Queue `job` for the worker. Never blocks, never awaits. Anything
-    /// displaced or rejected is dropped only after the queue lock is released
-    /// (its destructor may run arbitrary code).
+    /// Queue `job` as the latest callback for `key`. Never blocks, never
+    /// awaits. Anything superseded or rejected is dropped only after the queue
+    /// lock is released (its destructor may run arbitrary code).
     pub(crate) fn enqueue(
         self: &Arc<Self>,
+        key: CallbackKey,
         job: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> EnqueueOutcome {
         let job: CallbackJob = Box::pin(job);
-        let mut outcome = EnqueueOutcome::Queued;
-        let displaced;
+        let outcome;
+        let superseded;
         {
             let mut state = self.lock();
             if state.retired {
@@ -3239,13 +3397,18 @@ impl CallbackQueue {
                 drop(job);
                 return EnqueueOutcome::Retired;
             }
-            displaced = if state.jobs.len() >= self.capacity {
-                outcome = EnqueueOutcome::QueuedDroppedOldest;
-                state.jobs.pop_front()
-            } else {
-                None
-            };
-            state.jobs.push_back(job);
+            match state.pending.get_mut(&key) {
+                Some(slot) => {
+                    superseded = Some(std::mem::replace(slot, job));
+                    outcome = EnqueueOutcome::Coalesced;
+                }
+                None => {
+                    state.order.push_back(key.clone());
+                    state.pending.insert(key, job);
+                    superseded = None;
+                    outcome = EnqueueOutcome::Queued;
+                }
+            }
             if state.worker.is_none() {
                 match tokio::runtime::Handle::try_current() {
                     Ok(runtime) => {
@@ -3257,24 +3420,24 @@ impl CallbackQueue {
                 }
             }
         }
-        if displaced.is_some() {
-            let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-            if total.is_power_of_two() {
-                warn!(
-                    dropped_total = total,
-                    capacity = self.capacity,
-                    "callback queue full: dropped the oldest pending peer callback"
-                );
-            }
+        if superseded.is_some() {
+            self.coalesced.fetch_add(1, Ordering::Relaxed);
         }
-        drop(displaced);
+        drop(superseded);
         self.wake.notify_one();
         outcome
     }
 
+    /// Pop the oldest-enqueued key's latest callback.
+    fn pop_next(&self) -> Option<CallbackJob> {
+        let mut state = self.lock();
+        let key = state.order.pop_front()?;
+        state.pending.remove(&key)
+    }
+
     async fn run_worker(queue: Arc<Self>) {
         loop {
-            let job = queue.lock().jobs.pop_front();
+            let job = queue.pop_next();
             match job {
                 Some(job) => {
                     match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(job)).await
@@ -3297,7 +3460,8 @@ impl CallbackQueue {
         let (jobs, worker) = {
             let mut state = self.lock();
             state.retired = true;
-            (std::mem::take(&mut state.jobs), state.worker.take())
+            state.order.clear();
+            (std::mem::take(&mut state.pending), state.worker.take())
         };
         if let Some(worker) = &worker {
             worker.abort();
@@ -3390,7 +3554,15 @@ pub struct GossipRegistry<T = ()> {
     pub(crate) maintenance_stats: Arc<MaintenanceStats>,
     /// Sole owner of the peer-supervisor sweep task (R4).
     pub(crate) peer_sweep: Arc<SweepSlot>,
-    /// Bounded queue + single owned worker for application callbacks (R5).
+    /// Observability for the gossip owner (rounds started / in flight).
+    pub(crate) gossip_stats: Arc<MaintenanceStats>,
+    /// Sole owner of the gossip-round task: periodic, peer-list and immediate
+    /// rounds all run here, never on the maintenance timer.
+    pub(crate) gossip_round: Arc<SweepSlot>,
+    /// Gossip work requested but not yet claimed by the owner (`GOSSIP_*`).
+    pub(crate) gossip_requests: Arc<std::sync::atomic::AtomicU8>,
+    /// Per-(peer, kind) coalescing queue + single owned worker for application
+    /// callbacks (R5).
     pub(crate) callbacks: Arc<CallbackQueue>,
     /// Last-known reachability per configured peer — used by the supervisor for
     /// edge detection (handler + one-shot recovery log). Dynamic peer IDs age
@@ -3492,6 +3664,9 @@ impl<T> Clone for GossipRegistry<T> {
             registration: self.registration.clone(),
             maintenance_stats: self.maintenance_stats.clone(),
             peer_sweep: self.peer_sweep.clone(),
+            gossip_stats: self.gossip_stats.clone(),
+            gossip_round: self.gossip_round.clone(),
+            gossip_requests: self.gossip_requests.clone(),
             callbacks: self.callbacks.clone(),
             peer_liveness_status: self.peer_liveness_status.clone(),
             client_only_peers: self.client_only_peers.clone(),
@@ -3770,6 +3945,7 @@ impl<T: 'static> GossipRegistry<T> {
                 as std::sync::Weak<dyn crate::registry_owner::RoutingPublisher>);
 
         let maintenance_stats = Arc::new(MaintenanceStats::default());
+        let gossip_stats = Arc::new(MaintenanceStats::default());
 
         Ok(Self {
             bind_addr,
@@ -3864,7 +4040,10 @@ impl<T: 'static> GossipRegistry<T> {
             registration: Arc::new(RegistrationBoundary::default()),
             maintenance_stats: maintenance_stats.clone(),
             peer_sweep: Arc::new(SweepSlot::new(maintenance_stats)),
-            callbacks: Arc::new(CallbackQueue::new(CALLBACK_QUEUE_CAPACITY)),
+            gossip_round: Arc::new(SweepSlot::new(gossip_stats.clone())),
+            gossip_stats,
+            gossip_requests: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            callbacks: Arc::new(CallbackQueue::new()),
             peer_liveness_status: Arc::new(SccHashMap::default()),
             client_only_peers: Arc::new(crate::client_only::ClientOnlyPeers::default()),
             completed_failure_instances: Arc::new(CompletedFailureInstances::default()),
@@ -4991,10 +5170,9 @@ impl<T: 'static> GossipRegistry<T> {
                 self.peer_liveness_handler.swap(None),
             )
         };
-        let retired_work: Vec<_> = [self.peer_sweep.retire(), self.callbacks.retire()]
-            .into_iter()
-            .flatten()
-            .collect();
+        let mut retired_work = self.peer_sweep.retire();
+        retired_work.extend(self.gossip_round.retire());
+        retired_work.extend(self.callbacks.retire());
         drop(displaced);
         retired_work
     }
@@ -6733,10 +6911,14 @@ impl<T: 'static> GossipRegistry<T> {
         })
     }
 
-    /// Hand an application callback to the bounded callback queue. Never
-    /// blocks or awaits; see [`CallbackQueue`] for the overflow policy.
-    fn queue_callback(&self, job: impl std::future::Future<Output = ()> + Send + 'static) {
-        self.callbacks.enqueue(job);
+    /// Hand an application callback to the coalescing callback queue. Never
+    /// blocks or awaits; see [`CallbackQueue`] for the coalescing policy.
+    fn queue_callback(
+        &self,
+        key: CallbackKey,
+        job: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        self.callbacks.enqueue(key, job);
     }
 
     /// p2p configured-peer supervisor tick. For every configured (required)
@@ -6750,14 +6932,20 @@ impl<T: 'static> GossipRegistry<T> {
         let _gauge = SweepGauge::enter(&self.maintenance_stats);
         let peers = self.connection_pool.list_configured_peers();
         // One peer's held dial (bounded by the per-attempt budget below) must
-        // not delay another peer's step, so the peers are driven concurrently
-        // inside this single sweep. The sweep is still one owned unit of work:
-        // aborting it drops every per-peer future with it.
-        futures::future::join_all(
+        // not delay another peer's step, so peers are driven concurrently
+        // inside this single sweep -- but only `peer_sweep_dial_concurrency`
+        // at a time, so a large peer set cannot start N simultaneous TCP/TLS
+        // handshakes. The sweep is still one owned unit of work: aborting it
+        // drops every per-peer future with it.
+        use futures::StreamExt;
+        let limit = self.config.peer_sweep_dial_concurrency.max(1);
+        futures::stream::iter(
             peers
                 .into_iter()
                 .map(|(peer_id, addr)| self.supervise_configured_peer(peer_id, addr)),
         )
+        .buffer_unordered(limit)
+        .for_each(|()| std::future::ready(()))
         .await;
     }
 
@@ -6949,7 +7137,7 @@ impl<T: 'static> GossipRegistry<T> {
                 let reason = reason.to_string();
                 // Queued, not awaited: a slow or parked liveness callback must
                 // not hold the sweep (and so the supervisor cadence) hostage.
-                self.queue_callback(async move {
+                self.queue_callback(CallbackKey::liveness(&peer_id), async move {
                     handler
                         .handle_peer_liveness(peer_id, addr, reachable, reason)
                         .await;
@@ -12288,6 +12476,30 @@ impl<T: 'static> GossipRegistry<T> {
         }
     }
 
+    /// Await a retired (already aborted) task to termination. Tokio
+    /// cancellation is cooperative: a task blocked in non-yielding code (an
+    /// application callback) only ends when that code returns. Dropping its
+    /// `JoinHandle` on a timeout would DETACH it, leaving it running past
+    /// shutdown, so ownership is kept until the task has actually ended; a
+    /// slow one is reported after one second but never abandoned.
+    async fn join_retired_task(mut task: tokio::task::JoinHandle<()>) {
+        let result = match tokio::time::timeout(Duration::from_secs(1), &mut task).await {
+            Ok(result) => result,
+            Err(_) => {
+                warn!(
+                    "retired maintenance task still running after 1s (a callback ignoring \
+                     cancellation?); shutdown keeps waiting for it to finish"
+                );
+                task.await
+            }
+        };
+        if let Err(err) = result
+            && err.is_panic()
+        {
+            error!(error = %err, "retired maintenance task panicked");
+        }
+    }
+
     /// Shutdown the registry
     pub async fn shutdown(&self) {
         debug!("shutting down gossip registry");
@@ -12310,7 +12522,7 @@ impl<T: 'static> GossipRegistry<T> {
         // The sweep and callback worker are retired with it and joined here, so
         // no scheduled work outlives `shutdown().await`.
         for task in self.retire_registration() {
-            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+            Self::join_retired_task(task).await;
         }
 
         // Close all connections in the pool: orderly TLS close first (bounded),
@@ -13185,7 +13397,8 @@ impl<T: 'static> GossipRegistry<T> {
                     let fence_peer_id = peer_id.clone();
                     let registry = self.clone();
                     let shutdown = self.shutdown.clone();
-                    self.queue_callback(async move {
+                    let key = CallbackKey::connectivity(peer_id.as_ref(), failed_peer_addr);
+                    self.queue_callback(key, async move {
                         if shutdown.load(Ordering::Acquire) {
                             return;
                         }
@@ -13405,7 +13618,8 @@ impl<T: 'static> GossipRegistry<T> {
                 let fence_peer_id = failed_peer_id.clone();
                 let registry = self.clone();
                 let shutdown = self.shutdown.clone();
-                self.queue_callback(async move {
+                let key = CallbackKey::connectivity(Some(&failed_peer_id), failed_peer_addr);
+                self.queue_callback(key, async move {
                     if shutdown.load(Ordering::Acquire) {
                         return;
                     }
@@ -14955,7 +15169,8 @@ impl<T: 'static> GossipRegistry<T> {
             // perfectly valid, current, non-pinned connection whenever
             // `addr` simply had no operator pin at all.
             let handler = cell.handler.clone();
-            self.queue_callback(async move {
+            let key = CallbackKey::connectivity(peer_id.as_ref(), addr);
+            self.queue_callback(key, async move {
                 handler.handle_peer_connect(addr, peer_id).await;
             });
         }
@@ -38005,7 +38220,7 @@ mod registration_boundary_tests {
     }
 }
 
-/// R4/R5: the sweep slot and the bounded callback queue. Every wait is bounded
+/// R4/R5: the sweep slot and the coalescing callback queue. Every wait is bounded
 /// by a timeout so a regression is an assertion, not a hang.
 #[cfg(test)]
 mod maintenance_queue_tests {
@@ -38107,7 +38322,7 @@ mod maintenance_queue_tests {
         );
         eventually("sweep parked", || entered.load(AtomicOrdering::SeqCst) == 1).await;
 
-        let task = slot.retire().expect("a running sweep is handed back");
+        let task = slot.retire().pop().expect("a running sweep is handed back");
         let joined = tokio::time::timeout(WAIT, task).await.expect("join");
         assert!(joined.unwrap_err().is_cancelled());
         assert_eq!(
@@ -38123,14 +38338,123 @@ mod maintenance_queue_tests {
         );
     }
 
+    /// A request that arrives while the round is running is served by exactly
+    /// one follow-up round (requests coalesce), and rounds never overlap.
+    #[tokio::test]
+    async fn request_run_coalesces_requests_into_one_follow_up_and_never_overlaps() {
+        let slot = Arc::new(slot());
+        let gate = Arc::new(Semaphore::new(0));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let overlap = Arc::new(AtomicUsize::new(0));
+        let max_overlap = Arc::new(AtomicUsize::new(0));
+        let round = {
+            let (gate, runs, overlap, max_overlap) = (
+                gate.clone(),
+                runs.clone(),
+                overlap.clone(),
+                max_overlap.clone(),
+            );
+            move || {
+                let (gate, runs, overlap, max_overlap) = (
+                    gate.clone(),
+                    runs.clone(),
+                    overlap.clone(),
+                    max_overlap.clone(),
+                );
+                async move {
+                    runs.fetch_add(1, AtomicOrdering::SeqCst);
+                    let now = overlap.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                    max_overlap.fetch_max(now, AtomicOrdering::SeqCst);
+                    let _ = gate.acquire().await;
+                    overlap.fetch_sub(1, AtomicOrdering::SeqCst);
+                }
+            }
+        };
+
+        assert_eq!(slot.request_run(round.clone()), SweepSchedule::Started);
+        eventually("first round running", || {
+            runs.load(AtomicOrdering::SeqCst) == 1
+        })
+        .await;
+        for _ in 0..10 {
+            assert_eq!(slot.request_run(round.clone()), SweepSchedule::Busy);
+        }
+        assert_eq!(runs.load(AtomicOrdering::SeqCst), 1);
+
+        // Release one run at a time: the ten requests made during round 1 are
+        // served by exactly ONE follow-up, then the task goes idle.
+        gate.add_permits(1);
+        eventually("the follow-up round", || {
+            runs.load(AtomicOrdering::SeqCst) == 2
+        })
+        .await;
+        gate.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(runs.load(AtomicOrdering::SeqCst), 2, "no third round");
+        assert_eq!(max_overlap.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(
+            slot.stats.sweeps_max_in_flight.load(AtomicOrdering::SeqCst),
+            1
+        );
+
+        // Idle again: the next request starts a fresh task.
+        gate.add_permits(10);
+        eventually("idle slot restarts", || {
+            slot.request_run(round.clone()) == SweepSchedule::Started
+        })
+        .await;
+    }
+
+    /// Hammer the exit race: a request issued concurrently with the task's
+    /// decision to exit must never be lost. Every request count `n` made must
+    /// be followed by a run that began after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn request_run_never_loses_a_request_racing_task_exit() {
+        let slot = Arc::new(slot());
+        let requested = Arc::new(AtomicUsize::new(0));
+        let served = Arc::new(AtomicUsize::new(0));
+        let round = {
+            let (requested, served) = (requested.clone(), served.clone());
+            move || {
+                // A run serves every request made before it began.
+                let seen = requested.load(AtomicOrdering::SeqCst);
+                let served = served.clone();
+                async move {
+                    served.fetch_max(seen, AtomicOrdering::SeqCst);
+                }
+            }
+        };
+        for _ in 0..2000 {
+            requested.fetch_add(1, AtomicOrdering::SeqCst);
+            slot.request_run(round.clone());
+            tokio::task::yield_now().await;
+        }
+        eventually("every request to be served by a run", || {
+            served.load(AtomicOrdering::SeqCst) == requested.load(AtomicOrdering::SeqCst)
+        })
+        .await;
+    }
+
+    fn peer(i: usize) -> crate::PeerId {
+        crate::KeyPair::new_for_testing(format!("cb-queue-peer-{i}")).peer_id()
+    }
+
+    fn addr() -> SocketAddr {
+        "127.0.0.1:9".parse().unwrap()
+    }
+
+    fn conn_key(i: usize) -> CallbackKey {
+        CallbackKey::connectivity(Some(&peer(i)), addr())
+    }
+
     #[tokio::test]
     async fn callback_queue_delivers_in_fifo_order() {
-        let queue = Arc::new(CallbackQueue::new(8));
+        let queue = Arc::new(CallbackQueue::new());
         let (tx, mut rx) = mpsc::unbounded_channel();
         for i in 0..5 {
             let tx = tx.clone();
             assert_eq!(
-                queue.enqueue(async move {
+                queue.enqueue(conn_key(i), async move {
                     let _ = tx.send(i);
                 }),
                 EnqueueOutcome::Queued
@@ -38146,75 +38470,162 @@ mod maintenance_queue_tests {
         eventually("delivered counter", || queue.delivered() == 5).await;
     }
 
-    /// Overflow policy: drop-OLDEST. The producer is never blocked; once the
-    /// bounded queue is full the oldest pending callback is discarded and
-    /// counted, so the newest state change is the one that survives.
-    #[tokio::test]
-    async fn callback_queue_overflow_drops_oldest_and_never_blocks_the_producer() {
-        let queue = Arc::new(CallbackQueue::new(3));
-        let gate = Arc::new(Semaphore::new(0));
+    /// Park the worker in a callback for a peer outside the flood.
+    async fn park_worker(queue: &Arc<CallbackQueue>, gate: &Arc<Semaphore>) -> Arc<AtomicUsize> {
         let entered = Arc::new(AtomicUsize::new(0));
-        let (tx, mut rx) = mpsc::unbounded_channel();
-
-        // Park the worker inside callback 0.
-        {
-            let (gate, entered, tx) = (gate.clone(), entered.clone(), tx.clone());
-            queue.enqueue(async move {
-                entered.fetch_add(1, AtomicOrdering::SeqCst);
-                let _ = gate.acquire().await;
-                let _ = tx.send(0usize);
-            });
-        }
-        eventually("worker parked in callback 0", || {
+        let (gate, entered_in) = (gate.clone(), entered.clone());
+        queue.enqueue(conn_key(1_000_000), async move {
+            entered_in.fetch_add(1, AtomicOrdering::SeqCst);
+            let _ = gate.acquire().await;
+        });
+        eventually("worker parked", || {
             entered.load(AtomicOrdering::SeqCst) == 1
         })
         .await;
+        entered
+    }
 
-        // Flood from a synchronous loop: no await, so the producer provably
-        // cannot wait on the parked worker.
-        let mut outcomes = Vec::new();
-        for i in 1..=10usize {
-            let tx = tx.clone();
-            outcomes.push(queue.enqueue(async move {
-                let _ = tx.send(i);
-            }));
+    /// Overflow must never lose a peer's FINAL transition. Pending work is
+    /// coalesced per (peer, kind), holding the latest state, so the queue is
+    /// bounded by the peer count (not by the number of transitions) and the
+    /// last transition of every peer is delivered, in FIFO order of first
+    /// enqueue.
+    #[tokio::test]
+    async fn callback_queue_coalesces_per_peer_and_never_loses_a_final_transition() {
+        const PEERS: usize = 400; // more than the old 256-job bound
+        let queue = Arc::new(CallbackQueue::new());
+        let gate = Arc::new(Semaphore::new(0));
+        park_worker(&queue, &gate).await;
+
+        // (peer, connected) deliveries, in delivery order.
+        let delivered = Arc::new(std::sync::Mutex::new(Vec::<(usize, bool)>::new()));
+        // Even peers: connect, disconnect (final = disconnected).
+        // Odd peers: disconnect, connect, disconnect, connect (final = connected).
+        let script = |i: usize| -> Vec<bool> {
+            if i % 2 == 0 {
+                vec![true, false]
+            } else {
+                vec![false, true, false, true]
+            }
+        };
+        let mut enqueued = 0usize;
+        // Interleave: transition k of every peer, then k+1, ... so every peer's
+        // first enqueue precedes any peer's later transition.
+        for step in 0..4 {
+            for i in 0..PEERS {
+                if let Some(connected) = script(i).get(step).copied() {
+                    let delivered = delivered.clone();
+                    queue.enqueue(conn_key(i), async move {
+                        delivered.lock().unwrap().push((i, connected));
+                    });
+                    enqueued += 1;
+                }
+            }
         }
-        assert_eq!(queue.pending(), 3, "the queue never exceeds its bound");
-        assert_eq!(queue.dropped(), 7, "10 enqueued into 3 slots drops 7");
-        assert_eq!(
-            outcomes
-                .iter()
-                .filter(|o| **o == EnqueueOutcome::QueuedDroppedOldest)
-                .count(),
-            7
+        assert_eq!(enqueued, PEERS / 2 * 2 + PEERS / 2 * 4);
+        assert!(
+            queue.pending() <= PEERS,
+            "memory is bounded by the peer count, not the transition count: {} pending",
+            queue.pending()
         );
+        assert_eq!(queue.coalesced() as usize, enqueued - PEERS);
 
         gate.add_permits(1);
-        let mut delivered = Vec::new();
-        for _ in 0..4 {
-            delivered.push(
-                tokio::time::timeout(WAIT, rx.recv())
-                    .await
-                    .expect("delivery timed out")
-                    .expect("sender dropped"),
+        eventually("every peer's final state delivered", || {
+            delivered.lock().unwrap().len() == PEERS
+        })
+        .await;
+        let delivered = delivered.lock().unwrap().clone();
+        let mut last = std::collections::HashMap::new();
+        for (i, connected) in &delivered {
+            last.insert(*i, *connected);
+        }
+        for i in 0..PEERS {
+            assert_eq!(
+                last.get(&i).copied(),
+                script(i).last().copied(),
+                "peer {i}: the last delivered state must be its final transition"
             );
         }
         assert_eq!(
-            delivered,
-            vec![0, 8, 9, 10],
-            "the in-flight callback and the NEWEST three survive, in order"
+            delivered.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            (0..PEERS).collect::<Vec<_>>(),
+            "FIFO order of first enqueue, one delivery per peer"
         );
+    }
+
+    /// A transition made while that peer's previous callback is IN FLIGHT is
+    /// not coalesced into it: it is a new pending entry, delivered after.
+    #[tokio::test]
+    async fn callback_queue_delivers_a_transition_made_during_its_peers_in_flight_callback() {
+        let queue = Arc::new(CallbackQueue::new());
+        let gate = Arc::new(Semaphore::new(0));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let delivered = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        {
+            let (gate, entered, delivered) = (gate.clone(), entered.clone(), delivered.clone());
+            queue.enqueue(conn_key(7), async move {
+                entered.fetch_add(1, AtomicOrdering::SeqCst);
+                let _ = gate.acquire().await;
+                delivered.lock().unwrap().push("connect");
+            });
+        }
+        eventually("connect in flight", || {
+            entered.load(AtomicOrdering::SeqCst) == 1
+        })
+        .await;
+        let d = delivered.clone();
+        assert_eq!(
+            queue.enqueue(conn_key(7), async move {
+                d.lock().unwrap().push("disconnect");
+            }),
+            EnqueueOutcome::Queued,
+            "the in-flight callback is no longer pending, so this is a new entry"
+        );
+        gate.add_permits(1);
+        eventually("both delivered", || delivered.lock().unwrap().len() == 2).await;
+        assert_eq!(*delivered.lock().unwrap(), vec!["connect", "disconnect"]);
+    }
+
+    /// Connectivity and liveness are independent states of a peer.
+    #[tokio::test]
+    async fn callback_queue_keeps_connectivity_and_liveness_separate() {
+        let queue = Arc::new(CallbackQueue::new());
+        let gate = Arc::new(Semaphore::new(0));
+        park_worker(&queue, &gate).await;
+        let delivered = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        for (key, name) in [
+            (
+                CallbackKey::connectivity(Some(&peer(3)), addr()),
+                "connectivity",
+            ),
+            (CallbackKey::liveness(&peer(3)), "liveness"),
+        ] {
+            let d = delivered.clone();
+            assert_eq!(
+                queue.enqueue(key, async move {
+                    d.lock().unwrap().push(name);
+                }),
+                EnqueueOutcome::Queued
+            );
+        }
+        gate.add_permits(1);
+        eventually("both kinds delivered", || {
+            delivered.lock().unwrap().len() == 2
+        })
+        .await;
+        assert_eq!(*delivered.lock().unwrap(), vec!["connectivity", "liveness"]);
     }
 
     #[tokio::test]
     async fn callback_queue_retirement_aborts_in_flight_and_drops_pending() {
-        let queue = Arc::new(CallbackQueue::new(8));
+        let queue = Arc::new(CallbackQueue::new());
         let drops = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(AtomicUsize::new(0));
 
         {
             let (d, e) = (drops.clone(), entered.clone());
-            queue.enqueue(async move {
+            queue.enqueue(conn_key(0), async move {
                 let _guard = DropCount(d);
                 e.fetch_add(1, AtomicOrdering::SeqCst);
                 std::future::pending::<()>().await;
@@ -38225,9 +38636,9 @@ mod maintenance_queue_tests {
         })
         .await;
         // Two pending callbacks, each owning a droppable.
-        for _ in 0..2 {
+        for i in 1..=2 {
             let guard = DropCount(drops.clone());
-            queue.enqueue(async move {
+            queue.enqueue(conn_key(i), async move {
                 let _guard = guard;
             });
         }
@@ -38246,7 +38657,7 @@ mod maintenance_queue_tests {
         // Nothing is accepted afterwards, and what is offered is dropped.
         let late = DropCount(drops.clone());
         assert_eq!(
-            queue.enqueue(async move {
+            queue.enqueue(conn_key(9), async move {
                 let _late = late;
             }),
             EnqueueOutcome::Retired
@@ -38256,10 +38667,10 @@ mod maintenance_queue_tests {
 
     #[tokio::test]
     async fn callback_queue_survives_a_panicking_callback() {
-        let queue = Arc::new(CallbackQueue::new(8));
+        let queue = Arc::new(CallbackQueue::new());
         let (tx, mut rx) = mpsc::unbounded_channel();
-        queue.enqueue(async { panic!("hostile callback") });
-        queue.enqueue(async move {
+        queue.enqueue(conn_key(0), async { panic!("hostile callback") });
+        queue.enqueue(conn_key(1), async move {
             let _ = tx.send(());
         });
         tokio::time::timeout(WAIT, rx.recv())

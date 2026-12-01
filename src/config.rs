@@ -4,6 +4,9 @@ use std::time::Duration;
 pub const DEFAULT_PEER_RETRY_SECONDS: u64 = 5;
 pub const DEFAULT_PEER_SUPERVISOR_SECONDS: u64 = 1;
 
+/// Default cap on configured-peer dials in flight within one supervisor sweep.
+pub const DEFAULT_PEER_SWEEP_DIAL_CONCURRENCY: usize = 16;
+
 /// Default maximum failed connection attempts before marking peer as failed
 pub const DEFAULT_MAX_PEER_FAILURES: usize = 2;
 
@@ -180,6 +183,11 @@ pub struct GossipConfig {
     /// surfaces a liveness signal. Point-to-point only — no gossip, no
     /// broadcast. Defaults to 1s.
     pub peer_supervisor_interval: Duration,
+    /// Maximum configured-peer steps (and so TCP/TLS dials) in flight at once
+    /// within one supervisor sweep. A sweep over more peers than this runs
+    /// them in waves, so a large peer set cannot start a simultaneous
+    /// handshake burst. Values below 1 are treated as 1. Defaults to 16.
+    pub peer_sweep_dial_concurrency: usize,
     /// How long the higher-NodeId (preferred-inbound) side of a
     /// duplicate-connection tie-break waits for the peer's inbound dial before
     /// falling back to dialing outbound itself. Decoupled from
@@ -360,6 +368,7 @@ impl Default for GossipConfig {
             max_peer_failures: DEFAULT_MAX_PEER_FAILURES,
             peer_retry_interval: Duration::from_secs(DEFAULT_PEER_RETRY_SECONDS),
             peer_supervisor_interval: Duration::from_secs(DEFAULT_PEER_SUPERVISOR_SECONDS),
+            peer_sweep_dial_concurrency: DEFAULT_PEER_SWEEP_DIAL_CONCURRENCY,
             preferred_inbound_wait: Duration::from_millis(DEFAULT_PREFERRED_INBOUND_WAIT_MS),
             max_delta_history: 100,
             full_sync_interval: 50,     // Force full sync every 50 deltas
