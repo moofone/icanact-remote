@@ -375,7 +375,102 @@ impl Drop for OutboundDialRetryGuard {
     }
 }
 
+/// Top bit of [`ConnectionPool::publication_state`]: no new publication is
+/// admitted. Set at the start of an orderly shutdown and by terminal close.
+const PUBLICATION_CLOSED: u64 = 1 << 63;
+/// Second bit: the final sweep has been requested, so whichever admitted
+/// publication releases last must run it. Set only by terminal close, so an
+/// orderly shutdown's graceful window is not cut short by a straddling
+/// publisher.
+const PUBLICATION_SWEEP: u64 = 1 << 62;
+/// The remaining bits count outstanding [`PublicationPermit`]s.
+const PUBLICATION_COUNT_MASK: u64 = PUBLICATION_SWEEP - 1;
+
+/// Proof that a session publication was admitted before terminal close.
+///
+/// Held across the commit of an index/count write (never across user
+/// callbacks). Admission and close contend on one atomic word, so every
+/// publication is either refused (it observes `PUBLICATION_CLOSED`) or is
+/// admitted before close and therefore covered by a sweep that starts after
+/// the permit is released. The permit that releases last on a closed pool
+/// runs that sweep itself, so close never blocks waiting for a publisher and
+/// a parked publisher can never commit behind a completed sweep.
+#[must_use = "a publication commits only while its permit is held"]
+struct PublicationPermit<'a, T> {
+    pool: &'a ConnectionPool<T>,
+}
+
+impl<T> Drop for PublicationPermit<'_, T> {
+    fn drop(&mut self) {
+        let previous = self.pool.publication_state.fetch_sub(1, Ordering::AcqRel);
+        if previous & PUBLICATION_SWEEP != 0 && previous & PUBLICATION_COUNT_MASK == 1 {
+            self.pool.sweep_terminal();
+        }
+    }
+}
+
 impl<T> ConnectionPool<T> {
+    /// Admit one session publication, or refuse it because the pool is
+    /// terminally closed. This CAS is the publication side of the single
+    /// ordering point with [`Self::close_terminal`].
+    fn begin_publication(&self) -> Option<PublicationPermit<'_, T>> {
+        let mut state = self.publication_state.load(Ordering::Acquire);
+        loop {
+            if state & PUBLICATION_CLOSED != 0 {
+                return None;
+            }
+            match self.publication_state.compare_exchange_weak(
+                state,
+                state + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(PublicationPermit { pool: self }),
+                Err(current) => state = current,
+            }
+        }
+    }
+
+    /// Whether terminal close has been requested. Informational (error
+    /// classification only); never a substitute for [`Self::begin_publication`].
+    pub(crate) fn is_terminally_closed(&self) -> bool {
+        self.publication_state.load(Ordering::Acquire) & PUBLICATION_CLOSED != 0
+    }
+
+    /// Terminal close: refuse every later publication and sweep everything
+    /// already published. Irreversible, idempotent and nonblocking; safe from
+    /// owner `Drop`. Publications admitted before this call may still be
+    /// mid-commit; the last of them sweeps again when it releases its permit.
+    pub(crate) fn close_terminal(&self) {
+        self.publication_state
+            .fetch_or(PUBLICATION_CLOSED | PUBLICATION_SWEEP, Ordering::AcqRel);
+        self.sweep_terminal();
+    }
+
+    /// First half of an orderly shutdown: refuse every later publication but
+    /// leave existing sessions alone so they can close gracefully. The
+    /// shutdown must finish with [`Self::close_terminal`].
+    fn refuse_new_publications(&self) {
+        self.publication_state
+            .fetch_or(PUBLICATION_CLOSED, Ordering::AcqRel);
+    }
+
+    /// Sweep every index and release every outstanding count.
+    fn sweep_terminal(&self) {
+        self.close_all_connections();
+        // Any marker still present belongs to an instance whose connection
+        // was never indexed (or already left every index): nothing can
+        // release it once the pool is closed, so release it here.
+        let mut instances: Vec<u64> = Vec::new();
+        self.counted_instances.iter_sync(|instance_id, _| {
+            instances.push(*instance_id);
+            true
+        });
+        for instance_id in instances {
+            self.release_counted_instance(instance_id);
+        }
+    }
+
     pub fn new(max_connections: usize, connection_timeout: Duration) -> Self {
         Self::new_with_aligned_pool_size(
             max_connections,
@@ -405,6 +500,7 @@ impl<T> ConnectionPool<T> {
             )),
             connection_counter: AtomicIsize::new(0),
             routing_revision: AtomicU64::new(0),
+            publication_state: AtomicU64::new(0),
             outbound_tcp_dial_attempts: AtomicU64::new(0),
             routing_change_notify: Arc::new(Notify::new()),
             #[cfg(test)]
@@ -638,7 +734,12 @@ impl<T> ConnectionPool<T> {
         addr: SocketAddr,
         connection: Arc<LockFreeConnection>,
         peer_id: Option<&crate::PeerId>,
-    ) {
+    ) -> bool {
+        // Admission is the terminal-close ordering point; the permit outlives
+        // the commit below and is released last.
+        let Some(_permit) = self.begin_publication() else {
+            return false;
+        };
         let publication = crate::connection_pool::begin_disconnect_publication();
         // The connection index comes first. Instance retirement removes the
         // identity route only while this address is still empty or still
@@ -649,6 +750,7 @@ impl<T> ConnectionPool<T> {
             let _ = self.addr_to_peer_id.upsert_sync(addr, peer_id.clone());
         }
         drop(publication);
+        true
     }
 
     /// Evict `evicted_addr`'s `connections_by_addr` alias for `peer_id`,
@@ -728,7 +830,10 @@ impl<T> ConnectionPool<T> {
         &self,
         peer_id: &crate::PeerId,
         connection: Arc<LockFreeConnection>,
-    ) {
+    ) -> bool {
+        let Some(permit) = self.begin_publication() else {
+            return false;
+        };
         // Linearize publication against a notifier that has passed its final
         // identity check. This is an atomic claim, not a mutex: a callback
         // already entering user code does not block synchronous re-entry.
@@ -751,6 +856,7 @@ impl<T> ConnectionPool<T> {
         // after the session commit; publication itself never holds a mutex
         // across observer or callback code.
         drop(publication);
+        drop(permit);
         info!(
             peer_id = %peer_id,
             addr = %connection.addr,
@@ -768,6 +874,7 @@ impl<T> ConnectionPool<T> {
                 },
             },
         );
+        true
     }
 
     /// Compare-and-publish counterpart to `publish_current_peer_connection`:
@@ -789,6 +896,12 @@ impl<T> ConnectionPool<T> {
         expected: Option<&Arc<LockFreeConnection>>,
         connection: Arc<LockFreeConnection>,
     ) -> std::result::Result<(), Option<Arc<LockFreeConnection>>> {
+        // A terminally closed pool installs nothing. `Err(None)` is the
+        // existing "slot is empty, nothing to re-resolve against" outcome, so
+        // every caller already rejects its own candidate.
+        let Some(permit) = self.begin_publication() else {
+            return Err(None);
+        };
         // Claim the publication-vs-delivery linearization before mutating the
         // current-session slot. An armed stale callback either wins entry
         // before this CAS or is suppressed; no mutex is held across user code.
@@ -866,6 +979,7 @@ impl<T> ConnectionPool<T> {
         // invoking the user lifecycle recorder; recorder callbacks may publish
         // or re-enter the pool because no publication mutex is held.
         drop(publication);
+        drop(permit);
         info!(
             peer_id = %peer_id,
             addr = %connection.addr,
@@ -1396,7 +1510,11 @@ impl<T> ConnectionPool<T> {
             },
         );
         self.set_discovered_peer_addr(peer_id, peer_state_addr);
-        self.publish_address_index(peer_state_addr, connection.clone(), Some(peer_id));
+        // A refused step means terminal close won the ordering point: the
+        // candidate is rejected below exactly like a concurrent supersede,
+        // and the undo path retires only this candidate's own writes.
+        let mut refused =
+            !self.publish_address_index(peer_state_addr, connection.clone(), Some(peer_id));
 
         // Dedupe: the ephemeral TCP source address and the peer's
         // configured/advertised bind address are frequently identical
@@ -1410,7 +1528,7 @@ impl<T> ConnectionPool<T> {
                     addr: ephemeral_addr,
                 },
             );
-            self.publish_address_index(ephemeral_addr, connection.clone(), Some(peer_id));
+            refused |= !self.publish_address_index(ephemeral_addr, connection.clone(), Some(peer_id));
         }
 
         // Paired, insert-gated: `count_in_new_instance` only bumps
@@ -1422,17 +1540,18 @@ impl<T> ConnectionPool<T> {
         // to mark it by), mirroring the `None` arm's cleanup below.
         let instance_id = connection.stream_handle.as_ref().map(|h| h.instance_id());
         if let Some(instance_id) = instance_id {
-            self.count_in_new_instance(instance_id);
+            refused |= !self.count_in_new_instance(instance_id);
         }
 
-        let still_current = self
-            .peer_sessions
-            .read_sync(peer_id, |_, session| {
-                session
-                    .current_connection()
-                    .is_some_and(|current| Arc::ptr_eq(&current, connection))
-            })
-            .unwrap_or(false);
+        let still_current = !refused
+            && self
+                .peer_sessions
+                .read_sync(peer_id, |_, session| {
+                    session
+                        .current_connection()
+                        .is_some_and(|current| Arc::ptr_eq(&current, connection))
+                })
+                .unwrap_or(false);
         if still_current {
             #[cfg(feature = "test-helpers")]
             if let Some(instance_id) = instance_id {
@@ -2483,22 +2602,36 @@ impl<T> ConnectionPool<T> {
         // publication gate; this matters when a failure callback has no
         // resolved peer identity and fences only `connections_by_addr`.
         self.set_discovered_peer_addr(&peer_id, addr);
-        self.publish_address_index(addr, connection.clone(), Some(&peer_id));
+        // Each step is admitted (or refused) at the terminal-close ordering
+        // point on its own. A refusal means the pool is terminally closed:
+        // whatever earlier steps committed is covered by the close sweep, and
+        // this candidate retires its own IO instead of being handed back as
+        // an admitted session.
+        if !self.publish_address_index(addr, connection.clone(), Some(&peer_id)) {
+            connection.abort_tasks();
+            return false;
+        }
 
         debug!(
             "CONNECTION POOL: Added connection for peer '{}' (address: {})",
             peer_id, addr
         );
 
-        self.publish_current_peer_connection(&peer_id, connection.clone());
+        if !self.publish_current_peer_connection(&peer_id, connection.clone()) {
+            connection.abort_tasks();
+            return false;
+        }
 
         let instance_id = connection.stream_handle.as_ref().map(|h| h.instance_id());
 
         // Paired, insert-gated via `count_in_new_instance` — see its comment.
         // A connection with no stream handle is never counted (nothing to
         // mark it by).
-        if let Some(instance_id) = instance_id {
-            self.count_in_new_instance(instance_id);
+        if let Some(instance_id) = instance_id
+            && !self.count_in_new_instance(instance_id)
+        {
+            connection.abort_tasks();
+            return false;
         }
         true
     }
@@ -2921,6 +3054,11 @@ impl<T> ConnectionPool<T> {
         existing_before: Option<&Arc<LockFreeConnection>>,
     ) -> Result<ConnectionHandle<T>> {
         self.unpublish_rejected_outbound_candidate(addr, candidate, peer_id, existing_before);
+        if self.is_terminally_closed() {
+            // Lost to terminal close, not to a surviving rival: there is no
+            // existing session to report.
+            return Err(crate::GossipError::Shutdown);
+        }
         Err(crate::GossipError::ConnectionExists)
     }
 
@@ -3489,7 +3627,15 @@ impl<T> ConnectionPool<T> {
     /// nets to the same correct total, because `fetch_add`/`fetch_sub` are
     /// commutative and each is strictly gated on its own map mutation
     /// succeeding.
-    fn count_in_new_instance(&self, instance_id: u64) {
+    ///
+    /// Returns `false` when terminal close refused the count; the instance is
+    /// then never counted, so there is nothing for any teardown to release.
+    /// The permit spans marker insert and increment, so a close racing this
+    /// pair either refuses it or sweeps (and releases) the finished pair.
+    fn count_in_new_instance(&self, instance_id: u64) -> bool {
+        let Some(_permit) = self.begin_publication() else {
+            return false;
+        };
         crate::lifecycle::record_transport_event(
             crate::lifecycle::TransportLifecycleEvent::ConnectionCountMarkerAttempt { instance_id },
         );
@@ -3501,6 +3647,7 @@ impl<T> ConnectionPool<T> {
             );
             self.connection_counter.fetch_add(1, Ordering::AcqRel);
         }
+        true
     }
 
     /// Release `instance_id`'s `connection_counter` contribution exactly
@@ -4151,7 +4298,12 @@ impl<T> ConnectionPool<T> {
         // optional identity row and address index are one publication event;
         // in particular, an unresolved candidate must fence address-only
         // disconnect callback entry at this exact same-address write.
-        self.publish_address_index(addr, connection_arc.clone(), peer_id_opt.as_ref());
+        if !self.publish_address_index(addr, connection_arc.clone(), peer_id_opt.as_ref()) {
+            // Terminal close won the ordering point before this candidate was
+            // ever indexed: nothing to unpublish, only its own IO to retire.
+            connection_arc.abort_tasks();
+            return Err(crate::GossipError::Shutdown);
+        }
         if let Some(peer_id) = peer_id_opt.as_ref() {
             // Identity-keyed publish gate. This freshly-dialed OUTBOUND must not
             // displace an existing live session the tie-break says to keep. A
@@ -4338,7 +4490,18 @@ impl<T> ConnectionPool<T> {
         // comment. Without this the outbound path published a live
         // connection that the teardown paths later decremented, underflowing
         // `connection_counter`.
-        self.count_in_new_instance(stream_handle.instance_id());
+        if !self.count_in_new_instance(stream_handle.instance_id()) {
+            // Terminal close refused the count after the candidate was
+            // indexed. The close sweep covers anything it already committed;
+            // retire this candidate's own aliases and IO by identity.
+            drop(IdentifyGateGuard::new(
+                self,
+                addr,
+                connection_arc.clone(),
+                peer_id_opt.clone(),
+            ));
+            return Err(crate::GossipError::Shutdown);
+        }
         #[cfg(feature = "test-helpers")]
         if let Some(peer_id) = peer_id_opt.as_ref() {
             crate::lifecycle::record_test_helper_event(|sequence| {
@@ -4746,6 +4909,10 @@ impl<T> ConnectionPool<T> {
     /// peers' reciprocal alerts), then run the forced teardown, which aborts
     /// whatever has not exited and releases all pool state.
     pub async fn close_all_connections_gracefully(&self, bound: std::time::Duration) {
+        // Publications that arrive during the graceful window are refused
+        // rather than raced against the final sweep; existing sessions are
+        // left alone so they can close with `close_notify`.
+        self.refuse_new_publications();
         let mut handles: Vec<Arc<LockFreeStreamHandle>> = Vec::new();
         self.connections_by_addr.iter_sync(|_, connection| {
             handles.extend(connection.stream_handle.clone());
@@ -4769,7 +4936,7 @@ impl<T> ConnectionPool<T> {
                 "graceful connection close timed out; aborting the remaining IO tasks"
             );
         }
-        self.close_all_connections();
+        self.close_terminal();
     }
 
     /// Close all connections (for shutdown)
