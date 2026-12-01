@@ -3071,13 +3071,23 @@ pub(crate) enum SweepSchedule {
     Retired,
 }
 
-/// The ONE owner of the peer-supervisor sweep.
+/// The single-flight owner of one kind of maintenance work (the peer sweep, and
+/// the gossip rounds).
 ///
-/// The maintenance timer does not await a sweep; it asks this slot to run one.
-/// The slot holds at most one sweep task: a tick that finds it still running
-/// schedules nothing (and is counted), so a slow dial can never multiply
-/// sweeps. Retirement is terminal: it aborts the sweep and refuses new ones,
+/// The maintenance timer does not await this work; it asks a slot to run it.
+/// The slot holds at most one task: a request that finds it still running
+/// schedules no second one (and is counted), so a slow dial can never multiply
+/// work. Retirement is terminal: it aborts the task and refuses new ones,
 /// atomically under the slot lock.
+///
+/// Two entry points:
+/// * [`Self::try_start`]: run-once work (the sweep). A request that finds the
+///   task running is dropped; the next tick starts a fresh one.
+/// * [`Self::request_run`]: work whose requests must not be lost (gossip). A
+///   request that finds the task running sets a `rerun` flag; the task runs
+///   one more round before it exits. The exit decision and the flag are both
+///   taken under the slot lock, so a request cannot slip between "no more
+///   work" and "task finished".
 pub(crate) struct SweepSlot {
     state: std::sync::Mutex<SweepSlotState>,
     stats: Arc<MaintenanceStats>,
@@ -3087,6 +3097,15 @@ pub(crate) struct SweepSlot {
 struct SweepSlotState {
     retired: bool,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// A `request_run` arrived while the task was running.
+    rerun: bool,
+    /// The task has decided to exit (no rerun pending) but may not have
+    /// finished yet; a request now must start a new task, not set `rerun`.
+    exiting: bool,
+    /// Tasks that decided to exit and were replaced before finishing. They
+    /// are a few instructions from done, but are kept so retirement still
+    /// owns (and can join) them rather than detaching them.
+    draining: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl SweepSlot {
@@ -3101,48 +3120,123 @@ impl SweepSlot {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Spawn `make()` into the slot unless a sweep is already running or the
-    /// slot is retired. `make` is only called when a sweep will really start.
+    /// Common admission check. `Ok(())` means the slot is idle and the caller
+    /// may install a new task; `Err` is the answer to give instead.
+    fn admit(
+        &self,
+        state: &mut SweepSlotState,
+        rerun_when_busy: bool,
+    ) -> std::result::Result<(), SweepSchedule> {
+        if state.retired {
+            return Err(SweepSchedule::Retired);
+        }
+        state.draining.retain(|task| !task.is_finished());
+        if let Some(task) = state.task.take() {
+            if !task.is_finished() {
+                if state.exiting {
+                    state.draining.push(task);
+                } else {
+                    state.task = Some(task);
+                    if rerun_when_busy {
+                        state.rerun = true;
+                    }
+                    self.stats
+                        .ticks_skipped_busy
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(SweepSchedule::Busy);
+                }
+            } else if let Some(Err(err)) = futures::FutureExt::now_or_never(task)
+                && err.is_panic()
+            {
+                // Finished: collect its result without blocking so a panicked
+                // task is reported instead of silently replaced.
+                error!(error = %err, "maintenance task panicked");
+            }
+        }
+        state.rerun = false;
+        state.exiting = false;
+        Ok(())
+    }
+
+    /// Spawn `make()` into the slot unless a task is already running or the
+    /// slot is retired. `make` is only called when a task will really start.
     pub(crate) fn try_start<Fut>(&self, make: impl FnOnce() -> Fut) -> SweepSchedule
     where
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         let mut state = self.lock();
-        if state.retired {
-            return SweepSchedule::Retired;
-        }
-        if let Some(task) = state.task.take() {
-            if !task.is_finished() {
-                state.task = Some(task);
-                self.stats
-                    .ticks_skipped_busy
-                    .fetch_add(1, Ordering::Relaxed);
-                return SweepSchedule::Busy;
-            }
-            // Finished: collect its result without blocking so a panicked
-            // sweep is reported instead of silently replaced.
-            if let Some(Err(err)) = futures::FutureExt::now_or_never(task)
-                && err.is_panic()
-            {
-                error!(error = %err, "peer supervisor sweep panicked");
-            }
+        if let Err(outcome) = self.admit(&mut state, false) {
+            return outcome;
         }
         state.task = Some(tokio::spawn(make()));
         SweepSchedule::Started
     }
 
-    /// Terminal: abort the running sweep (if any) and refuse new ones. Returns
-    /// the aborted task so an async caller can join it.
-    pub(crate) fn retire(&self) -> Option<tokio::task::JoinHandle<()>> {
+    /// Ask for one more run of `round`, without losing the request. If no task
+    /// is running one is spawned; if one is, a follow-up run is guaranteed
+    /// after it. Each run is one `round()` future; requests that arrive while
+    /// a run is in flight coalesce into a single follow-up run.
+    pub(crate) fn request_run<Fut>(
+        self: &Arc<Self>,
+        round: impl Fn() -> Fut + Send + 'static,
+    ) -> SweepSchedule
+    where
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut state = self.lock();
+        if let Err(outcome) = self.admit(&mut state, true) {
+            return outcome;
+        }
+        let slot = self.clone();
+        state.task = Some(tokio::spawn(async move {
+            loop {
+                {
+                    let _gauge = SweepGauge::enter(&slot.stats);
+                    round().await;
+                }
+                if !slot.finish_or_rerun() {
+                    break;
+                }
+            }
+        }));
+        SweepSchedule::Started
+    }
+
+    /// Called by the task after a run: `true` if a request arrived meanwhile
+    /// (clearing it), else records that the task is exiting. Decided under the
+    /// same lock `request_run` uses.
+    fn finish_or_rerun(&self) -> bool {
+        let mut state = self.lock();
+        if state.retired {
+            return false;
+        }
+        if std::mem::take(&mut state.rerun) {
+            true
+        } else {
+            state.exiting = true;
+            false
+        }
+    }
+
+    /// Terminal: abort the running task(s) (if any) and refuse new ones.
+    /// Returns the aborted tasks so an async caller can join them.
+    pub(crate) fn retire(&self) -> Vec<tokio::task::JoinHandle<()>> {
         let mut state = self.lock();
         state.retired = true;
-        let task = state.task.take();
-        if let Some(task) = &task {
+        let mut tasks: Vec<_> = state.task.take().into_iter().collect();
+        tasks.append(&mut state.draining);
+        for task in &tasks {
             task.abort();
         }
-        task
+        tasks
     }
 }
+
+/// Gossip work kinds requested of the gossip owner; OR-ed into
+/// `GossipRegistry::gossip_requests`.
+pub(crate) const GOSSIP_PERIODIC: u8 = 1;
+pub(crate) const GOSSIP_PEER_LIST: u8 = 2;
+pub(crate) const GOSSIP_IMMEDIATE: u8 = 4;
 
 /// Maximum callbacks queued for the delivery worker.
 pub(crate) const CALLBACK_QUEUE_CAPACITY: usize = 256;
@@ -3390,6 +3484,13 @@ pub struct GossipRegistry<T = ()> {
     pub(crate) maintenance_stats: Arc<MaintenanceStats>,
     /// Sole owner of the peer-supervisor sweep task (R4).
     pub(crate) peer_sweep: Arc<SweepSlot>,
+    /// Observability for the gossip owner (rounds started / in flight).
+    pub(crate) gossip_stats: Arc<MaintenanceStats>,
+    /// Sole owner of the gossip-round task: periodic, peer-list and immediate
+    /// rounds all run here, never on the maintenance timer.
+    pub(crate) gossip_round: Arc<SweepSlot>,
+    /// Gossip work requested but not yet claimed by the owner (`GOSSIP_*`).
+    pub(crate) gossip_requests: Arc<std::sync::atomic::AtomicU8>,
     /// Bounded queue + single owned worker for application callbacks (R5).
     pub(crate) callbacks: Arc<CallbackQueue>,
     /// Last-known reachability per configured peer — used by the supervisor for
@@ -3492,6 +3593,9 @@ impl<T> Clone for GossipRegistry<T> {
             registration: self.registration.clone(),
             maintenance_stats: self.maintenance_stats.clone(),
             peer_sweep: self.peer_sweep.clone(),
+            gossip_stats: self.gossip_stats.clone(),
+            gossip_round: self.gossip_round.clone(),
+            gossip_requests: self.gossip_requests.clone(),
             callbacks: self.callbacks.clone(),
             peer_liveness_status: self.peer_liveness_status.clone(),
             client_only_peers: self.client_only_peers.clone(),
@@ -3770,6 +3874,7 @@ impl<T: 'static> GossipRegistry<T> {
                 as std::sync::Weak<dyn crate::registry_owner::RoutingPublisher>);
 
         let maintenance_stats = Arc::new(MaintenanceStats::default());
+        let gossip_stats = Arc::new(MaintenanceStats::default());
 
         Ok(Self {
             bind_addr,
@@ -3864,6 +3969,9 @@ impl<T: 'static> GossipRegistry<T> {
             registration: Arc::new(RegistrationBoundary::default()),
             maintenance_stats: maintenance_stats.clone(),
             peer_sweep: Arc::new(SweepSlot::new(maintenance_stats)),
+            gossip_round: Arc::new(SweepSlot::new(gossip_stats.clone())),
+            gossip_stats,
+            gossip_requests: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             callbacks: Arc::new(CallbackQueue::new(CALLBACK_QUEUE_CAPACITY)),
             peer_liveness_status: Arc::new(SccHashMap::default()),
             client_only_peers: Arc::new(crate::client_only::ClientOnlyPeers::default()),
@@ -4991,10 +5099,9 @@ impl<T: 'static> GossipRegistry<T> {
                 self.peer_liveness_handler.swap(None),
             )
         };
-        let retired_work: Vec<_> = [self.peer_sweep.retire(), self.callbacks.retire()]
-            .into_iter()
-            .flatten()
-            .collect();
+        let mut retired_work = self.peer_sweep.retire();
+        retired_work.extend(self.gossip_round.retire());
+        retired_work.extend(self.callbacks.retire());
         drop(displaced);
         retired_work
     }
@@ -38137,7 +38244,7 @@ mod maintenance_queue_tests {
         );
         eventually("sweep parked", || entered.load(AtomicOrdering::SeqCst) == 1).await;
 
-        let task = slot.retire().expect("a running sweep is handed back");
+        let task = slot.retire().pop().expect("a running sweep is handed back");
         let joined = tokio::time::timeout(WAIT, task).await.expect("join");
         assert!(joined.unwrap_err().is_cancelled());
         assert_eq!(
@@ -38151,6 +38258,103 @@ mod maintenance_queue_tests {
             }),
             SweepSchedule::Retired
         );
+    }
+
+    /// A request that arrives while the round is running is served by exactly
+    /// one follow-up round (requests coalesce), and rounds never overlap.
+    #[tokio::test]
+    async fn request_run_coalesces_requests_into_one_follow_up_and_never_overlaps() {
+        let slot = Arc::new(slot());
+        let gate = Arc::new(Semaphore::new(0));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let overlap = Arc::new(AtomicUsize::new(0));
+        let max_overlap = Arc::new(AtomicUsize::new(0));
+        let round = {
+            let (gate, runs, overlap, max_overlap) = (
+                gate.clone(),
+                runs.clone(),
+                overlap.clone(),
+                max_overlap.clone(),
+            );
+            move || {
+                let (gate, runs, overlap, max_overlap) = (
+                    gate.clone(),
+                    runs.clone(),
+                    overlap.clone(),
+                    max_overlap.clone(),
+                );
+                async move {
+                    runs.fetch_add(1, AtomicOrdering::SeqCst);
+                    let now = overlap.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                    max_overlap.fetch_max(now, AtomicOrdering::SeqCst);
+                    let _ = gate.acquire().await;
+                    overlap.fetch_sub(1, AtomicOrdering::SeqCst);
+                }
+            }
+        };
+
+        assert_eq!(slot.request_run(round.clone()), SweepSchedule::Started);
+        eventually("first round running", || {
+            runs.load(AtomicOrdering::SeqCst) == 1
+        })
+        .await;
+        for _ in 0..10 {
+            assert_eq!(slot.request_run(round.clone()), SweepSchedule::Busy);
+        }
+        assert_eq!(runs.load(AtomicOrdering::SeqCst), 1);
+
+        // Release one run at a time: the ten requests made during round 1 are
+        // served by exactly ONE follow-up, then the task goes idle.
+        gate.add_permits(1);
+        eventually("the follow-up round", || {
+            runs.load(AtomicOrdering::SeqCst) == 2
+        })
+        .await;
+        gate.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(runs.load(AtomicOrdering::SeqCst), 2, "no third round");
+        assert_eq!(max_overlap.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(
+            slot.stats.sweeps_max_in_flight.load(AtomicOrdering::SeqCst),
+            1
+        );
+
+        // Idle again: the next request starts a fresh task.
+        gate.add_permits(10);
+        eventually("idle slot restarts", || {
+            slot.request_run(round.clone()) == SweepSchedule::Started
+        })
+        .await;
+    }
+
+    /// Hammer the exit race: a request issued concurrently with the task's
+    /// decision to exit must never be lost. Every request count `n` made must
+    /// be followed by a run that began after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn request_run_never_loses_a_request_racing_task_exit() {
+        let slot = Arc::new(slot());
+        let requested = Arc::new(AtomicUsize::new(0));
+        let served = Arc::new(AtomicUsize::new(0));
+        let round = {
+            let (requested, served) = (requested.clone(), served.clone());
+            move || {
+                // A run serves every request made before it began.
+                let seen = requested.load(AtomicOrdering::SeqCst);
+                let served = served.clone();
+                async move {
+                    served.fetch_max(seen, AtomicOrdering::SeqCst);
+                }
+            }
+        };
+        for _ in 0..2000 {
+            requested.fetch_add(1, AtomicOrdering::SeqCst);
+            slot.request_run(round.clone());
+            tokio::task::yield_now().await;
+        }
+        eventually("every request to be served by a run", || {
+            served.load(AtomicOrdering::SeqCst) == requested.load(AtomicOrdering::SeqCst)
+        })
+        .await;
     }
 
     #[tokio::test]

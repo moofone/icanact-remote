@@ -3732,10 +3732,10 @@ mod tests {
 
         fn maintenance_cfg() -> GossipConfig {
             GossipConfig {
-                // Periodic gossip rounds are a separate timer arm (they dial
-                // and join their own sends inline); keep them out of the way
-                // so these tests isolate the peer sweep and callback paths.
-                gossip_interval: Duration::from_secs(3600),
+                // A normal, short gossip interval: gossip rounds run on their
+                // own owned task, so they must not disturb the sweep, cleanup
+                // or callback paths under test.
+                gossip_interval: Duration::from_millis(50),
                 cleanup_interval: Duration::from_millis(30),
                 peer_supervisor_interval: Duration::from_millis(30),
                 // Zero TTL: any known actor of an unconnected owner is stale,
@@ -4137,6 +4137,120 @@ mod tests {
             );
         }
 
+        /// Gossip rounds dial peers and so can stall; they must run on their own
+        /// owned single-flight task, never on the maintenance timer. A dial to
+        /// a configured peer held at the barrier must not stall cleanup or an
+        /// unrelated peer, must not multiply rounds, and must not lose an
+        /// immediate-gossip request made while the round is in flight.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn held_gossip_dial_does_not_stall_timer_and_immediate_request_is_not_lost() {
+            let handle = start_with(
+                "maint-held-gossip",
+                GossipConfig {
+                    // A normal, short gossip interval: periodic rounds are due
+                    // continuously while the dial is held.
+                    gossip_interval: Duration::from_millis(50),
+                    enable_peer_discovery: true,
+                    // The gossip dial is held for the connection timeout.
+                    connection_timeout: Duration::from_millis(1500),
+                    ..maintenance_cfg()
+                },
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut stalled = StalledPeer::bind().await;
+            let other_peer = crate::KeyPair::new_for_testing("maint-gossip-other").peer_id();
+            handle
+                .registry
+                .configure_peer(other_peer.clone(), refused_addr())
+                .await;
+            // A gossip-only peer: the supervisor sweep does not dial it, so the
+            // held dial below is the gossip round's own.
+            handle.registry.add_peer(stalled.addr).await;
+            stalled.wait_for_dial().await;
+            let held_at = Instant::now();
+
+            // The held dial must not delay the cleanup tick or the unrelated
+            // peer's sweep step.
+            plant_stale_actor(&handle, "stale-while-gossip-held");
+            tokio::time::timeout(Duration::from_millis(300), async {
+                loop {
+                    let cleaned = !handle
+                        .registry
+                        .actor_state
+                        .known_actors
+                        .contains_sync("stale-while-gossip-held");
+                    let other_swept =
+                        handle.registry.peer_liveness_reachable(&other_peer) == Some(false);
+                    if cleaned && other_swept {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "cleanup and the unrelated peer must progress while a gossip dial is held \
+                     (cleaned={}, other_swept={:?})",
+                    !handle
+                        .registry
+                        .actor_state
+                        .known_actors
+                        .contains_sync("stale-while-gossip-held"),
+                    handle.registry.peer_liveness_reachable(&other_peer),
+                )
+            });
+
+            // A gossip round is held in a dial; further ticks must not multiply it.
+            let gossip = handle.registry.gossip_stats.clone();
+            eventually("a gossip round to be held in its dial", || {
+                gossip.sweeps_in_flight.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let started_at_hold = gossip.sweeps_started.load(Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert!(
+                held_at.elapsed() < Duration::from_millis(1200),
+                "test precondition: still inside the dial hold"
+            );
+            assert_eq!(
+                gossip.sweeps_started.load(Ordering::SeqCst),
+                started_at_hold,
+                "periodic ticks during a held gossip round must not start another round"
+            );
+            assert_eq!(gossip.sweeps_max_in_flight.load(Ordering::SeqCst), 1);
+            assert!(
+                gossip.ticks_skipped_busy.load(Ordering::SeqCst) >= 3,
+                "ticks that find the round running must be skipped, and counted"
+            );
+
+            // An immediate request made during the hold is remembered...
+            handle.registry.trigger_immediate_peer_gossip();
+            eventually("the immediate request to be recorded", || {
+                handle.registry.gossip_requests.load(Ordering::SeqCst)
+                    & crate::registry::GOSSIP_IMMEDIATE
+                    != 0
+            })
+            .await;
+            // ...and delivered (claimed by a follow-up round) after the dial
+            // is released by its timeout.
+            eventually("the immediate request to be claimed after the hold", || {
+                handle.registry.gossip_requests.load(Ordering::SeqCst)
+                    & crate::registry::GOSSIP_IMMEDIATE
+                    == 0
+            })
+            .await;
+            assert!(
+                gossip.sweeps_started.load(Ordering::SeqCst) > started_at_hold,
+                "a follow-up round must carry the immediate request"
+            );
+            assert_eq!(gossip.sweeps_max_in_flight.load(Ordering::SeqCst), 1);
+
+            handle.shutdown_and_wait().await;
+            assert_eq!(gossip.sweeps_in_flight.load(Ordering::SeqCst), 0);
+        }
+
         /// A sweep over more configured peers than the dial limit runs them in
         /// waves: while every dial is held, at most `limit` are in flight, and
         /// the rest start as earlier ones release.
@@ -4148,6 +4262,9 @@ mod tests {
                 "maint-dial-fanout",
                 GossipConfig {
                     peer_sweep_dial_concurrency: LIMIT,
+                    // Gossip rounds dial known peers too; keep them out so only
+                    // the sweep's dials reach the stalled peers.
+                    gossip_interval: Duration::from_secs(3600),
                     ..maintenance_cfg()
                 },
             )
@@ -4161,10 +4278,7 @@ mod tests {
                 stalled.push((id, peer));
             }
             for (id, peer) in &stalled {
-                handle
-                    .registry
-                    .configure_peer(id.clone(), peer.addr)
-                    .await;
+                handle.registry.configure_peer(id.clone(), peer.addr).await;
             }
 
             let dialed = |stalled: &[(crate::PeerId, StalledPeer)]| {
@@ -4619,21 +4733,102 @@ async fn send_peer_list_gossip_round(registry: Arc<GossipRegistry>, immediate: b
     if tasks.is_empty() {
         return;
     }
-    let mut futures = Vec::new();
+    // JoinSet: the sends are owned by this future, so retiring the gossip owner
+    // (aborting it) aborts them too instead of detaching them.
+    let mut sends = tokio::task::JoinSet::new();
     for task in tasks {
         let registry_clone = registry.clone();
-        let future = tokio::spawn(async move {
+        sends.spawn(async move {
             if let Err(err) = send_gossip_message_zero_copy(task, registry_clone).await {
                 warn!(error = %err, immediate, "peer list gossip send failed");
             }
         });
-        futures.push(future);
     }
-    for future in futures {
-        if let Err(err) = future.await {
+    while let Some(joined) = sends.join_next().await {
+        if let Err(err) = joined {
             error!(error = %err, immediate, "peer list gossip task panicked");
         }
     }
+}
+
+/// One periodic gossip round: prepare, send to every selected peer (each send
+/// may dial), then apply the results. Runs on the gossip owner, never on the
+/// maintenance timer.
+async fn run_periodic_gossip_round(registry: &Arc<GossipRegistry>) {
+    // Step 1: Prepare gossip tasks while holding the lock briefly
+    let tasks = match registry.prepare_gossip_round().await {
+        Ok(tasks) => tasks,
+        Err(err) => {
+            if !registry.shutdown.load(Ordering::Acquire) {
+                error!(error = %err, "failed to prepare gossip round");
+            }
+            return;
+        }
+    };
+    if tasks.is_empty() {
+        return;
+    }
+
+    // Step 2: Execute all gossip tasks WITHOUT holding the registry lock.
+    // Zero-copy sending for each individual gossip message. The sends are
+    // owned by this future (JoinSet), so retirement aborts them with it.
+    let mut sends = tokio::task::JoinSet::new();
+    for task in tasks {
+        let registry_clone = registry.clone();
+        let peer_addr = task.peer_addr;
+        let sent_sequence = task.current_sequence;
+        sends.spawn(async move {
+            // Send the message using zero-copy persistent connections
+            let outcome = send_gossip_message_zero_copy(task, registry_clone).await;
+            GossipResult {
+                peer_addr,
+                sent_sequence,
+                outcome: gossip_send_outcome_to_result(outcome),
+            }
+        });
+    }
+    let mut results = Vec::new();
+    while let Some(joined) = sends.join_next().await {
+        match joined {
+            Ok(result) => results.push(result),
+            Err(err) => error!(error = %err, "gossip task panicked"),
+        }
+    }
+
+    // Step 3: Apply results while holding the lock briefly
+    if !registry.is_shutdown().await {
+        registry.apply_gossip_results(results).await;
+    }
+}
+
+/// One run of the gossip owner: claim every request made since the last run
+/// and perform it. Several requests of one kind coalesce into one round.
+async fn run_gossip_requests(registry: Arc<GossipRegistry>) {
+    let requests = registry.gossip_requests.swap(0, Ordering::AcqRel);
+    if requests == 0 || registry.shutdown.load(Ordering::Acquire) {
+        return;
+    }
+    if requests & crate::registry::GOSSIP_PERIODIC != 0 {
+        run_periodic_gossip_round(&registry).await;
+    }
+    if requests & crate::registry::GOSSIP_PEER_LIST != 0 {
+        send_peer_list_gossip_round(registry.clone(), false).await;
+    }
+    if requests & crate::registry::GOSSIP_IMMEDIATE != 0 {
+        send_peer_list_gossip_round(registry.clone(), true).await;
+    }
+}
+
+/// Record a gossip request and make sure the single owned gossip task will
+/// serve it. Never awaits: the maintenance timer calls this and moves on. A
+/// request made while a round is in flight is not lost: the flag stays set and
+/// the owner runs one follow-up round for it.
+fn request_gossip(registry: &Arc<GossipRegistry>, kind: u8) {
+    registry.gossip_requests.fetch_or(kind, Ordering::AcqRel);
+    let for_round = registry.clone();
+    registry
+        .gossip_round
+        .request_run(move || run_gossip_requests(for_round.clone()));
 }
 
 async fn start_gossip_timer(registry: Arc<GossipRegistry>) {
@@ -4678,21 +4873,12 @@ async fn start_gossip_timer(registry: Arc<GossipRegistry>) {
         "gossip timer started with non-blocking I/O"
     );
 
-    // R7: the immediate (urgent) peer-gossip round may dial peers, bounded only
-    // by connection_timeout. Running it inline in the select arm head-of-line
-    // blocks every other timer (periodic gossip, cleanup, supervisor).
-    // Detach it into a spawned task so the select loop keeps
-    // servicing other arms, and coalesce concurrent immediate rounds with a
-    // single in-flight gate so a flapping peer cannot pile up rounds.
-    //
-    // The `pending` flag preserves triggers that arrive while a round is
-    // already running: a peer-list change made after the running round took its
-    // snapshot would otherwise be dropped (the in-flight gate swallows the
-    // trigger) and wait for the periodic interval, defeating immediate
-    // propagation under churn. When the running round finishes it re-arms the
-    // immediate notifier if a trigger landed in the meantime.
-    let immediate_gossip_in_flight = Arc::new(AtomicBool::new(false));
-    let immediate_gossip_pending = Arc::new(AtomicBool::new(false));
+    // Gossip rounds (periodic, peer-list and immediate) dial peers, bounded
+    // only by connection_timeout. They therefore never run on this timer: each
+    // arm records a request and hands it to the registry's single owned gossip
+    // task (`request_gossip`), so a stalled dial cannot head-of-line block
+    // cleanup, the supervisor, or the other timers, rounds never multiply, and
+    // a request made during a round is served by one follow-up round.
 
     loop {
         tokio::select! {
@@ -4706,64 +4892,10 @@ async fn start_gossip_timer(registry: Arc<GossipRegistry>) {
                 let jitter = Duration::from_millis(jitter_ms);
                 next_gossip_tick = next_gossip_deadline(Instant::now(), gossip_interval, jitter);
 
-                // Step 1: Prepare gossip tasks while holding the lock briefly
-                let tasks = {
-                    if registry.is_shutdown().await {
-                        break;
-                    }
-                    match registry.prepare_gossip_round().await {
-                        Ok(tasks) => tasks,
-                        Err(err) => {
-                            error!(error = %err, "failed to prepare gossip round");
-                            continue;
-                        }
-                    }
-                };
-
-                if tasks.is_empty() {
-                    continue;
+                if registry.is_shutdown().await {
+                    break;
                 }
-
-                // Step 2: Execute all gossip tasks WITHOUT holding the registry lock
-                // Use zero-copy optimized sending for each individual gossip message
-                let results = {
-                    let mut futures = Vec::new();
-
-                    for task in tasks {
-                        let registry_clone = registry.clone();
-                        let peer_addr = task.peer_addr;
-                        let sent_sequence = task.current_sequence;
-                        let future = tokio::spawn(async move {
-                            // Send the message using zero-copy persistent connections
-                            let outcome = send_gossip_message_zero_copy(task, registry_clone).await;
-                            GossipResult {
-                                peer_addr,
-                                sent_sequence,
-                                outcome: gossip_send_outcome_to_result(outcome),
-                            }
-                        });
-                        futures.push(future);
-                    }
-
-                    // Wait for all gossip operations to complete concurrently
-                    let mut results = Vec::new();
-                    for future in futures {
-                        match future.await {
-                            Ok(result) => results.push(result),
-                            Err(err) => {
-                                error!(error = %err, "gossip task panicked");
-                            }
-                        }
-                    }
-                    results
-                };
-
-                // Step 3: Apply results while holding the lock briefly
-                {
-                    if !registry.is_shutdown().await {
-                        registry.apply_gossip_results(results).await;
-                    }
-                }
+                request_gossip(&registry, crate::registry::GOSSIP_PERIODIC);
             }
             _ = cleanup_timer.tick() => {
                 if registry.is_shutdown().await {
@@ -4805,48 +4937,13 @@ async fn start_gossip_timer(registry: Arc<GossipRegistry>) {
             if registry.is_shutdown().await {
                 break;
             }
-            send_peer_list_gossip_round(registry.clone(), false).await;
+            request_gossip(&registry, crate::registry::GOSSIP_PEER_LIST);
         }
         _ = registry.wait_immediate_peer_gossip() => {
             if registry.is_shutdown().await {
                 break;
             }
-            // Record the trigger *before* contending for the gate so a worker
-            // that is about to finish cannot miss it (see the re-arm below).
-            immediate_gossip_pending.store(true, Ordering::SeqCst);
-            // Coalesce: only one immediate round runs at a time.
-            if !immediate_gossip_in_flight.swap(true, Ordering::SeqCst) {
-                let registry_for_round = registry.clone();
-                let in_flight = immediate_gossip_in_flight.clone();
-                let pending = immediate_gossip_pending.clone();
-                tokio::spawn(async move {
-                    loop {
-                        // Claim the currently-pending work for this iteration.
-                        pending.store(false, Ordering::SeqCst);
-                        // Don't start (or keep running) an immediate round
-                        // during shutdown.
-                        if registry_for_round.is_shutdown().await {
-                            break;
-                        }
-                        send_peer_list_gossip_round(registry_for_round.clone(), true).await;
-                        // A trigger that arrived during the round re-set
-                        // `pending`; service the newer state in another
-                        // iteration before releasing the gate.
-                        if !pending.load(Ordering::SeqCst) {
-                            break;
-                        }
-                    }
-                    in_flight.store(false, Ordering::SeqCst);
-                    // A trigger that landed after the final claim but before the
-                    // gate was released set `pending` while the select arm saw
-                    // the gate still held (so it skipped). Re-arm the immediate
-                    // notifier so that change is not stranded until the periodic
-                    // interval.
-                    if pending.load(Ordering::SeqCst) {
-                        registry_for_round.trigger_immediate_peer_gossip();
-                    }
-                });
-            }
+            request_gossip(&registry, crate::registry::GOSSIP_IMMEDIATE);
         }
         }
     }
@@ -6929,7 +7026,6 @@ mod framing_tests {
     };
     use crate::{MessageType, framing, registry::RegistryMessage};
     use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn read_frame(frame: Vec<u8>) -> MessageReadResult {
@@ -7001,80 +7097,6 @@ mod framing_tests {
         assert!(
             result.is_err(),
             "first read on an idle stream must elapse, not hang"
-        );
-    }
-
-    /// R7: documents the immediate-gossip coalescing contract used in the
-    /// gossip select loop. A single in-flight gate ensures concurrent immediate
-    /// rounds do not pile up: repeated triggers while a round is in flight do not
-    /// spawn additional rounds, and once the round finishes the gate reopens.
-    /// This is the mechanism that prevents a flapping peer from head-of-line
-    /// blocking (or flooding) the timer loop.
-    #[tokio::test]
-    async fn immediate_gossip_coalesces_and_preserves_triggers_while_in_flight() {
-        use std::sync::atomic::AtomicUsize;
-        let in_flight = std::sync::Arc::new(AtomicBool::new(false));
-        let pending = std::sync::Arc::new(AtomicBool::new(false));
-        let rounds_spawned = std::sync::Arc::new(AtomicUsize::new(0));
-        let rearms = std::sync::Arc::new(AtomicUsize::new(0));
-
-        // Mirror of the select-arm trigger handling (R7): record the trigger in
-        // `pending` before contending for the gate, then spawn a round only if
-        // the gate was free.
-        let trigger = |in_flight: std::sync::Arc<AtomicBool>,
-                       pending: std::sync::Arc<AtomicBool>,
-                       rounds: std::sync::Arc<AtomicUsize>| {
-            pending.store(true, Ordering::SeqCst);
-            if !in_flight.swap(true, Ordering::SeqCst) {
-                rounds.fetch_add(1, Ordering::SeqCst);
-            }
-        };
-        // Mirror of the worker exit: release the gate, then re-arm if a trigger
-        // landed while the gate was held.
-        let finish_round = |in_flight: std::sync::Arc<AtomicBool>,
-                            pending: std::sync::Arc<AtomicBool>,
-                            rearms: std::sync::Arc<AtomicUsize>| {
-            in_flight.store(false, Ordering::SeqCst);
-            if pending.load(Ordering::SeqCst) {
-                rearms.fetch_add(1, Ordering::SeqCst);
-            }
-        };
-
-        // First trigger starts a round; the worker claims the pending work.
-        trigger(in_flight.clone(), pending.clone(), rounds_spawned.clone());
-        pending.store(false, Ordering::SeqCst); // worker claims current state
-        assert_eq!(rounds_spawned.load(Ordering::SeqCst), 1);
-
-        // Three rapid triggers while the round is still in flight: they coalesce
-        // (no new round spawned) but must NOT be lost.
-        trigger(in_flight.clone(), pending.clone(), rounds_spawned.clone());
-        trigger(in_flight.clone(), pending.clone(), rounds_spawned.clone());
-        trigger(in_flight.clone(), pending.clone(), rounds_spawned.clone());
-        assert_eq!(
-            rounds_spawned.load(Ordering::SeqCst),
-            1,
-            "concurrent immediate triggers must coalesce into a single round"
-        );
-        assert!(
-            pending.load(Ordering::SeqCst),
-            "triggers arriving during the round must be preserved, not dropped"
-        );
-
-        // Round completes: the preserved trigger must re-arm a follow-up.
-        finish_round(in_flight.clone(), pending.clone(), rearms.clone());
-        assert_eq!(
-            rearms.load(Ordering::SeqCst),
-            1,
-            "a trigger that arrived mid-round must re-arm a follow-up round"
-        );
-
-        // The re-arm fires a fresh trigger which spawns the follow-up round
-        // that propagates the newer peer-list state.
-        trigger(in_flight.clone(), pending.clone(), rounds_spawned.clone());
-        assert_eq!(
-            rounds_spawned.load(Ordering::SeqCst),
-            2,
-            "the re-armed follow-up round must run"
         );
     }
 
