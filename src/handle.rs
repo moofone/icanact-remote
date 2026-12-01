@@ -795,13 +795,16 @@ impl<T> GossipRegistryHandle<T> {
         // loop so the registry's orderly close below can finish them.
         self._server_control.advance(ServerPhase::Draining);
 
+        // Aborted, then joined to termination: a timeout that dropped the
+        // handle would detach a task that has not yet observed cancellation
+        // (warned about after 1s, never abandoned).
         if let Some(handle) = self._timer_handle.take() {
             handle.abort();
-            let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
+            crate::registry::join_retired_task(handle).await;
         }
         if let Some(handle) = self._monitor_handle.take() {
             handle.abort();
-            let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
+            crate::registry::join_retired_task(handle).await;
         }
 
         // Final cleanup after all background tasks are canceled.
@@ -4251,6 +4254,51 @@ mod tests {
             assert_eq!(gossip.sweeps_in_flight.load(Ordering::SeqCst), 0);
         }
 
+        /// `shutdown_and_wait` must own the maintenance timer until it ends: an
+        /// aborted timer task that cannot observe cancellation promptly (here a
+        /// non-yielding step inside the cleanup arm) must not be detached by a
+        /// join timeout.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn shutdown_and_wait_does_not_detach_a_timer_that_cannot_stop_promptly() {
+            let handle = start("maint-shutdown-timer").await;
+            let addr = handle.registry.bind_addr;
+            let entered = Arc::new(AtomicBool::new(false));
+            let finished = Arc::new(AtomicBool::new(false));
+            {
+                let (entered, finished) = (entered.clone(), finished.clone());
+                let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    if !entered.swap(true, Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1500));
+                        finished.store(true, Ordering::SeqCst);
+                    }
+                });
+                super::super::TIMER_TEST_HOOKS
+                    .lock()
+                    .unwrap()
+                    .insert(addr, hook);
+            }
+            // Blocking poll: the held timer pins a worker and can stall runtime timers.
+            let deadline = std::time::Instant::now() + WAIT;
+            while !entered.load(Ordering::SeqCst) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the timer never reached the cleanup arm"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            let started = Instant::now();
+            handle.shutdown_and_wait().await;
+            let returned_after = started.elapsed();
+            super::super::TIMER_TEST_HOOKS.lock().unwrap().remove(&addr);
+
+            assert!(
+                finished.load(Ordering::SeqCst),
+                "shutdown_and_wait returned after {returned_after:?} while the aborted timer \
+                 task was still running: its join handle was dropped, detaching it"
+            );
+        }
+
         /// A sweep over more configured peers than the dial limit runs them in
         /// waves: while every dial is held, at most `limit` are in flight, and
         /// the rest start as earlier ones release.
@@ -4831,6 +4879,26 @@ fn request_gossip(registry: &Arc<GossipRegistry>, kind: u8) {
         .request_run(move || run_gossip_requests(for_round.clone()));
 }
 
+/// Test seam: a hook run on the maintenance timer task itself (at the top of
+/// the cleanup arm), keyed by the registry's bind address, so a test can make
+/// the timer unable to observe cancellation promptly.
+#[cfg(test)]
+static TIMER_TEST_HOOKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<SocketAddr, Arc<dyn Fn() + Send + Sync>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+fn run_timer_test_hook(addr: SocketAddr) {
+    let hook = TIMER_TEST_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&addr)
+        .cloned();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 async fn start_gossip_timer(registry: Arc<GossipRegistry>) {
     debug!("start_gossip_timer function called");
 
@@ -4901,6 +4969,8 @@ async fn start_gossip_timer(registry: Arc<GossipRegistry>) {
                 if registry.is_shutdown().await {
                     break;
                 }
+                #[cfg(test)]
+                run_timer_test_hook(registry.bind_addr);
                 registry.cleanup_stale_actors().await;
                 // Clean up peers that have been dead for too long
                 registry.cleanup_dead_peers().await;

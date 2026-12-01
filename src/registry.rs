@@ -3471,6 +3471,30 @@ impl CallbackQueue {
     }
 }
 
+/// Await a retired (already aborted) task to termination. Tokio
+/// cancellation is cooperative: a task blocked in non-yielding code (an
+/// application callback) only ends when that code returns. Dropping its
+/// `JoinHandle` on a timeout would DETACH it, leaving it running past
+/// shutdown, so ownership is kept until the task has actually ended; a
+/// slow one is reported after one second but never abandoned.
+pub(crate) async fn join_retired_task(mut task: tokio::task::JoinHandle<()>) {
+    let result = match tokio::time::timeout(Duration::from_secs(1), &mut task).await {
+        Ok(result) => result,
+        Err(_) => {
+            warn!(
+                "retired maintenance task still running after 1s (a callback ignoring \
+                 cancellation?); shutdown keeps waiting for it to finish"
+            );
+            task.await
+        }
+    };
+    if let Err(err) = result
+        && err.is_panic()
+    {
+        error!(error = %err, "retired maintenance task panicked");
+    }
+}
+
 pub struct GossipRegistry<T = ()> {
     // Immutable config
     pub bind_addr: SocketAddr,
@@ -12476,30 +12500,6 @@ impl<T: 'static> GossipRegistry<T> {
         }
     }
 
-    /// Await a retired (already aborted) task to termination. Tokio
-    /// cancellation is cooperative: a task blocked in non-yielding code (an
-    /// application callback) only ends when that code returns. Dropping its
-    /// `JoinHandle` on a timeout would DETACH it, leaving it running past
-    /// shutdown, so ownership is kept until the task has actually ended; a
-    /// slow one is reported after one second but never abandoned.
-    async fn join_retired_task(mut task: tokio::task::JoinHandle<()>) {
-        let result = match tokio::time::timeout(Duration::from_secs(1), &mut task).await {
-            Ok(result) => result,
-            Err(_) => {
-                warn!(
-                    "retired maintenance task still running after 1s (a callback ignoring \
-                     cancellation?); shutdown keeps waiting for it to finish"
-                );
-                task.await
-            }
-        };
-        if let Err(err) = result
-            && err.is_panic()
-        {
-            error!(error = %err, "retired maintenance task panicked");
-        }
-    }
-
     /// Shutdown the registry
     pub async fn shutdown(&self) {
         debug!("shutting down gossip registry");
@@ -12522,7 +12522,7 @@ impl<T: 'static> GossipRegistry<T> {
         // The sweep and callback worker are retired with it and joined here, so
         // no scheduled work outlives `shutdown().await`.
         for task in self.retire_registration() {
-            Self::join_retired_task(task).await;
+            join_retired_task(task).await;
         }
 
         // Close all connections in the pool: orderly TLS close first (bounded),
