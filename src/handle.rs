@@ -3716,6 +3716,420 @@ mod tests {
         // The port must be free again immediately: the cancelled bind dropped it.
         std::net::TcpListener::bind(addr).expect("port must be released after cancelled bind");
     }
+
+    /// R4/R5: the maintenance timer only *schedules* peer sweeps and
+    /// application callbacks; it never awaits either inline. Every wait is
+    /// bounded by a timeout so a regression is an assertion, not a hang.
+    mod maintenance_scheduling {
+        use super::*;
+        use crate::registry::PeerLivenessHandler;
+        use futures::future::BoxFuture;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+        use tokio::sync::{Semaphore, mpsc};
+
+        const WAIT: Duration = Duration::from_secs(5);
+
+        fn maintenance_cfg() -> GossipConfig {
+            GossipConfig {
+                // Periodic gossip rounds are a separate timer arm (they dial
+                // and join their own sends inline); keep them out of the way
+                // so these tests isolate the peer sweep and callback paths.
+                gossip_interval: Duration::from_secs(3600),
+                cleanup_interval: Duration::from_millis(30),
+                peer_supervisor_interval: Duration::from_millis(30),
+                // Zero TTL: any known actor of an unconnected owner is stale,
+                // so its removal proves the cleanup tick ran.
+                actor_ttl: Duration::ZERO,
+                ask_window: 1024,
+                ..Default::default()
+            }
+        }
+
+        async fn start(seed: &str) -> GossipRegistryHandle<TestTlsBootstrap> {
+            let keypair = crate::KeyPair::new_for_testing(seed);
+            GossipRegistryHandle::new_with_transport_stack(
+                "127.0.0.1:0".parse().unwrap(),
+                keypair.to_secret_key(),
+                Some(maintenance_cfg()),
+                TestTlsBootstrap,
+            )
+            .await
+            .expect("start registry")
+        }
+
+        /// A loopback port nothing listens on: a dial is refused at once.
+        fn refused_addr() -> SocketAddr {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        }
+
+        /// Accepts TCP and then says nothing: a dial over TLS parks in the
+        /// handshake until the supervisor's per-attempt budget fires.
+        struct StalledPeer {
+            addr: SocketAddr,
+            accepted_rx: mpsc::UnboundedReceiver<()>,
+            sockets: Arc<std::sync::Mutex<Vec<tokio::net::TcpStream>>>,
+            task: tokio::task::JoinHandle<()>,
+        }
+
+        impl StalledPeer {
+            async fn bind() -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (tx, accepted_rx) = mpsc::unbounded_channel();
+                let sockets = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let held = sockets.clone();
+                let task = tokio::spawn(async move {
+                    while let Ok((socket, _)) = listener.accept().await {
+                        held.lock().unwrap().push(socket);
+                        let _ = tx.send(());
+                    }
+                });
+                Self {
+                    addr,
+                    accepted_rx,
+                    sockets,
+                    task,
+                }
+            }
+
+            async fn wait_for_dial(&mut self) {
+                tokio::time::timeout(WAIT, self.accepted_rx.recv())
+                    .await
+                    .expect("the supervisor never dialed the stalled peer")
+                    .expect("accept loop ended");
+            }
+
+            fn accepted(&self) -> usize {
+                self.sockets.lock().unwrap().len()
+            }
+        }
+
+        impl Drop for StalledPeer {
+            fn drop(&mut self) {
+                self.task.abort();
+            }
+        }
+
+        struct DropCount(Arc<AtomicUsize>);
+        impl Drop for DropCount {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        /// Liveness handler whose callbacks park on a gate until released.
+        struct GatedLiveness {
+            gate: Semaphore,
+            entered: AtomicUsize,
+            delivered: std::sync::Mutex<Vec<(crate::PeerId, bool)>>,
+            future_drops: Arc<AtomicUsize>,
+        }
+
+        impl GatedLiveness {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    gate: Semaphore::new(0),
+                    entered: AtomicUsize::new(0),
+                    delivered: std::sync::Mutex::new(Vec::new()),
+                    future_drops: Arc::new(AtomicUsize::new(0)),
+                })
+            }
+
+            fn release(&self) {
+                self.gate.add_permits(1_000);
+            }
+
+            fn delivered_peers(&self) -> Vec<crate::PeerId> {
+                self.delivered
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(peer, _)| peer.clone())
+                    .collect()
+            }
+        }
+
+        impl PeerLivenessHandler for GatedLiveness {
+            fn handle_peer_liveness(
+                &self,
+                peer_id: crate::PeerId,
+                _addr: SocketAddr,
+                reachable: bool,
+                _reason: String,
+            ) -> BoxFuture<'_, ()> {
+                Box::pin(async move {
+                    let _drop = DropCount(self.future_drops.clone());
+                    self.entered.fetch_add(1, Ordering::SeqCst);
+                    let _permit = self.gate.acquire().await;
+                    self.delivered.lock().unwrap().push((peer_id, reachable));
+                })
+            }
+        }
+
+        async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+            tokio::time::timeout(WAIT, async {
+                while !cond() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for: {what}"));
+        }
+
+        fn plant_stale_actor(handle: &GossipRegistryHandle<TestTlsBootstrap>, name: &str) {
+            let owner = crate::KeyPair::new_for_testing("stale-actor-owner").peer_id();
+            let _ = handle.registry.actor_state.known_actors.upsert_sync(
+                name.to_string(),
+                crate::RemoteActorLocation::new_with_peer("127.0.0.1:9".parse().unwrap(), owner),
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn held_liveness_callback_does_not_stall_cleanup_or_other_peers() {
+            let handle = start("maint-held-callback").await;
+            let handler = GatedLiveness::new();
+            handle
+                .registry
+                .set_peer_liveness_handler(handler.clone())
+                .await;
+
+            let peer_a = crate::KeyPair::new_for_testing("maint-cb-peer-a").peer_id();
+            let peer_b = crate::KeyPair::new_for_testing("maint-cb-peer-b").peer_id();
+            handle
+                .registry
+                .configure_peer(peer_a.clone(), refused_addr())
+                .await;
+            handle
+                .registry
+                .configure_peer(peer_b.clone(), refused_addr())
+                .await;
+
+            // The first edge's callback is now parked at the gate.
+            eventually("a liveness callback to be entered", || {
+                handler.entered.load(Ordering::SeqCst) >= 1
+            })
+            .await;
+            let sweeps_at_hold = handle
+                .registry
+                .maintenance_stats
+                .sweeps_started
+                .load(Ordering::SeqCst);
+
+            // Cleanup must keep running while the callback is parked.
+            plant_stale_actor(&handle, "stale-while-callback-held");
+            eventually("stale actor cleanup while a callback is held", || {
+                !handle
+                    .registry
+                    .actor_state
+                    .known_actors
+                    .contains_sync("stale-while-callback-held")
+            })
+            .await;
+
+            // ...and so must the sweep, for every configured peer.
+            eventually("both peers swept while a callback is held", || {
+                handle.registry.peer_liveness_reachable(&peer_a) == Some(false)
+                    && handle.registry.peer_liveness_reachable(&peer_b) == Some(false)
+            })
+            .await;
+            eventually("further sweeps while a callback is held", || {
+                handle
+                    .registry
+                    .maintenance_stats
+                    .sweeps_started
+                    .load(Ordering::SeqCst)
+                    >= sweeps_at_hold + 3
+            })
+            .await;
+            assert_eq!(
+                handler.delivered_peers().len(),
+                0,
+                "the barrier is still held: nothing delivered yet"
+            );
+
+            // Releasing the barrier delivers every queued edge, in order.
+            handler.release();
+            eventually("both parked/queued liveness edges to be delivered", || {
+                handler.delivered_peers().len() == 2
+            })
+            .await;
+            let delivered = handler.delivered_peers();
+            assert!(delivered.contains(&peer_a) && delivered.contains(&peer_b));
+
+            handle.shutdown_and_wait().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn held_dial_does_not_stall_cleanup_or_unrelated_peer_and_sweeps_do_not_multiply() {
+            let handle = start("maint-held-dial").await;
+            // Let the timer's immediate first tick (an empty sweep) finish so
+            // both peers are in the snapshot of the sweep we hold.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut stalled = StalledPeer::bind().await;
+            let stalled_peer = crate::KeyPair::new_for_testing("maint-dial-stalled").peer_id();
+            let other_peer = crate::KeyPair::new_for_testing("maint-dial-other").peer_id();
+            // The unrelated peer is configured first, so any sweep that
+            // contains the stalled peer also contains it.
+            handle
+                .registry
+                .configure_peer(other_peer.clone(), refused_addr())
+                .await;
+            handle
+                .registry
+                .configure_peer(stalled_peer.clone(), stalled.addr)
+                .await;
+
+            stalled.wait_for_dial().await;
+            let held_at = Instant::now();
+            // Count from the sweep that is now held in the dial.
+            let stats = &handle.registry.maintenance_stats;
+            assert_eq!(
+                stats.sweeps_in_flight.load(Ordering::SeqCst),
+                1,
+                "test precondition: one sweep is held in the dial"
+            );
+            let sweeps_at_hold = stats.sweeps_started.load(Ordering::SeqCst);
+
+            // The held dial must not delay the cleanup tick or the unrelated
+            // peer's sweep step (the dial itself is held for several hundred ms).
+            plant_stale_actor(&handle, "stale-while-dial-held");
+            tokio::time::timeout(Duration::from_millis(250), async {
+                loop {
+                    let cleaned = !handle
+                        .registry
+                        .actor_state
+                        .known_actors
+                        .contains_sync("stale-while-dial-held");
+                    let other_swept =
+                        handle.registry.peer_liveness_reachable(&other_peer) == Some(false);
+                    if cleaned && other_swept {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "cleanup and the unrelated peer must progress while a dial is held \
+                     (cleaned={}, other_swept={:?})",
+                    !handle
+                        .registry
+                        .actor_state
+                        .known_actors
+                        .contains_sync("stale-while-dial-held"),
+                    handle.registry.peer_liveness_reachable(&other_peer),
+                )
+            });
+
+            // Many supervisor ticks elapse while that sweep is held; none may
+            // start a second sweep or a second dial.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(
+                held_at.elapsed() < Duration::from_millis(350),
+                "test precondition: still inside the dial hold"
+            );
+            assert_eq!(
+                stats.sweeps_started.load(Ordering::SeqCst),
+                sweeps_at_hold,
+                "ticks during a held sweep must not start another sweep (elapsed={:?}, inflight={}, skipped={})",
+                held_at.elapsed(),
+                stats.sweeps_in_flight.load(Ordering::SeqCst),
+                stats.ticks_skipped_busy.load(Ordering::SeqCst),
+            );
+            assert_eq!(stats.sweeps_max_in_flight.load(Ordering::SeqCst), 1);
+            assert!(
+                stats.ticks_skipped_busy.load(Ordering::SeqCst) >= 3,
+                "ticks that find the sweep running must be skipped, and counted"
+            );
+            assert_eq!(stalled.accepted(), 1, "exactly one dial reached the peer");
+
+            handle.shutdown_and_wait().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn shutdown_retires_the_held_sweep_and_schedules_nothing_more() {
+            let handle = start("maint-shutdown-sweep").await;
+            let mut stalled = StalledPeer::bind().await;
+            let peer = crate::KeyPair::new_for_testing("maint-shutdown-stalled").peer_id();
+            handle
+                .registry
+                .configure_peer(peer.clone(), stalled.addr)
+                .await;
+            stalled.wait_for_dial().await;
+            let registry = handle.registry.clone();
+            assert_eq!(
+                registry
+                    .maintenance_stats
+                    .sweeps_in_flight
+                    .load(Ordering::SeqCst),
+                1,
+                "test precondition: the sweep is held in the dial"
+            );
+
+            handle.shutdown_and_wait().await;
+
+            assert_eq!(
+                registry
+                    .maintenance_stats
+                    .sweeps_in_flight
+                    .load(Ordering::SeqCst),
+                0,
+                "shutdown_and_wait must have retired (aborted and joined) the held sweep"
+            );
+            let started = registry
+                .maintenance_stats
+                .sweeps_started
+                .load(Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(
+                registry
+                    .maintenance_stats
+                    .sweeps_started
+                    .load(Ordering::SeqCst),
+                started,
+                "no sweep may be scheduled after shutdown"
+            );
+            assert_eq!(stalled.accepted(), 1, "no dial after shutdown");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn shutdown_retires_the_callback_worker_and_releases_the_held_callback() {
+            let handle = start("maint-shutdown-callback").await;
+            let handler = GatedLiveness::new();
+            let weak_handler = Arc::downgrade(&handler);
+            handle
+                .registry
+                .set_peer_liveness_handler(handler.clone())
+                .await;
+            let peer = crate::KeyPair::new_for_testing("maint-shutdown-cb-peer").peer_id();
+            handle
+                .registry
+                .configure_peer(peer.clone(), refused_addr())
+                .await;
+            eventually("a liveness callback to be entered", || {
+                handler.entered.load(Ordering::SeqCst) >= 1
+            })
+            .await;
+            let drops = handler.future_drops.clone();
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+            handle.shutdown_and_wait().await;
+
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                1,
+                "the parked callback future must be dropped (aborted) by shutdown"
+            );
+            drop(handler);
+            assert!(
+                weak_handler.upgrade().is_none(),
+                "shutdown must not retain the handler through a queued/in-flight callback"
+            );
+        }
+    }
 }
 
 fn is_sandbox_eperm(err: &std::io::Error) -> bool {
@@ -4232,7 +4646,10 @@ async fn start_gossip_timer(registry: Arc<GossipRegistry>) {
                 }
                 // Keep a direct p2p connection to every required peer alive +
                 // emit liveness. Point-to-point only — no gossip, no broadcast.
-                registry.supervise_configured_peers().await;
+                // The timer only SCHEDULES the sweep into its single owned
+                // slot; it never awaits a dial or an application callback, so
+                // cleanup and the other timers keep their cadence.
+                registry.schedule_peer_sweep();
             }
             // Peer gossip timer - for peer list gossip (Phase 4)
             _ = async {

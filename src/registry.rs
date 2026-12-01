@@ -3029,6 +3029,284 @@ impl RegistrationBoundary {
     }
 }
 
+/// Observability for the maintenance scheduler (peer sweep). `started` counts
+/// sweep bodies entered; `in_flight`/`max_in_flight` prove a sweep is never
+/// multiplied; `ticks_skipped_busy` counts timer ticks that found the sweep
+/// still running and (correctly) scheduled nothing.
+#[derive(Default)]
+pub(crate) struct MaintenanceStats {
+    pub(crate) sweeps_started: AtomicU64,
+    pub(crate) sweeps_in_flight: AtomicU64,
+    pub(crate) sweeps_max_in_flight: AtomicU64,
+    pub(crate) ticks_skipped_busy: AtomicU64,
+}
+
+/// RAII gauge for one sweep body: in-flight is decremented however the sweep
+/// ends (completion, panic, or abort at shutdown).
+struct SweepGauge(Arc<MaintenanceStats>);
+
+impl SweepGauge {
+    fn enter(stats: &Arc<MaintenanceStats>) -> Self {
+        stats.sweeps_started.fetch_add(1, Ordering::SeqCst);
+        let now = stats.sweeps_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        stats.sweeps_max_in_flight.fetch_max(now, Ordering::SeqCst);
+        Self(stats.clone())
+    }
+}
+
+impl Drop for SweepGauge {
+    fn drop(&mut self) {
+        self.0.sweeps_in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Outcome of asking the sweep slot to run a sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SweepSchedule {
+    /// A new sweep was spawned into the slot.
+    Started,
+    /// The previous sweep is still running; nothing was scheduled.
+    Busy,
+    /// The slot is retired (shutdown); nothing will ever be scheduled.
+    Retired,
+}
+
+/// The ONE owner of the peer-supervisor sweep.
+///
+/// The maintenance timer does not await a sweep; it asks this slot to run one.
+/// The slot holds at most one sweep task: a tick that finds it still running
+/// schedules nothing (and is counted), so a slow dial can never multiply
+/// sweeps. Retirement is terminal: it aborts the sweep and refuses new ones,
+/// atomically under the slot lock.
+pub(crate) struct SweepSlot {
+    state: std::sync::Mutex<SweepSlotState>,
+    stats: Arc<MaintenanceStats>,
+}
+
+#[derive(Default)]
+struct SweepSlotState {
+    retired: bool,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl SweepSlot {
+    fn new(stats: Arc<MaintenanceStats>) -> Self {
+        Self {
+            state: std::sync::Mutex::new(SweepSlotState::default()),
+            stats,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SweepSlotState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Spawn `make()` into the slot unless a sweep is already running or the
+    /// slot is retired. `make` is only called when a sweep will really start.
+    pub(crate) fn try_start<Fut>(&self, make: impl FnOnce() -> Fut) -> SweepSchedule
+    where
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut state = self.lock();
+        if state.retired {
+            return SweepSchedule::Retired;
+        }
+        if let Some(task) = state.task.take() {
+            if !task.is_finished() {
+                state.task = Some(task);
+                self.stats
+                    .ticks_skipped_busy
+                    .fetch_add(1, Ordering::Relaxed);
+                return SweepSchedule::Busy;
+            }
+            // Finished: collect its result without blocking so a panicked
+            // sweep is reported instead of silently replaced.
+            if let Some(Err(err)) = futures::FutureExt::now_or_never(task)
+                && err.is_panic()
+            {
+                error!(error = %err, "peer supervisor sweep panicked");
+            }
+        }
+        state.task = Some(tokio::spawn(make()));
+        SweepSchedule::Started
+    }
+
+    /// Terminal: abort the running sweep (if any) and refuse new ones. Returns
+    /// the aborted task so an async caller can join it.
+    pub(crate) fn retire(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let mut state = self.lock();
+        state.retired = true;
+        let task = state.task.take();
+        if let Some(task) = &task {
+            task.abort();
+        }
+        task
+    }
+}
+
+/// Maximum callbacks queued for the delivery worker.
+pub(crate) const CALLBACK_QUEUE_CAPACITY: usize = 256;
+
+type CallbackJob = BoxFuture<'static, ()>;
+
+/// Outcome of [`CallbackQueue::enqueue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnqueueOutcome {
+    Queued,
+    /// Queued, but the queue was full so the OLDEST pending callback was
+    /// dropped to make room.
+    QueuedDroppedOldest,
+    /// The queue is retired (shutdown); the callback was dropped undelivered.
+    Retired,
+}
+
+/// Bounded queue of application callbacks (peer connect / disconnect /
+/// liveness), drained by ONE owned worker task.
+///
+/// Callbacks are arbitrary application async code and may be slow or park, so
+/// no maintenance path awaits one inline: it enqueues and moves on. `enqueue`
+/// never blocks and never awaits.
+///
+/// Overflow policy: **drop-oldest**. When the queue holds
+/// [`CALLBACK_QUEUE_CAPACITY`] pending callbacks the oldest pending one is
+/// discarded (counted in `dropped`, with a rate-limited warning) so the newest
+/// state change is always delivered and the producer is never made to wait.
+///
+/// Delivery is FIFO and serialised on the worker; a callback that never
+/// returns blocks later callbacks, but nothing else. The worker is spawned
+/// lazily on first enqueue, is panic-isolated (a panicking callback is
+/// logged and the worker continues), and is aborted by [`Self::retire`], which
+/// also drops every pending callback so none can retain the registry.
+pub(crate) struct CallbackQueue {
+    state: std::sync::Mutex<CallbackQueueState>,
+    wake: Notify,
+    capacity: usize,
+    dropped: AtomicU64,
+    delivered: AtomicU64,
+}
+
+#[derive(Default)]
+struct CallbackQueueState {
+    retired: bool,
+    jobs: std::collections::VecDeque<CallbackJob>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl CallbackQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(CallbackQueueState::default()),
+            wake: Notify::new(),
+            capacity: capacity.max(1),
+            dropped: AtomicU64::new(0),
+            delivered: AtomicU64::new(0),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CallbackQueueState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn delivered(&self) -> u64 {
+        self.delivered.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending(&self) -> usize {
+        self.lock().jobs.len()
+    }
+
+    /// Queue `job` for the worker. Never blocks, never awaits. Anything
+    /// displaced or rejected is dropped only after the queue lock is released
+    /// (its destructor may run arbitrary code).
+    pub(crate) fn enqueue(
+        self: &Arc<Self>,
+        job: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> EnqueueOutcome {
+        let job: CallbackJob = Box::pin(job);
+        let mut outcome = EnqueueOutcome::Queued;
+        let displaced;
+        {
+            let mut state = self.lock();
+            if state.retired {
+                drop(state);
+                drop(job);
+                return EnqueueOutcome::Retired;
+            }
+            displaced = if state.jobs.len() >= self.capacity {
+                outcome = EnqueueOutcome::QueuedDroppedOldest;
+                state.jobs.pop_front()
+            } else {
+                None
+            };
+            state.jobs.push_back(job);
+            if state.worker.is_none() {
+                match tokio::runtime::Handle::try_current() {
+                    Ok(runtime) => {
+                        state.worker = Some(runtime.spawn(Self::run_worker(self.clone())));
+                    }
+                    Err(_) => {
+                        warn!("callback queued outside a tokio runtime; delivery deferred");
+                    }
+                }
+            }
+        }
+        if displaced.is_some() {
+            let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if total.is_power_of_two() {
+                warn!(
+                    dropped_total = total,
+                    capacity = self.capacity,
+                    "callback queue full: dropped the oldest pending peer callback"
+                );
+            }
+        }
+        drop(displaced);
+        self.wake.notify_one();
+        outcome
+    }
+
+    async fn run_worker(queue: Arc<Self>) {
+        loop {
+            let job = queue.lock().jobs.pop_front();
+            match job {
+                Some(job) => {
+                    match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(job)).await
+                    {
+                        Ok(()) => {
+                            queue.delivered.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(_) => error!("peer callback panicked; callback worker continues"),
+                    }
+                }
+                None => queue.wake.notified().await,
+            }
+        }
+    }
+
+    /// Terminal: abort the worker (dropping the in-flight callback), drop every
+    /// pending callback, and refuse new ones. Returns the aborted worker so an
+    /// async caller can join it.
+    pub(crate) fn retire(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let (jobs, worker) = {
+            let mut state = self.lock();
+            state.retired = true;
+            (std::mem::take(&mut state.jobs), state.worker.take())
+        };
+        if let Some(worker) = &worker {
+            worker.abort();
+        }
+        drop(jobs);
+        worker
+    }
+}
+
 pub struct GossipRegistry<T = ()> {
     // Immutable config
     pub bind_addr: SocketAddr,
@@ -3109,6 +3387,11 @@ pub struct GossipRegistry<T = ()> {
     /// terminal retirement. Shared by clones (like the slots above). Never
     /// taken on the delivery path.
     registration: Arc<RegistrationBoundary>,
+    pub(crate) maintenance_stats: Arc<MaintenanceStats>,
+    /// Sole owner of the peer-supervisor sweep task (R4).
+    pub(crate) peer_sweep: Arc<SweepSlot>,
+    /// Bounded queue + single owned worker for application callbacks (R5).
+    pub(crate) callbacks: Arc<CallbackQueue>,
     /// Last-known reachability per configured peer — used by the supervisor for
     /// edge detection (handler + one-shot recovery log). Dynamic peer IDs age
     /// out after their liveness window so restart churn cannot retain them.
@@ -3207,6 +3490,9 @@ impl<T> Clone for GossipRegistry<T> {
             peer_connect_handler: self.peer_connect_handler.clone(),
             peer_liveness_handler: self.peer_liveness_handler.clone(),
             registration: self.registration.clone(),
+            maintenance_stats: self.maintenance_stats.clone(),
+            peer_sweep: self.peer_sweep.clone(),
+            callbacks: self.callbacks.clone(),
             peer_liveness_status: self.peer_liveness_status.clone(),
             client_only_peers: self.client_only_peers.clone(),
             completed_failure_instances: self.completed_failure_instances.clone(),
@@ -3483,6 +3769,8 @@ impl<T: 'static> GossipRegistry<T> {
             crate::registry_owner::RegistryOwnerHandle::new(Arc::downgrade(&connection_pool)
                 as std::sync::Weak<dyn crate::registry_owner::RoutingPublisher>);
 
+        let maintenance_stats = Arc::new(MaintenanceStats::default());
+
         Ok(Self {
             bind_addr,
             peer_id,
@@ -3574,6 +3862,9 @@ impl<T: 'static> GossipRegistry<T> {
             peer_connect_handler: Arc::new(ArcSwapOption::empty()),
             peer_liveness_handler: Arc::new(ArcSwapOption::empty()),
             registration: Arc::new(RegistrationBoundary::default()),
+            maintenance_stats: maintenance_stats.clone(),
+            peer_sweep: Arc::new(SweepSlot::new(maintenance_stats)),
+            callbacks: Arc::new(CallbackQueue::new(CALLBACK_QUEUE_CAPACITY)),
             peer_liveness_status: Arc::new(SccHashMap::default()),
             client_only_peers: Arc::new(crate::client_only::ClientOnlyPeers::default()),
             completed_failure_instances: Arc::new(CompletedFailureInstances::default()),
@@ -4664,7 +4955,8 @@ impl<T: 'static> GossipRegistry<T> {
     /// still waits for completion; this path is for `GossipRegistryHandle` drop.
     pub(crate) fn begin_drop_retirement(&self) {
         self.shutdown.store(true, Ordering::Release);
-        self.retire_registration();
+        // Aborted tasks are not joined here; `shutdown().await` joins them.
+        let _ = self.retire_registration();
         self.connection_pool.close_terminal();
     }
 
@@ -4676,7 +4968,13 @@ impl<T: 'static> GossipRegistry<T> {
     /// shutdown therefore forms a strong ownership cycle and retains the full
     /// connection pool. Shutdown is final, so no callback can be invoked again.
     /// Callbacks are released after the boundary lock is dropped.
-    fn retire_registration(&self) {
+    ///
+    /// Retirement also retires the background work that delivers or schedules
+    /// callbacks: the callback worker (dropping the in-flight and every pending
+    /// callback) and the peer sweep. Both are aborted here, after the boundary
+    /// lock is released; the aborted tasks are returned so an async caller can
+    /// join them.
+    fn retire_registration(&self) -> Vec<tokio::task::JoinHandle<()>> {
         let displaced = {
             let mut state = self.registration.lock();
             state.retired = true;
@@ -4693,7 +4991,12 @@ impl<T: 'static> GossipRegistry<T> {
                 self.peer_liveness_handler.swap(None),
             )
         };
+        let retired_work: Vec<_> = [self.peer_sweep.retire(), self.callbacks.retire()]
+            .into_iter()
+            .flatten()
+            .collect();
         drop(displaced);
+        retired_work
     }
 
     /// Handle an incoming actor message by forwarding to the registered callback
@@ -6406,10 +6709,34 @@ impl<T: 'static> GossipRegistry<T> {
 
         info!(peer_id = %peer_id, addr = %connect_addr, "Configured peer");
         if let Some(cell) = self.peer_connect_handler.load_full() {
+            // Awaited inline, deliberately: this is the caller-driven
+            // `configure_peer` API (not a maintenance-timer path), and its
+            // contract is that the connect handler has run when the call
+            // returns. Only timer-driven delivery goes through the queue.
             cell.handler
                 .handle_peer_connect(connect_addr, Some(peer_id))
                 .await;
         }
+    }
+
+    /// Maintenance-timer entry point for the peer sweep: SCHEDULE one sweep,
+    /// never await it. The sweep is owned by [`SweepSlot`]; a tick that finds
+    /// the previous sweep still running schedules nothing, and after
+    /// retirement nothing is ever scheduled.
+    pub(crate) fn schedule_peer_sweep(&self) -> SweepSchedule {
+        if self.shutdown.load(Ordering::Acquire) {
+            return SweepSchedule::Retired;
+        }
+        self.peer_sweep.try_start(|| {
+            let registry = self.clone();
+            async move { registry.supervise_configured_peers().await }
+        })
+    }
+
+    /// Hand an application callback to the bounded callback queue. Never
+    /// blocks or awaits; see [`CallbackQueue`] for the overflow policy.
+    fn queue_callback(&self, job: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.callbacks.enqueue(job);
     }
 
     /// p2p configured-peer supervisor tick. For every configured (required)
@@ -6420,108 +6747,124 @@ impl<T: 'static> GossipRegistry<T> {
     /// steady state). Driven by the background timer at `peer_supervisor_interval`;
     /// gossip independently and complementarily observes these connections.
     pub async fn supervise_configured_peers(&self) {
+        let _gauge = SweepGauge::enter(&self.maintenance_stats);
         let peers = self.connection_pool.list_configured_peers();
-        for (peer_id, addr) in peers {
-            // Already connected -> reachable. Leave the connection alone: do not
-            // re-dial (no storm) and do not reset liveness state (so gossip's own
-            // dead-peer detection still fires). Data flows over this connection
-            // at full speed.
-            if let Some(conn) = self
-                .connection_pool
-                .get_connected_connection_to_peer(&peer_id)
-            {
-                // Report the connection's OWN resolved address, not `addr`
-                // -- this loop's own snapshot from `list_configured_peers()`
-                // above, which a concurrent `configure_peer` can move the
-                // pin away from between that snapshot and this check.
-                // Keep the direction captured by this already-resolved
-                // handle. The address index can be reassigned to another
-                // connection between resolution and this report; looking it
-                // up again would attribute that replacement's direction to
-                // the handle we actually connected through.
-                let direction = Some(conn.direction());
-                self.note_peer_reachable(
-                    &peer_id,
-                    ConnectOutcome::resolved(ResolvedRoute::from_connection(conn.addr, direction)),
-                    "connected",
-                )
-                .await;
-                continue;
-            }
-            // A repeated duplicate-connection tie-break eviction for this
-            // peer happened within the last `tie_break_reconnect_cooldown`
-            // window (see `note_tie_break_eviction`). This supervisor loop deliberately
-            // bypasses `peer_retry_interval` so a genuinely-down required
-            // peer reconnects promptly; without this check that same
-            // unthrottled cadence turns a tie-break-induced flap (dial,
-            // evicted almost instantly, dial again) into a sustained
-            // TCP-connect + TLS-accept storm at the supervisor's tick rate.
-            // Skip this tick only; the next tick retries once the cooldown
-            // expires, so a real reconnect is delayed by at most one
-            // cooldown window, never dropped.
-            if self.tie_break_cooldown_active(&peer_id) {
-                debug!(
-                    peer_id = %peer_id,
-                    addr = %addr,
-                    "supervisor: reconnect cooldown active, skipping this tick"
-                );
-                continue;
-            }
-            // A client-only peer is never dialed: it can only reach us.
-            if self.is_client_only_peer(&peer_id) {
-                continue;
-            }
-            // No connection -> actively *establish* one now. This is what makes a
-            // freshly-started peer connect immediately (rather than waiting for a
-            // lazy gossip round) and what reconnects after a connection is lost.
-            // `connect_to_peer` establishes a TCP connection, reuses a healthy
-            // pooled connection, and refreshes the gossip liveness state from the
-            // result. Bounded so the 1Hz cadence holds even when a peer is down.
-            let budget = self.config.connection_timeout.min(Duration::from_millis(
-                crate::config::SUPERVISOR_PER_ATTEMPT_BUDGET_MS,
-            ));
-            match tokio::time::timeout(budget, self.connect_to_peer_with_outcome(&peer_id)).await {
-                Ok((_, Ok(route))) => {
-                    // Report the address `connect_to_peer` actually
-                    // resolved, not `addr` -- this loop's own snapshot from
-                    // `list_configured_peers()` above, which a concurrent
-                    // `configure_peer` can move the pin away from between
-                    // that snapshot and `connect_to_peer` actually running.
-                    self.note_peer_reachable(&peer_id, route, "established")
-                        .await
-                }
-                Ok((attempted, Err(e))) => {
-                    // Report the address `connect_to_peer` actually
-                    // ATTEMPTED, not `addr` -- the same stale-snapshot
-                    // concern as the success arm above applies here too:
-                    // a concurrent repin between the snapshot and this
-                    // call actually running must not attribute failure to
-                    // an address that was never dialed. `addr` remains
-                    // the only honest choice when `connect_to_peer` had no
-                    // address to attempt at all (no required/configured
-                    // route for this peer).
-                    let failed_addr = attempted.map(|route| route.addr()).unwrap_or(addr);
-                    self.note_peer_unreachable(
-                        &peer_id,
-                        failed_addr,
-                        &format!("connect failed: {e:?}"),
-                    )
+        // One peer's held dial (bounded by the per-attempt budget below) must
+        // not delay another peer's step, so the peers are driven concurrently
+        // inside this single sweep. The sweep is still one owned unit of work:
+        // aborting it drops every per-peer future with it.
+        futures::future::join_all(
+            peers
+                .into_iter()
+                .map(|(peer_id, addr)| self.supervise_configured_peer(peer_id, addr)),
+        )
+        .await;
+    }
+
+    /// One configured peer's step of the supervisor sweep.
+    async fn supervise_configured_peer(&self, peer_id: crate::PeerId, addr: SocketAddr) {
+        // Already connected -> reachable. Leave the connection alone: do not
+        // re-dial (no storm) and do not reset liveness state (so gossip's own
+        // dead-peer detection still fires). Data flows over this connection
+        // at full speed.
+        if let Some(conn) = self
+            .connection_pool
+            .get_connected_connection_to_peer(&peer_id)
+        {
+            // Report the connection's OWN resolved address, not `addr`
+            // -- this loop's own snapshot from `list_configured_peers()`
+            // above, which a concurrent `configure_peer` can move the
+            // pin away from between that snapshot and this check.
+            // Keep the direction captured by this already-resolved
+            // handle. The address index can be reassigned to another
+            // connection between resolution and this report; looking it
+            // up again would attribute that replacement's direction to
+            // the handle we actually connected through.
+            let direction = Some(conn.direction());
+            self.note_peer_reachable(
+                &peer_id,
+                ConnectOutcome::resolved(ResolvedRoute::from_connection(conn.addr, direction)),
+                "connected",
+            )
+            .await;
+            return;
+        }
+        // A repeated duplicate-connection tie-break eviction for this
+        // peer happened within the last `tie_break_reconnect_cooldown`
+        // window (see `note_tie_break_eviction`). This supervisor loop deliberately
+        // bypasses `peer_retry_interval` so a genuinely-down required
+        // peer reconnects promptly; without this check that same
+        // unthrottled cadence turns a tie-break-induced flap (dial,
+        // evicted almost instantly, dial again) into a sustained
+        // TCP-connect + TLS-accept storm at the supervisor's tick rate.
+        // Skip this tick only; the next tick retries once the cooldown
+        // expires, so a real reconnect is delayed by at most one
+        // cooldown window, never dropped.
+        if self.tie_break_cooldown_active(&peer_id) {
+            debug!(
+                peer_id = %peer_id,
+                addr = %addr,
+                "supervisor: reconnect cooldown active, skipping this tick"
+            );
+            return;
+        }
+        // A client-only peer is never dialed: it can only reach us.
+        if self.is_client_only_peer(&peer_id) {
+            return;
+        }
+        // No connection -> actively *establish* one now. This is what makes a
+        // freshly-started peer connect immediately (rather than waiting for a
+        // lazy gossip round) and what reconnects after a connection is lost.
+        // `connect_to_peer` establishes a TCP connection, reuses a healthy
+        // pooled connection, and refreshes the gossip liveness state from the
+        // result. Bounded so the 1Hz cadence holds even when a peer is down.
+        let budget = self.config.connection_timeout.min(Duration::from_millis(
+            crate::config::SUPERVISOR_PER_ATTEMPT_BUDGET_MS,
+        ));
+        match tokio::time::timeout(budget, self.connect_to_peer_with_outcome(&peer_id)).await {
+            Ok((_, Ok(route))) => {
+                // Report the address `connect_to_peer` actually
+                // resolved, not `addr` -- this loop's own snapshot from
+                // `list_configured_peers()` above, which a concurrent
+                // `configure_peer` can move the pin away from between
+                // that snapshot and `connect_to_peer` actually running.
+                self.note_peer_reachable(&peer_id, route, "established")
                     .await
-                }
-                Err(_) => {
-                    // The supervisor's OWN budget elapsed before
-                    // `connect_to_peer` produced anything at all -- there
-                    // is no attempted address to report because the
-                    // timeout raced the future itself, not a value it
-                    // returned. Falling back to this loop's own
-                    // configured-peer snapshot is the only address
-                    // available here, honestly labeled as a timeout, not
-                    // attributed as a verified attempt.
-                    self.note_peer_unreachable(&peer_id, addr, "connect timed out")
-                        .await
-                }
+            }
+            Ok((attempted, Err(e))) => {
+                // Report the address `connect_to_peer` actually
+                // ATTEMPTED, not `addr` -- the same stale-snapshot
+                // concern as the success arm above applies here too:
+                // a concurrent repin between the snapshot and this
+                // call actually running must not attribute failure to
+                // an address that was never dialed. `addr` remains
+                // the only honest choice when `connect_to_peer` had no
+                // address to attempt at all (no required/configured
+                // route for this peer).
+                let failed_addr = attempted.map(|route| route.addr()).unwrap_or(addr);
+                self.note_peer_unreachable(&peer_id, failed_addr, &format!("connect failed: {e:?}"))
+                    .await
+            }
+            Err(_) => {
+                // The supervisor's OWN budget elapsed before
+                // `connect_to_peer` produced anything at all -- there
+                // is no attempted address to report because the
+                // timeout raced the future itself, not a value it
+                // returned. Falling back to this loop's own
+                // configured-peer snapshot is the only address
+                // available here, honestly labeled as a timeout, not
+                // attributed as a verified attempt.
+                self.note_peer_unreachable(&peer_id, addr, "connect timed out")
+                    .await
             }
         }
+    }
+
+    /// Last recorded supervisor reachability for `peer_id` (test observation).
+    #[cfg(test)]
+    pub(crate) fn peer_liveness_reachable(&self, peer_id: &crate::PeerId) -> Option<bool> {
+        self.peer_liveness_status
+            .read_sync(peer_id, |_, v| v.reachable)
     }
 
     /// Report a peer as reachable via a live connection. Takes a
@@ -6601,9 +6944,16 @@ impl<T: 'static> GossipRegistry<T> {
 
         if flipped {
             if let Some(cell) = self.peer_liveness_handler.load_full() {
-                cell.handler
-                    .handle_peer_liveness(peer_id.clone(), addr, reachable, reason.to_string())
-                    .await;
+                let handler = cell.handler.clone();
+                let peer_id = peer_id.clone();
+                let reason = reason.to_string();
+                // Queued, not awaited: a slow or parked liveness callback must
+                // not hold the sweep (and so the supervisor cadence) hostage.
+                self.queue_callback(async move {
+                    handler
+                        .handle_peer_liveness(peer_id, addr, reachable, reason)
+                        .await;
+                });
             }
         }
     }
@@ -11957,7 +12307,11 @@ impl<T: 'static> GossipRegistry<T> {
 
         // Break callback -> client/router -> registry ownership cycles before
         // connection teardown can emit any terminal disconnect notifications.
-        self.retire_registration();
+        // The sweep and callback worker are retired with it and joined here, so
+        // no scheduled work outlives `shutdown().await`.
+        for task in self.retire_registration() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+        }
 
         // Close all connections in the pool: orderly TLS close first (bounded),
         // forced teardown for whatever has not exited by then.
@@ -12831,7 +13185,7 @@ impl<T: 'static> GossipRegistry<T> {
                     let fence_peer_id = peer_id.clone();
                     let registry = self.clone();
                     let shutdown = self.shutdown.clone();
-                    tokio::spawn(async move {
+                    self.queue_callback(async move {
                         if shutdown.load(Ordering::Acquire) {
                             return;
                         }
@@ -13051,7 +13405,7 @@ impl<T: 'static> GossipRegistry<T> {
                 let fence_peer_id = failed_peer_id.clone();
                 let registry = self.clone();
                 let shutdown = self.shutdown.clone();
-                tokio::spawn(async move {
+                self.queue_callback(async move {
                     if shutdown.load(Ordering::Acquire) {
                         return;
                     }
@@ -14600,7 +14954,10 @@ impl<T: 'static> GossipRegistry<T> {
             // through `pin_is_current`) wrongly reported `false` for a
             // perfectly valid, current, non-pinned connection whenever
             // `addr` simply had no operator pin at all.
-            cell.handler.handle_peer_connect(addr, peer_id).await;
+            let handler = cell.handler.clone();
+            self.queue_callback(async move {
+                handler.handle_peer_connect(addr, peer_id).await;
+            });
         }
 
         self.trigger_immediate_peer_gossip();
@@ -37645,5 +38002,269 @@ mod registration_boundary_tests {
             });
         });
         assert_eq!(installed_slots(&registry), 0);
+    }
+}
+
+/// R4/R5: the sweep slot and the bounded callback queue. Every wait is bounded
+/// by a timeout so a regression is an assertion, not a hang.
+#[cfg(test)]
+mod maintenance_queue_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::time::Duration;
+    use tokio::sync::{Semaphore, mpsc};
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    struct DropCount(Arc<AtomicUsize>);
+    impl Drop for DropCount {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+    }
+
+    async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+        tokio::time::timeout(WAIT, async {
+            while !cond() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for: {what}"));
+    }
+
+    fn slot() -> SweepSlot {
+        SweepSlot::new(Arc::new(MaintenanceStats::default()))
+    }
+
+    #[tokio::test]
+    async fn sweep_slot_runs_one_sweep_at_a_time() {
+        let slot = slot();
+        let gate = Arc::new(Semaphore::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+
+        let (g, s) = (gate.clone(), started.clone());
+        assert_eq!(
+            slot.try_start(|| async move {
+                s.fetch_add(1, AtomicOrdering::SeqCst);
+                let _ = g.acquire().await;
+            }),
+            SweepSchedule::Started
+        );
+        eventually("first sweep running", || {
+            started.load(AtomicOrdering::SeqCst) == 1
+        })
+        .await;
+
+        // Repeated ticks while the sweep is held schedule nothing, and `make`
+        // is not even invoked.
+        for _ in 0..25 {
+            assert_eq!(
+                slot.try_start(|| -> std::future::Ready<()> {
+                    panic!("a busy slot must not build another sweep")
+                }),
+                SweepSchedule::Busy
+            );
+        }
+        assert_eq!(started.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(
+            slot.stats.ticks_skipped_busy.load(AtomicOrdering::SeqCst),
+            25
+        );
+
+        // Once the sweep finishes the next tick starts a fresh one.
+        gate.add_permits(1);
+        let s = started.clone();
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let s = s.clone();
+                if slot.try_start(|| async move {
+                    s.fetch_add(1, AtomicOrdering::SeqCst);
+                }) == SweepSchedule::Started
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a finished sweep must be replaceable");
+    }
+
+    #[tokio::test]
+    async fn sweep_slot_retirement_aborts_and_refuses_new_sweeps() {
+        let slot = slot();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (d, e) = (drops.clone(), entered.clone());
+        assert_eq!(
+            slot.try_start(|| async move {
+                let _guard = DropCount(d);
+                e.fetch_add(1, AtomicOrdering::SeqCst);
+                std::future::pending::<()>().await;
+            }),
+            SweepSchedule::Started
+        );
+        eventually("sweep parked", || entered.load(AtomicOrdering::SeqCst) == 1).await;
+
+        let task = slot.retire().expect("a running sweep is handed back");
+        let joined = tokio::time::timeout(WAIT, task).await.expect("join");
+        assert!(joined.unwrap_err().is_cancelled());
+        assert_eq!(
+            drops.load(AtomicOrdering::SeqCst),
+            1,
+            "the held sweep's state must be dropped by retirement"
+        );
+        assert_eq!(
+            slot.try_start(|| -> std::future::Ready<()> {
+                panic!("a retired slot must not build a sweep")
+            }),
+            SweepSchedule::Retired
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_queue_delivers_in_fifo_order() {
+        let queue = Arc::new(CallbackQueue::new(8));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for i in 0..5 {
+            let tx = tx.clone();
+            assert_eq!(
+                queue.enqueue(async move {
+                    let _ = tx.send(i);
+                }),
+                EnqueueOutcome::Queued
+            );
+        }
+        for expected in 0..5 {
+            let got = tokio::time::timeout(WAIT, rx.recv())
+                .await
+                .expect("delivery timed out")
+                .expect("sender dropped");
+            assert_eq!(got, expected);
+        }
+        eventually("delivered counter", || queue.delivered() == 5).await;
+    }
+
+    /// Overflow policy: drop-OLDEST. The producer is never blocked; once the
+    /// bounded queue is full the oldest pending callback is discarded and
+    /// counted, so the newest state change is the one that survives.
+    #[tokio::test]
+    async fn callback_queue_overflow_drops_oldest_and_never_blocks_the_producer() {
+        let queue = Arc::new(CallbackQueue::new(3));
+        let gate = Arc::new(Semaphore::new(0));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // Park the worker inside callback 0.
+        {
+            let (gate, entered, tx) = (gate.clone(), entered.clone(), tx.clone());
+            queue.enqueue(async move {
+                entered.fetch_add(1, AtomicOrdering::SeqCst);
+                let _ = gate.acquire().await;
+                let _ = tx.send(0usize);
+            });
+        }
+        eventually("worker parked in callback 0", || {
+            entered.load(AtomicOrdering::SeqCst) == 1
+        })
+        .await;
+
+        // Flood from a synchronous loop: no await, so the producer provably
+        // cannot wait on the parked worker.
+        let mut outcomes = Vec::new();
+        for i in 1..=10usize {
+            let tx = tx.clone();
+            outcomes.push(queue.enqueue(async move {
+                let _ = tx.send(i);
+            }));
+        }
+        assert_eq!(queue.pending(), 3, "the queue never exceeds its bound");
+        assert_eq!(queue.dropped(), 7, "10 enqueued into 3 slots drops 7");
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|o| **o == EnqueueOutcome::QueuedDroppedOldest)
+                .count(),
+            7
+        );
+
+        gate.add_permits(1);
+        let mut delivered = Vec::new();
+        for _ in 0..4 {
+            delivered.push(
+                tokio::time::timeout(WAIT, rx.recv())
+                    .await
+                    .expect("delivery timed out")
+                    .expect("sender dropped"),
+            );
+        }
+        assert_eq!(
+            delivered,
+            vec![0, 8, 9, 10],
+            "the in-flight callback and the NEWEST three survive, in order"
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_queue_retirement_aborts_in_flight_and_drops_pending() {
+        let queue = Arc::new(CallbackQueue::new(8));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicUsize::new(0));
+
+        {
+            let (d, e) = (drops.clone(), entered.clone());
+            queue.enqueue(async move {
+                let _guard = DropCount(d);
+                e.fetch_add(1, AtomicOrdering::SeqCst);
+                std::future::pending::<()>().await;
+            });
+        }
+        eventually("in-flight callback parked", || {
+            entered.load(AtomicOrdering::SeqCst) == 1
+        })
+        .await;
+        // Two pending callbacks, each owning a droppable.
+        for _ in 0..2 {
+            let guard = DropCount(drops.clone());
+            queue.enqueue(async move {
+                let _guard = guard;
+            });
+        }
+        assert_eq!(queue.pending(), 2);
+
+        let worker = queue.retire().expect("worker handed back");
+        let joined = tokio::time::timeout(WAIT, worker).await.expect("join");
+        assert!(joined.unwrap_err().is_cancelled());
+        assert_eq!(
+            drops.load(AtomicOrdering::SeqCst),
+            3,
+            "the in-flight callback and both pending callbacks must be dropped"
+        );
+        assert_eq!(queue.pending(), 0);
+
+        // Nothing is accepted afterwards, and what is offered is dropped.
+        let late = DropCount(drops.clone());
+        assert_eq!(
+            queue.enqueue(async move {
+                let _late = late;
+            }),
+            EnqueueOutcome::Retired
+        );
+        assert_eq!(drops.load(AtomicOrdering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn callback_queue_survives_a_panicking_callback() {
+        let queue = Arc::new(CallbackQueue::new(8));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        queue.enqueue(async { panic!("hostile callback") });
+        queue.enqueue(async move {
+            let _ = tx.send(());
+        });
+        tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("the worker must outlive a panicking callback")
+            .expect("sender dropped");
     }
 }
