@@ -32,6 +32,18 @@ impl PeerLivenessHandler for RecordingSink {
     }
 }
 
+/// Liveness callbacks are delivered by the registry's owned callback worker, not
+/// inline in the sweep, so a test observes them with a bounded wait.
+async fn wait_for_events(sink: &RecordingSink, at_least: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while sink.events.lock().unwrap().len() < at_least {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("liveness callback was not delivered in time");
+}
+
 /// A configured peer whose service is down must be dialed and reported
 /// unreachable on the very first supervisor tick (~prompt), and the
 /// edge-triggered handler must fire exactly once per state change (continuous
@@ -67,6 +79,7 @@ async fn supervisor_reports_unreachable_for_down_peer() -> Result<(), Box<dyn st
 
     // One tick: must attempt the direct dial, fail, and emit unreachable.
     registry.registry.supervise_configured_peers().await;
+    wait_for_events(&sink, 1).await;
     {
         let ev = sink.events.lock().unwrap();
         assert_eq!(
@@ -84,6 +97,7 @@ async fn supervisor_reports_unreachable_for_down_peer() -> Result<(), Box<dyn st
     // A second tick while still down must NOT re-fire the handler — it is
     // edge-triggered, not per-tick.
     registry.registry.supervise_configured_peers().await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(
         sink.events.lock().unwrap().len(),
         1,
