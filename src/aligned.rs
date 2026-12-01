@@ -541,4 +541,36 @@ mod tests {
             budget
         );
     }
+
+    /// B1 construction-path guard: every framed-read / stream-assembly site must
+    /// build its receive storage through the initialized `with_len` path, never
+    /// the compatibility `with_len_uninit` name. The read sites hand out
+    /// `&mut [u8]`, which must never alias uninitialized memory.
+    #[test]
+    fn framed_read_sites_use_initialized_receive_storage() {
+        const SITES: [(&str, &str); 4] = [
+            (
+                "src/connection_pool/read_pipeline.rs",
+                include_str!("connection_pool/read_pipeline.rs"),
+            ),
+            ("src/handle.rs", include_str!("handle.rs")),
+            ("src/protocol.rs", include_str!("protocol.rs")),
+            (
+                "src/connection_pool/pool_connect.rs",
+                include_str!("connection_pool/pool_connect.rs"),
+            ),
+        ];
+        let forbidden = ["with_len", "_uninit"].concat();
+        for (path, source) in SITES {
+            assert!(
+                !source.contains(&forbidden),
+                "{path} must not construct receive storage via {forbidden}"
+            );
+            // Each site must positively use the initialized constructor.
+            assert!(
+                source.contains("PooledAlignedBuffer::with_len("),
+                "{path} is expected to allocate receive storage via PooledAlignedBuffer::with_len"
+            );
+        }
+    }
 }
