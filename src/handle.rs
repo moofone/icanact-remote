@@ -4129,6 +4129,80 @@ mod tests {
                 "shutdown must not retain the handler through a queued/in-flight callback"
             );
         }
+
+        /// Liveness handler whose callback ignores cancellation: it blocks the
+        /// worker thread (no await point) for a fixed time, then records that it
+        /// finished.
+        struct UncancellableLiveness {
+            entered: AtomicBool,
+            finished: AtomicBool,
+            hold: Duration,
+        }
+
+        impl PeerLivenessHandler for UncancellableLiveness {
+            fn handle_peer_liveness(
+                &self,
+                _peer_id: crate::PeerId,
+                _addr: SocketAddr,
+                _reachable: bool,
+                _reason: String,
+            ) -> BoxFuture<'_, ()> {
+                Box::pin(async move {
+                    self.entered.store(true, Ordering::SeqCst);
+                    std::thread::sleep(self.hold);
+                    self.finished.store(true, Ordering::SeqCst);
+                })
+            }
+        }
+
+        /// A retired task that ignores cancellation must stay owned: shutdown
+        /// may not return (dropping the join handle and so detaching the task)
+        /// while the callback is still running.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn shutdown_does_not_detach_a_callback_that_ignores_cancellation() {
+            let handle = start("maint-shutdown-uncancellable").await;
+            let handler = Arc::new(UncancellableLiveness {
+                entered: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
+                hold: Duration::from_millis(1500),
+            });
+            let weak_handler = Arc::downgrade(&handler);
+            handle
+                .registry
+                .set_peer_liveness_handler(handler.clone())
+                .await;
+            let peer = crate::KeyPair::new_for_testing("maint-uncancellable-peer").peer_id();
+            handle
+                .registry
+                .configure_peer(peer.clone(), refused_addr())
+                .await;
+            // Poll on this (non-worker) thread with a blocking sleep: the
+            // callback blocks a runtime worker, which can stall runtime timers,
+            // so a runtime sleep here would not wake until the callback ends.
+            let entry_deadline = std::time::Instant::now() + WAIT;
+            while !handler.entered.load(Ordering::SeqCst) {
+                assert!(
+                    std::time::Instant::now() < entry_deadline,
+                    "the uncancellable callback was never entered"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            let started = Instant::now();
+            handle.shutdown_and_wait().await;
+
+            assert!(
+                handler.finished.load(Ordering::SeqCst),
+                "shutdown returned after {:?} while the retired callback was still \
+                 running: its join handle was dropped, detaching it",
+                started.elapsed()
+            );
+            drop(handler);
+            assert!(
+                weak_handler.upgrade().is_none(),
+                "the callback's captures must be released by the time shutdown returns"
+            );
+        }
     }
 }
 
