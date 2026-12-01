@@ -8,6 +8,7 @@ use tokio::runtime::Builder;
 use tokio::time::sleep;
 
 mod qa_connect_publication;
+mod qa_terminal_close;
 mod qa_nack_capacity;
 
 struct TestActor;

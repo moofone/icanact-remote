@@ -54,6 +54,14 @@ pub struct ConnectionPool<T = ()> {
     /// only cares about "at or over the cap", never "did we dip below zero".
     connection_counter: AtomicIsize,
     routing_revision: AtomicU64,
+    /// Terminal-close publication barrier: the single ordering point between
+    /// terminal close and every session publication (address index, peer
+    /// session slot, counted-instance marker). Top bit: no new publication is
+    /// admitted; next bit: final sweep requested; low bits: publications
+    /// currently holding a [`PublicationPermit`].
+    /// See [`ConnectionPool::begin_publication`] and
+    /// [`ConnectionPool::close_terminal`].
+    publication_state: AtomicU64,
     /// Count of real outbound `TcpStream::connect` attempts (diagnostic).
     outbound_tcp_dial_attempts: AtomicU64,
     routing_change_notify: Arc<Notify>,

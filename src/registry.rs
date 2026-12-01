@@ -4563,7 +4563,7 @@ impl<T: 'static> GossipRegistry<T> {
     pub(crate) fn begin_drop_retirement(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.clear_runtime_handlers();
-        self.connection_pool.close_all_connections();
+        self.connection_pool.close_terminal();
     }
 
     /// Drop every application callback retained by this registry.
