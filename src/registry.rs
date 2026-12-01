@@ -2982,6 +2982,53 @@ impl CompletedFailureInstances {
     }
 }
 
+/// The one place that decides whether application callbacks may be installed.
+///
+/// Every callback setter, clearer and terminal retirement takes `gate`, so
+/// "installed" and "retired" can never be observed out of order: once
+/// `retired` is set, no setter can put a callback back. The lock is NOT on the
+/// delivery path (delivery loads the `ArcSwapOption` slots directly). Any
+/// callback displaced by a setter, rejected by a retired boundary, or cleared
+/// at retirement is returned to the caller and released only after the lock is
+/// dropped, so a destructor that re-enters registration cannot deadlock.
+#[derive(Default)]
+struct RegistrationBoundary {
+    gate: std::sync::Mutex<RegistrationState>,
+}
+
+#[derive(Default)]
+struct RegistrationState {
+    retired: bool,
+}
+
+impl RegistrationBoundary {
+    fn lock(&self) -> std::sync::MutexGuard<'_, RegistrationState> {
+        // The guarded section only swaps slots; a poisoned lock still holds a
+        // consistent flag.
+        self.gate.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Install `cell`. Returns what must be released outside the lock: the
+    /// displaced previous callback, or `cell` itself if retired (`Err`).
+    fn install<C>(
+        &self,
+        slot: &ArcSwapOption<C>,
+        cell: Arc<C>,
+    ) -> std::result::Result<Option<Arc<C>>, Arc<C>> {
+        let state = self.lock();
+        if state.retired {
+            return Err(cell);
+        }
+        Ok(slot.swap(Some(cell)))
+    }
+
+    /// Empty `slot`, returning the displaced callback for release outside the lock.
+    fn clear<C>(&self, slot: &ArcSwapOption<C>) -> Option<Arc<C>> {
+        let _state = self.lock();
+        slot.swap(None)
+    }
+}
+
 pub struct GossipRegistry<T = ()> {
     // Immutable config
     pub bind_addr: SocketAddr,
@@ -3041,18 +3088,27 @@ pub struct GossipRegistry<T = ()> {
     /// Inbound `Response`/`AskNack` frames that matched no pending ask slot.
     pub(crate) unmatched_responses: Arc<AtomicU64>,
 
-    // Actor message handler callback
-    pub actor_message_handler: Arc<ArcSwapOption<ActorMessageHandlerCell>>,
-    pub actor_tell_handler_sync: Arc<ArcSwapOption<ActorTellHandlerSyncCell>>,
-    pub actor_tell_handler_sync_context: Arc<ArcSwapOption<ActorTellHandlerSyncContextCell>>,
-    pub actor_ask_immediate_handler_sync: Arc<ArcSwapOption<ActorAskImmediateHandlerSyncCell>>,
-    pub actor_ask_handler_sync: Arc<ArcSwapOption<ActorAskHandlerSyncCell>>,
-    pub actor_message_handler_sync: Arc<ArcSwapOption<ActorMessageHandlerSyncCell>>,
-    pub pubsub_ingress_handler: Arc<ArcSwapOption<PubSubIngressHandlerCell>>,
-    pub peer_disconnect_handler: Arc<ArcSwapOption<PeerDisconnectHandlerCell>>,
-    pub peer_connect_handler: Arc<ArcSwapOption<PeerConnectHandlerCell>>,
+    // Callback slots. Delivery reads these lock-free (`load`/`load_full`
+    // snapshots); they are WRITTEN only through the registration boundary
+    // (`registration`), which is the single place that decides whether a
+    // handler may be installed. Hence `pub(crate)`, not `pub`: an external
+    // `store` would bypass the retired check.
+    pub(crate) actor_message_handler: Arc<ArcSwapOption<ActorMessageHandlerCell>>,
+    pub(crate) actor_tell_handler_sync: Arc<ArcSwapOption<ActorTellHandlerSyncCell>>,
+    pub(crate) actor_tell_handler_sync_context: Arc<ArcSwapOption<ActorTellHandlerSyncContextCell>>,
+    pub(crate) actor_ask_immediate_handler_sync:
+        Arc<ArcSwapOption<ActorAskImmediateHandlerSyncCell>>,
+    pub(crate) actor_ask_handler_sync: Arc<ArcSwapOption<ActorAskHandlerSyncCell>>,
+    pub(crate) actor_message_handler_sync: Arc<ArcSwapOption<ActorMessageHandlerSyncCell>>,
+    pub(crate) pubsub_ingress_handler: Arc<ArcSwapOption<PubSubIngressHandlerCell>>,
+    pub(crate) peer_disconnect_handler: Arc<ArcSwapOption<PeerDisconnectHandlerCell>>,
+    pub(crate) peer_connect_handler: Arc<ArcSwapOption<PeerConnectHandlerCell>>,
     /// Optional edge-triggered callback for the p2p configured-peer supervisor.
-    pub peer_liveness_handler: Arc<ArcSwapOption<PeerLivenessHandlerCell>>,
+    pub(crate) peer_liveness_handler: Arc<ArcSwapOption<PeerLivenessHandlerCell>>,
+    /// Registration boundary: serialises every callback install, clear and
+    /// terminal retirement. Shared by clones (like the slots above). Never
+    /// taken on the delivery path.
+    registration: Arc<RegistrationBoundary>,
     /// Last-known reachability per configured peer — used by the supervisor for
     /// edge detection (handler + one-shot recovery log). Dynamic peer IDs age
     /// out after their liveness window so restart churn cannot retain them.
@@ -3150,6 +3206,7 @@ impl<T> Clone for GossipRegistry<T> {
             peer_disconnect_handler: self.peer_disconnect_handler.clone(),
             peer_connect_handler: self.peer_connect_handler.clone(),
             peer_liveness_handler: self.peer_liveness_handler.clone(),
+            registration: self.registration.clone(),
             peer_liveness_status: self.peer_liveness_status.clone(),
             client_only_peers: self.client_only_peers.clone(),
             completed_failure_instances: self.completed_failure_instances.clone(),
@@ -3516,6 +3573,7 @@ impl<T: 'static> GossipRegistry<T> {
             peer_disconnect_handler: Arc::new(ArcSwapOption::empty()),
             peer_connect_handler: Arc::new(ArcSwapOption::empty()),
             peer_liveness_handler: Arc::new(ArcSwapOption::empty()),
+            registration: Arc::new(RegistrationBoundary::default()),
             peer_liveness_status: Arc::new(SccHashMap::default()),
             client_only_peers: Arc::new(crate::client_only::ClientOnlyPeers::default()),
             completed_failure_instances: Arc::new(CompletedFailureInstances::default()),
@@ -4413,11 +4471,39 @@ impl<T: 'static> GossipRegistry<T> {
         }
     }
 
+    /// Install `cell` into `slot` through the registration boundary.
+    /// Returns whether it was installed (false: registry already retired).
+    fn install_handler<C>(&self, slot: &ArcSwapOption<C>, cell: Arc<C>, what: &str) -> bool {
+        let outcome = self.registration.install(slot, cell);
+        // The boundary lock is released here; destructors may re-enter.
+        match outcome {
+            Ok(displaced) => {
+                drop(displaced);
+                info!("{what} registered");
+                true
+            }
+            Err(rejected) => {
+                drop(rejected);
+                warn!("{what} rejected: registry is retired");
+                false
+            }
+        }
+    }
+
+    /// Clear `slot` through the registration boundary.
+    fn clear_handler<C>(&self, slot: &ArcSwapOption<C>, what: &str) {
+        let displaced = self.registration.clear(slot);
+        drop(displaced);
+        info!("{what} cleared");
+    }
+
     /// Register an actor message handler callback
     pub async fn set_actor_message_handler(&self, handler: Arc<dyn ActorMessageHandler>) {
-        self.actor_message_handler
-            .store(Some(Arc::new(ActorMessageHandlerCell { handler })));
-        info!("actor message handler registered");
+        self.install_handler(
+            &self.actor_message_handler,
+            Arc::new(ActorMessageHandlerCell { handler }),
+            "actor message handler",
+        );
     }
 
     /// Register a synchronous tell handler callback (fast path).
@@ -4425,9 +4511,11 @@ impl<T: 'static> GossipRegistry<T> {
     where
         H: ActorTellHandlerSync + 'static,
     {
-        self.actor_tell_handler_sync
-            .store(Some(Arc::new(ActorTellHandlerSyncCell::new(handler))));
-        info!("actor tell handler sync registered");
+        self.install_handler(
+            &self.actor_tell_handler_sync,
+            Arc::new(ActorTellHandlerSyncCell::new(handler)),
+            "actor tell handler sync",
+        );
     }
 
     /// Register a synchronous tell handler callback with authenticated context.
@@ -4435,10 +4523,11 @@ impl<T: 'static> GossipRegistry<T> {
     where
         H: ActorTellHandlerSyncContext + 'static,
     {
-        self.actor_tell_handler_sync_context.store(Some(Arc::new(
-            ActorTellHandlerSyncContextCell::new(handler),
-        )));
-        info!("actor tell handler sync context registered");
+        self.install_handler(
+            &self.actor_tell_handler_sync_context,
+            Arc::new(ActorTellHandlerSyncContextCell::new(handler)),
+            "actor tell handler sync context",
+        );
     }
 
     /// Register a synchronous immediate ask handler callback.
@@ -4446,10 +4535,11 @@ impl<T: 'static> GossipRegistry<T> {
     where
         H: ActorAskImmediateHandlerSync + 'static,
     {
-        self.actor_ask_immediate_handler_sync.store(Some(Arc::new(
-            ActorAskImmediateHandlerSyncCell::new(handler),
-        )));
-        info!("actor ask immediate handler sync registered");
+        self.install_handler(
+            &self.actor_ask_immediate_handler_sync,
+            Arc::new(ActorAskImmediateHandlerSyncCell::new(handler)),
+            "actor ask immediate handler sync",
+        );
     }
 
     /// Register a synchronous ask handler callback.
@@ -4457,9 +4547,11 @@ impl<T: 'static> GossipRegistry<T> {
     where
         H: ActorAskHandlerSync + 'static,
     {
-        self.actor_ask_handler_sync
-            .store(Some(Arc::new(ActorAskHandlerSyncCell::new(handler))));
-        info!("actor ask handler sync registered");
+        self.install_handler(
+            &self.actor_ask_handler_sync,
+            Arc::new(ActorAskHandlerSyncCell::new(handler)),
+            "actor ask handler sync",
+        );
     }
 
     /// Register a synchronous actor message handler callback (fast path).
@@ -4467,9 +4559,11 @@ impl<T: 'static> GossipRegistry<T> {
     where
         H: ActorMessageHandlerSync + 'static,
     {
-        self.actor_message_handler_sync
-            .store(Some(Arc::new(ActorMessageHandlerSyncCell::new(handler))));
-        info!("actor message handler sync registered");
+        self.install_handler(
+            &self.actor_message_handler_sync,
+            Arc::new(ActorMessageHandlerSyncCell::new(handler)),
+            "actor message handler sync",
+        );
     }
 
     /// Register the routed PubSub ingress handler.
@@ -4477,84 +4571,92 @@ impl<T: 'static> GossipRegistry<T> {
     where
         H: crate::pubsub::PubSubIngressHandler + 'static,
     {
-        self.pubsub_ingress_handler
-            .store(Some(Arc::new(PubSubIngressHandlerCell::new(handler))));
-        info!("pubsub ingress handler registered");
+        self.install_handler(
+            &self.pubsub_ingress_handler,
+            Arc::new(PubSubIngressHandlerCell::new(handler)),
+            "pubsub ingress handler",
+        );
     }
 
     /// Remove the actor message handler callback
     pub async fn clear_actor_message_handler(&self) {
-        self.actor_message_handler.store(None);
-        info!("actor message handler cleared");
+        self.clear_handler(&self.actor_message_handler, "actor message handler");
     }
 
     /// Remove the synchronous tell handler callback.
     pub async fn clear_actor_tell_handler_sync(&self) {
-        self.actor_tell_handler_sync.store(None);
-        info!("actor tell handler sync cleared");
+        self.clear_handler(&self.actor_tell_handler_sync, "actor tell handler sync");
     }
 
     /// Remove the synchronous tell handler callback with authenticated context.
     pub async fn clear_actor_tell_handler_sync_context(&self) {
-        self.actor_tell_handler_sync_context.store(None);
-        info!("actor tell handler sync context cleared");
+        self.clear_handler(
+            &self.actor_tell_handler_sync_context,
+            "actor tell handler sync context",
+        );
     }
 
     /// Remove the synchronous immediate ask handler callback.
     pub async fn clear_actor_ask_immediate_handler_sync(&self) {
-        self.actor_ask_immediate_handler_sync.store(None);
-        info!("actor ask immediate handler sync cleared");
+        self.clear_handler(
+            &self.actor_ask_immediate_handler_sync,
+            "actor ask immediate handler sync",
+        );
     }
 
     /// Remove the synchronous ask handler callback.
     pub async fn clear_actor_ask_handler_sync(&self) {
-        self.actor_ask_handler_sync.store(None);
-        info!("actor ask handler sync cleared");
+        self.clear_handler(&self.actor_ask_handler_sync, "actor ask handler sync");
     }
 
     /// Remove the synchronous actor message handler callback
     pub async fn clear_actor_message_handler_sync(&self) {
-        self.actor_message_handler_sync.store(None);
-        info!("actor message handler sync cleared");
+        self.clear_handler(
+            &self.actor_message_handler_sync,
+            "actor message handler sync",
+        );
     }
 
     /// Register a peer disconnect handler callback
     pub async fn set_peer_disconnect_handler(&self, handler: Arc<dyn PeerDisconnectHandler>) {
-        self.peer_disconnect_handler
-            .store(Some(Arc::new(PeerDisconnectHandlerCell { handler })));
-        info!("peer disconnect handler registered");
+        self.install_handler(
+            &self.peer_disconnect_handler,
+            Arc::new(PeerDisconnectHandlerCell { handler }),
+            "peer disconnect handler",
+        );
     }
 
     /// Register a peer connect handler callback
     pub async fn set_peer_connect_handler(&self, handler: Arc<dyn PeerConnectHandler>) {
-        self.peer_connect_handler
-            .store(Some(Arc::new(PeerConnectHandlerCell { handler })));
-        info!("peer connect handler registered");
+        self.install_handler(
+            &self.peer_connect_handler,
+            Arc::new(PeerConnectHandlerCell { handler }),
+            "peer connect handler",
+        );
     }
 
     /// Remove the peer disconnect handler callback
     pub async fn clear_peer_disconnect_handler(&self) {
-        self.peer_disconnect_handler.store(None);
-        info!("peer disconnect handler cleared");
+        self.clear_handler(&self.peer_disconnect_handler, "peer disconnect handler");
     }
 
     /// Remove the peer connect handler callback
     pub async fn clear_peer_connect_handler(&self) {
-        self.peer_connect_handler.store(None);
-        info!("peer connect handler cleared");
+        self.clear_handler(&self.peer_connect_handler, "peer connect handler");
     }
 
     /// Register a peer liveness handler callback (p2p configured-peer supervisor)
     pub async fn set_peer_liveness_handler(&self, handler: Arc<dyn PeerLivenessHandler>) {
-        self.peer_liveness_handler
-            .store(Some(Arc::new(PeerLivenessHandlerCell { handler })));
-        info!("peer liveness handler registered");
+        self.install_handler(
+            &self.peer_liveness_handler,
+            Arc::new(PeerLivenessHandlerCell { handler }),
+            "peer liveness handler",
+        );
     }
 
     /// Remove the peer liveness handler callback
     pub async fn clear_peer_liveness_handler(&self) {
-        self.peer_liveness_handler.store(None);
-        info!("peer liveness handler cleared");
+        self.clear_handler(&self.peer_liveness_handler, "peer liveness handler");
     }
 
     /// Synchronous owner-drop retirement: mark closed, drop reverse-ownership
@@ -4562,27 +4664,36 @@ impl<T: 'static> GossipRegistry<T> {
     /// still waits for completion; this path is for `GossipRegistryHandle` drop.
     pub(crate) fn begin_drop_retirement(&self) {
         self.shutdown.store(true, Ordering::Release);
-        self.clear_runtime_handlers();
+        self.retire_registration();
         self.connection_pool.close_terminal();
     }
 
-    /// Drop every application callback retained by this registry.
+    /// Terminal retirement through the registration boundary: after this no
+    /// setter can install a callback, and every installed callback is released.
     ///
     /// Handler implementations commonly own routers, actor refs, or clients
     /// that point back to this registry. Keeping them installed after terminal
     /// shutdown therefore forms a strong ownership cycle and retains the full
     /// connection pool. Shutdown is final, so no callback can be invoked again.
-    fn clear_runtime_handlers(&self) {
-        self.actor_message_handler.store(None);
-        self.actor_tell_handler_sync.store(None);
-        self.actor_tell_handler_sync_context.store(None);
-        self.actor_ask_immediate_handler_sync.store(None);
-        self.actor_ask_handler_sync.store(None);
-        self.actor_message_handler_sync.store(None);
-        self.pubsub_ingress_handler.store(None);
-        self.peer_disconnect_handler.store(None);
-        self.peer_connect_handler.store(None);
-        self.peer_liveness_handler.store(None);
+    /// Callbacks are released after the boundary lock is dropped.
+    fn retire_registration(&self) {
+        let displaced = {
+            let mut state = self.registration.lock();
+            state.retired = true;
+            (
+                self.actor_message_handler.swap(None),
+                self.actor_tell_handler_sync.swap(None),
+                self.actor_tell_handler_sync_context.swap(None),
+                self.actor_ask_immediate_handler_sync.swap(None),
+                self.actor_ask_handler_sync.swap(None),
+                self.actor_message_handler_sync.swap(None),
+                self.pubsub_ingress_handler.swap(None),
+                self.peer_disconnect_handler.swap(None),
+                self.peer_connect_handler.swap(None),
+                self.peer_liveness_handler.swap(None),
+            )
+        };
+        drop(displaced);
     }
 
     /// Handle an incoming actor message by forwarding to the registered callback
@@ -11846,7 +11957,7 @@ impl<T: 'static> GossipRegistry<T> {
 
         // Break callback -> client/router -> registry ownership cycles before
         // connection teardown can emit any terminal disconnect notifications.
-        self.clear_runtime_handlers();
+        self.retire_registration();
 
         // Close all connections in the pool: orderly TLS close first (bounded),
         // forced teardown for whatever has not exited by then.
@@ -37134,5 +37245,405 @@ mod tests {
         assert_eq!(different.known_actor_locations.len(), 1);
         assert!(different.peer_to_actors.is_some());
         assert_eq!(different.actor_admission_peer_by_name.len(), 1);
+    }
+}
+
+/// R1: every callback setter and terminal retirement go through one
+/// registration boundary. These tests exercise both orderings, the
+/// cycle-release guarantee, and re-entrant destructors of displaced callbacks.
+#[cfg(test)]
+mod registration_boundary_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::time::Duration;
+
+    /// Run `f` on its own thread and fail (instead of hanging) if it does not
+    /// finish before the deadline; a deadlock inside the boundary surfaces here.
+    fn run_with_deadline(what: &str, f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("{what}: deadlocked (no completion within deadline)"));
+    }
+
+    /// Drive a setter future to completion without a nested executor: setters
+    /// never suspend, so one poll completes them even inside another `block_on`.
+    fn run_now<F: std::future::Future>(future: F) -> F::Output {
+        futures::FutureExt::now_or_never(future).expect("registration setters never suspend")
+    }
+
+    fn new_registry() -> Arc<GossipRegistry<()>> {
+        Arc::new(GossipRegistry::<()>::new(
+            "127.0.0.1:0".parse().unwrap(),
+            GossipConfig {
+                key_pair: Some(crate::KeyPair::new_for_testing("registration_boundary")),
+                ..Default::default()
+            },
+        ))
+    }
+
+    /// Runs `on_drop` when the last reference to the probe (and so to its
+    /// captured value) is released.
+    struct DropHook {
+        drops: Arc<AtomicUsize>,
+        on_drop: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Drop for DropHook {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, AtomicOrdering::SeqCst);
+            let hook = self
+                .on_drop
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+    }
+
+    /// One handler implementing every callback trait, so each setter can be
+    /// driven with an observable, droppable value.
+    struct Probe {
+        _hook: DropHook,
+        /// Optional strong back-reference (the cycle a real router/client forms).
+        _registry: Option<Arc<GossipRegistry<()>>>,
+    }
+
+    impl Probe {
+        fn plain(drops: &Arc<AtomicUsize>) -> Arc<Self> {
+            Arc::new(Self {
+                _hook: DropHook {
+                    drops: drops.clone(),
+                    on_drop: std::sync::Mutex::new(None),
+                },
+                _registry: None,
+            })
+        }
+
+        fn cyclic(drops: &Arc<AtomicUsize>, registry: &Arc<GossipRegistry<()>>) -> Arc<Self> {
+            Arc::new(Self {
+                _hook: DropHook {
+                    drops: drops.clone(),
+                    on_drop: std::sync::Mutex::new(None),
+                },
+                _registry: Some(registry.clone()),
+            })
+        }
+
+        fn reentrant(
+            drops: &Arc<AtomicUsize>,
+            on_drop: impl FnOnce() + Send + 'static,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                _hook: DropHook {
+                    drops: drops.clone(),
+                    on_drop: std::sync::Mutex::new(Some(Box::new(on_drop))),
+                },
+                _registry: None,
+            })
+        }
+    }
+
+    impl ActorMessageHandler for Probe {
+        fn handle_actor_message(
+            &self,
+            _actor_id: u64,
+            _type_hash: u32,
+            _payload: crate::aligned::AlignedBytes,
+            _correlation_id: Option<u32>,
+        ) -> ActorMessageFuture<'_> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    impl ActorTellHandlerSync for Probe {
+        fn handle_actor_tell_sync(
+            &self,
+            _actor_id: u64,
+            _type_hash: u32,
+            _payload: crate::aligned::AlignedBytes,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ActorTellHandlerSyncContext for Probe {
+        fn handle_actor_tell_sync_context(
+            &self,
+            _actor_id: u64,
+            _type_hash: u32,
+            _payload: crate::aligned::AlignedBytes,
+            _context: crate::TellContext<'_>,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ActorAskHandlerSync for Probe {
+        fn handle_actor_ask_sync(
+            &self,
+            _actor_id: u64,
+            _type_hash: u32,
+            _payload: crate::aligned::AlignedBytes,
+            _context: crate::AskContext<'_>,
+        ) -> Result<AskDisposition> {
+            Ok(AskDisposition::Deferred)
+        }
+    }
+
+    impl ActorAskImmediateHandlerSync for Probe {
+        fn handle_actor_ask_sync_immediate(
+            &self,
+            _actor_id: u64,
+            _type_hash: u32,
+            _payload: crate::aligned::AlignedBytes,
+        ) -> Result<AskDisposition> {
+            Ok(AskDisposition::Deferred)
+        }
+    }
+
+    impl ActorMessageHandlerSync for Probe {
+        fn handle_actor_message_sync(
+            &self,
+            _actor_id: u64,
+            _type_hash: u32,
+            _payload: crate::aligned::AlignedBytes,
+            _correlation_id: Option<u32>,
+        ) -> Result<Option<ActorResponse>> {
+            Ok(None)
+        }
+    }
+
+    impl crate::pubsub::PubSubIngressHandler for Probe {
+        fn handle_pubsub_frame(
+            &self,
+            _authenticated_source_peer_id: &crate::PeerId,
+            _payload: crate::AlignedBytes,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl PeerDisconnectHandler for Probe {
+        fn handle_peer_disconnect(
+            &self,
+            _peer_addr: SocketAddr,
+            _peer_id: Option<crate::PeerId>,
+        ) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    impl PeerConnectHandler for Probe {
+        fn handle_peer_connect(
+            &self,
+            _peer_addr: SocketAddr,
+            _peer_id: Option<crate::PeerId>,
+        ) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    impl PeerLivenessHandler for Probe {
+        fn handle_peer_liveness(
+            &self,
+            _peer_id: crate::PeerId,
+            _addr: SocketAddr,
+            _reachable: bool,
+            _reason: String,
+        ) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// Install `probe` through every public setter.
+    async fn install_everywhere(registry: &GossipRegistry<()>, probe: &Arc<Probe>) {
+        registry.set_actor_message_handler(probe.clone()).await;
+        registry.set_actor_tell_handler_sync(probe.clone()).await;
+        registry
+            .set_actor_tell_handler_sync_context(probe.clone())
+            .await;
+        registry
+            .set_actor_ask_immediate_handler_sync(probe.clone())
+            .await;
+        registry.set_actor_ask_handler_sync(probe.clone()).await;
+        registry.set_actor_message_handler_sync(probe.clone()).await;
+        registry.set_pubsub_ingress_handler(probe.clone()).await;
+        registry.set_peer_disconnect_handler(probe.clone()).await;
+        registry.set_peer_connect_handler(probe.clone()).await;
+        registry.set_peer_liveness_handler(probe.clone()).await;
+    }
+
+    /// Number of delivery slots currently holding a callback.
+    fn installed_slots(registry: &GossipRegistry<()>) -> usize {
+        [
+            registry.actor_message_handler.load().is_some(),
+            registry.actor_tell_handler_sync.load().is_some(),
+            registry.actor_tell_handler_sync_context.load().is_some(),
+            registry.actor_ask_immediate_handler_sync.load().is_some(),
+            registry.actor_ask_handler_sync.load().is_some(),
+            registry.actor_message_handler_sync.load().is_some(),
+            registry.pubsub_ingress_handler.load().is_some(),
+            registry.peer_disconnect_handler.load().is_some(),
+            registry.peer_connect_handler.load().is_some(),
+            registry.peer_liveness_handler.load().is_some(),
+        ]
+        .into_iter()
+        .filter(|installed| *installed)
+        .count()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn install_then_retire_leaves_no_reachable_callback() {
+        let registry = new_registry();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let probe = Probe::plain(&drops);
+        install_everywhere(&registry, &probe).await;
+        assert_eq!(installed_slots(&registry), 10, "setters install pre-retire");
+
+        registry.begin_drop_retirement();
+        assert_eq!(
+            installed_slots(&registry),
+            0,
+            "retirement clears every slot"
+        );
+
+        drop(probe);
+        assert_eq!(
+            drops.load(AtomicOrdering::SeqCst),
+            1,
+            "the retired callbacks are released, not retained"
+        );
+
+        // A retired boundary stays retired for every setter.
+        let late = Probe::plain(&drops);
+        install_everywhere(&registry, &late).await;
+        assert_eq!(installed_slots(&registry), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retire_then_install_is_rejected_by_every_setter() {
+        let registry = new_registry();
+        let drops = Arc::new(AtomicUsize::new(0));
+        registry.begin_drop_retirement();
+
+        let probe = Probe::plain(&drops);
+        install_everywhere(&registry, &probe).await;
+        assert_eq!(
+            installed_slots(&registry),
+            0,
+            "no callback may be reachable after retirement"
+        );
+        drop(probe);
+        assert_eq!(
+            drops.load(AtomicOrdering::SeqCst),
+            1,
+            "a rejected callback is released immediately"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_is_the_same_terminal_boundary() {
+        let registry = new_registry();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let probe = Probe::plain(&drops);
+        install_everywhere(&registry, &probe).await;
+        registry.shutdown().await;
+        assert_eq!(installed_slots(&registry), 0);
+        install_everywhere(&registry, &probe).await;
+        assert_eq!(installed_slots(&registry), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retirement_breaks_callback_cycles_in_both_orderings() {
+        // install-then-retire: the callback holds the registry strongly.
+        let drops = Arc::new(AtomicUsize::new(0));
+        let registry = new_registry();
+        let weak = Arc::downgrade(&registry);
+        install_everywhere(&registry, &Probe::cyclic(&drops, &registry)).await;
+        assert!(
+            weak.upgrade().is_some(),
+            "the cycle keeps the registry alive until retirement"
+        );
+        registry.begin_drop_retirement();
+        drop(registry);
+        assert!(
+            weak.upgrade().is_none(),
+            "retiring must release the cycle so the registry expires"
+        );
+
+        // retire-then-install: the rejected callback must not form a cycle.
+        let registry = new_registry();
+        let weak = Arc::downgrade(&registry);
+        registry.begin_drop_retirement();
+        install_everywhere(&registry, &Probe::cyclic(&drops, &registry)).await;
+        drop(registry);
+        assert!(
+            weak.upgrade().is_none(),
+            "a rejected setter must not retain a registry back-reference"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn displaced_callback_destructor_may_reenter_registration() {
+        // (a) A setter displaces a callback whose destructor calls a setter
+        // and then retires, from the thread that performed the replacement.
+        let registry = new_registry();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let reentry = registry.clone();
+        let reentry_drops = drops.clone();
+        let old = Probe::reentrant(&drops, move || {
+            run_now(reentry.set_peer_connect_handler(Probe::plain(&reentry_drops)));
+            reentry.begin_drop_retirement();
+        });
+        let worker = registry.clone();
+        let newer = Probe::plain(&drops);
+        run_with_deadline("displacement re-entry", move || {
+            futures::executor::block_on(async {
+                worker.set_peer_connect_handler(old).await; // old is now sole owner: registry
+                worker.set_peer_connect_handler(newer).await; // displaces `old`; its Drop re-enters
+            });
+        });
+        assert_eq!(installed_slots(&registry), 0, "the re-entrant retire won");
+
+        // (b) Retirement clears a callback whose destructor re-enters both a
+        // setter and retirement itself.
+        let registry = new_registry();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let reentry = registry.clone();
+        let reentry_drops = drops.clone();
+        let hostile = Probe::reentrant(&drops, move || {
+            run_now(reentry.set_peer_liveness_handler(Probe::plain(&reentry_drops)));
+            reentry.begin_drop_retirement();
+        });
+        let worker = registry.clone();
+        run_with_deadline("retirement re-entry", move || {
+            futures::executor::block_on(worker.set_peer_liveness_handler(hostile));
+            worker.begin_drop_retirement();
+        });
+        assert_eq!(installed_slots(&registry), 0);
+        assert!(
+            drops.load(AtomicOrdering::SeqCst) >= 2,
+            "the hostile callback and the callback its destructor tried to install are both released"
+        );
+
+        // (c) Clearing a slot releases outside the boundary as well.
+        let registry = new_registry();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let reentry = registry.clone();
+        let hostile = Probe::reentrant(&drops, move || reentry.begin_drop_retirement());
+        let worker = registry.clone();
+        run_with_deadline("clear re-entry", move || {
+            futures::executor::block_on(async {
+                worker.set_peer_disconnect_handler(hostile).await;
+                worker.clear_peer_disconnect_handler().await;
+            });
+        });
+        assert_eq!(installed_slots(&registry), 0);
     }
 }
