@@ -178,30 +178,39 @@ enum ServerPhase {
     Closing,
 }
 
-/// Shared control block between a `GossipRegistryHandle` and its accept loop.
+/// Owner side of the accept-loop lifecycle, held only by `GossipRegistryHandle`.
+///
+/// The handle is the sole owner of the phase sender: the accept loop gets only
+/// the receiver and the task gauge, so if the handle is gone the loop observes
+/// the closed channel and treats it as `Closing`.
 struct ServerControl {
     phase: watch::Sender<ServerPhase>,
     /// Accepted-connection tasks currently owned by the accept loop
-    /// (running or finished-but-unreaped).
+    /// (running or finished-but-unreaped). Written by the loop, read by tests.
     #[cfg_attr(not(test), allow(dead_code))]
-    tracked_setup_tasks: std::sync::atomic::AtomicUsize,
+    tracked_setup_tasks: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Accept-loop side of [`ServerControl`].
+struct AcceptLoopControl {
+    phase: watch::Receiver<ServerPhase>,
+    tracked_setup_tasks: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ServerControl {
-    fn new() -> (Arc<Self>, watch::Receiver<ServerPhase>) {
+    fn new() -> (Self, AcceptLoopControl) {
         let (phase, rx) = watch::channel(ServerPhase::Accepting);
+        let tracked_setup_tasks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         (
-            Arc::new(Self {
+            Self {
                 phase,
-                tracked_setup_tasks: std::sync::atomic::AtomicUsize::new(0),
-            }),
-            rx,
+                tracked_setup_tasks: Arc::clone(&tracked_setup_tasks),
+            },
+            AcceptLoopControl {
+                phase: rx,
+                tracked_setup_tasks,
+            },
         )
-    }
-
-    fn set_tracked(&self, tasks: usize) {
-        self.tracked_setup_tasks
-            .store(tasks, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Advance (never rewind) the phase. Nonblocking; safe from `Drop`-adjacent
@@ -222,7 +231,7 @@ impl ServerControl {
 pub struct GossipRegistryHandle<T = crate::BuilderTlsBootstrap> {
     pub registry: Arc<GossipRegistry>,
     _server_handle: Option<tokio::task::JoinHandle<()>>,
-    _server_control: Arc<ServerControl>,
+    _server_control: ServerControl,
     _timer_handle: Option<tokio::task::JoinHandle<()>>,
     _monitor_handle: Option<tokio::task::JoinHandle<()>>,
     _marker: PhantomData<fn() -> T>,
@@ -375,15 +384,13 @@ impl<T> GossipRegistryHandle<T> {
 
         // Start the server with the selected wire transport
         let server_registry = registry.clone();
-        let (server_control, server_phase) = ServerControl::new();
-        let accept_control = Arc::clone(&server_control);
+        let (server_control, accept_control) = ServerControl::new();
         let server_handle = tokio::spawn(async move {
             if let Err(err) = start_gossip_server_with_listener(
                 server_registry,
                 listener,
                 connection_setup,
                 accept_control,
-                server_phase,
             )
             .await
             {
@@ -1504,6 +1511,46 @@ mod tests {
                 probe.live() == 0
             })
             .await;
+            assert_eq!(probe.destroyed(), 1);
+            assert_peer_closed(&mut client).await;
+            Ok(())
+        }
+
+        /// The handle is the sole owner of the phase sender. If it disappears
+        /// without advancing the phase (the accept loop is not aborted), the
+        /// loop must treat that as `Closing`: cancel and join its children and
+        /// exit, rather than run on with nobody able to stop it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn accept_loop_closes_when_phase_owner_is_gone() -> crate::Result<()> {
+            let (probe, mut entered) = SetupProbe::new(Mode::ParkAll);
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let registry = Arc::new(GossipRegistry::new(
+                addr,
+                GossipConfig {
+                    key_pair: Some(KeyPair::new_for_testing("b2b-owner-gone")),
+                    ..test_cfg()
+                },
+            ));
+            let (control, accept_control) = ServerControl::new();
+            let server = tokio::spawn(start_gossip_server_with_listener(
+                registry,
+                listener,
+                probe.setup(),
+                accept_control,
+            ));
+            let mut client = TcpStream::connect(addr).await?;
+            next_entry(&mut entered).await;
+            assert_eq!(probe.live(), 1);
+
+            // Owner gone without `advance(Closing)` and without aborting the loop.
+            drop(control);
+
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .expect("backstop: accept loop kept running after its phase owner was gone")
+                .expect("accept loop task")?;
+            assert_eq!(probe.live(), 0, "owned setup task must be joined on exit");
             assert_eq!(probe.destroyed(), 1);
             assert_peer_closed(&mut client).await;
             Ok(())
@@ -3870,13 +3917,12 @@ pub(crate) fn bind_with_reuseaddr(
 }
 
 /// Start the gossip registry server with an existing listener
-#[instrument(skip(registry, listener, connection_setup, control, phase_rx))]
+#[instrument(skip(registry, listener, connection_setup, control))]
 async fn start_gossip_server_with_listener<S, Fut>(
     registry: Arc<GossipRegistry>,
     listener: TcpListener,
     connection_setup: S,
-    control: Arc<ServerControl>,
-    mut phase_rx: watch::Receiver<ServerPhase>,
+    control: AcceptLoopControl,
 ) -> Result<()>
 where
     S: Fn(TcpStream, SocketAddr, Arc<GossipRegistry>, tokio::sync::OwnedSemaphorePermit) -> Fut
@@ -3900,6 +3946,11 @@ where
     // accumulate; the rest are cancelled and joined on `Closing`. Dropping the
     // loop (owner `Drop` aborts it) drops the set, which aborts the children
     // without blocking.
+    let AcceptLoopControl {
+        phase: mut phase_rx,
+        tracked_setup_tasks,
+    } = control;
+    let set_tracked = |tasks: usize| tracked_setup_tasks.store(tasks, Ordering::Relaxed);
     let mut children: JoinSet<()> = JoinSet::new();
     let mut phase = *phase_rx.borrow_and_update();
 
@@ -3915,7 +3966,7 @@ where
             }
             Some(finished) = children.join_next(), if !children.is_empty() => {
                 note_setup_task_finished(finished);
-                control.set_tracked(children.len());
+                set_tracked(children.len());
             }
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer_addr)) => {
@@ -3951,7 +4002,7 @@ where
                         registry.clone(),
                         permit,
                     ));
-                    control.set_tracked(children.len());
+                    set_tracked(children.len());
                 }
                 Err(err) => {
                     error!(error = %err, "failed to accept connection");
@@ -3975,7 +4026,7 @@ where
             }
             Some(finished) = children.join_next(), if !children.is_empty() => {
                 note_setup_task_finished(finished);
-                control.set_tracked(children.len());
+                set_tracked(children.len());
             }
         }
     }
@@ -3985,7 +4036,7 @@ where
     children.abort_all();
     while let Some(finished) = children.join_next().await {
         note_setup_task_finished(finished);
-        control.set_tracked(children.len());
+        set_tracked(children.len());
     }
     Ok(())
 }

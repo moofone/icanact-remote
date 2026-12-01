@@ -50,6 +50,9 @@ async fn identified_connection(
 struct PublisherPark {
     entered: mpsc::Receiver<()>,
     release: mpsc::Sender<()>,
+    /// Held for its `Drop`, which uninstalls the recorder; read directly only
+    /// by `test-helpers` tests that layer a test-helper recorder on top.
+    #[cfg_attr(not(feature = "test-helpers"), allow(dead_code))]
     recorder: TransportLifecycleRecorderGuard,
 }
 
