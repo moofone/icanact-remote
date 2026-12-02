@@ -95,6 +95,38 @@ async fn wait_for_actor(registry: &Arc<GossipRegistry>, name: &str) -> RemoteAct
     }
 }
 
+/// Waits until the observer's `full_sync_exchanges` counter stops moving.
+///
+/// Connecting a peer starts bootstrap FullSync/FullSyncResponse traffic whose
+/// handling is asynchronous to `has_connection_to_peer` and to the victim
+/// actor becoming visible (that actor arrives on the *victim's* connection
+/// only; the attacker's own bootstrap frames travel on a different one).
+/// The test later asserts an exact `before + 2` for the two forged frames, so
+/// the baseline must be taken only after the legitimate bootstrap traffic has
+/// drained; otherwise a late bootstrap exchange is miscounted as an extra
+/// forged frame. The quiet config disables periodic gossip, so once the
+/// counter holds still for the settle window nothing else will move it.
+async fn wait_for_full_sync_quiescence(registry: &Arc<GossipRegistry>) {
+    const SETTLE: Duration = Duration::from_millis(750);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut last = registry.get_stats().await.full_sync_exchanges;
+    let mut stable_since = Instant::now();
+    loop {
+        sleep(Duration::from_millis(25)).await;
+        let now = registry.get_stats().await.full_sync_exchanges;
+        if now != last {
+            last = now;
+            stable_since = Instant::now();
+        } else if stable_since.elapsed() >= SETTLE {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "full-sync bootstrap traffic never quiesced (count={now})"
+        );
+    }
+}
+
 fn send_registry_message(
     sender: &GossipRegistryHandle<BuilderTlsBootstrap>,
     recipient: &PeerId,
@@ -250,6 +282,7 @@ async fn run_live_victim_claim(kind: FullSyncKind) -> icanact_remote::Result<()>
     wait_for_connection(&observer, &victim.registry.peer_id).await;
     wait_for_connection(&observer, &attacker.registry.peer_id).await;
     let _ = wait_for_actor(&observer.registry, VICTIM_ACTOR).await;
+    wait_for_full_sync_quiescence(&observer.registry).await;
 
     // Capability publication is normally keyed first by the observed TCP
     // source. Publish the equivalent negotiated V5 capability under the

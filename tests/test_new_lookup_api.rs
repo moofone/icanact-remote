@@ -16,6 +16,39 @@ const LOOKUP_API_THREAD_STACK_SIZE: usize = 32 * 1024 * 1024;
 const LOOKUP_API_WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 const LOOKUP_API_WORKERS: usize = 4;
 
+/// Poll `probe` until it yields a value, with a generous deadline.
+///
+/// Registration reaches the peer asynchronously (`register_urgent` returns once
+/// the change is queued, not once the remote registry applied it), so a
+/// fixed sleep followed by a single lookup is a race that loses on a loaded
+/// host. The deadline is only a hang detector.
+async fn eventually<T, Fut: Future<Output = Option<T>>>(
+    mut probe: impl FnMut() -> Fut,
+) -> Option<T> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(value) = probe().await {
+            return Some(value);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Smallest raw `tell` body a peer accepts.
+///
+/// A raw `tell(bytes)` is framed with a bare 4-byte length, which the receiver
+/// decodes as a V5 control word of kind `Gossip`. Bodies shorter than
+/// `framing::GOSSIP_HEADER_LEN` are rejected as `truncated gossip` and the
+/// receiver closes the connection (correct hardening against a malformed
+/// frame). Sub-12-byte payloads such as `"Message 0"` therefore kill the
+/// session; the tests only passed because the sender finished its burst before
+/// the close propagated back, and failed with `ConnectionClosed` whenever the
+/// host was slow enough for the close to win the race.
+const MIN_RAW_TELL_LEN: usize = icanact_remote::framing::GOSSIP_HEADER_LEN;
+
 fn key_pair_ordered_for_outbound_a(seed_a: &str, seed_b: &str) -> (KeyPair, KeyPair) {
     let first = KeyPair::new_for_testing(seed_a);
     let second = KeyPair::new_for_testing(seed_b);
@@ -108,7 +141,7 @@ async fn test_new_lookup_api_returns_actor_ref_inner() {
     // ========================================
     // NEW API: lookup() returns RemoteActorRef
     // ========================================
-    let remote_actor = handle_a.lookup("test_service").await;
+    let remote_actor = eventually(|| handle_a.lookup("test_service")).await;
     assert!(
         remote_actor.is_some(),
         "lookup() should return Some(RemoteActorRef)"
@@ -236,7 +269,7 @@ async fn test_old_api_not_accessible_inner() {
 
     sleep(Duration::from_millis(100)).await;
 
-    let remote_actor = handle_a.lookup("my_actor").await;
+    let remote_actor = eventually(|| handle_a.lookup("my_actor")).await;
     assert!(remote_actor.is_some(), "lookup() should work");
 
     println!("✅ Only lookup() API is accessible - get_connection() is private!");
@@ -297,7 +330,7 @@ async fn test_multiple_lookups_return_different_refs_inner() {
 
     // Multiple lookups should return different RemoteActorRef instances
     // (each with its own cached connection)
-    let ref1 = handle_a.lookup("shared_service").await;
+    let ref1 = eventually(|| handle_a.lookup("shared_service")).await;
     let ref2 = handle_a.lookup("shared_service").await;
 
     assert!(ref1.is_some());
@@ -323,12 +356,16 @@ async fn test_multiple_lookups_return_different_refs_inner() {
     }
 
     // Both refs can send messages independently
-    ref1.tell(bytes::Bytes::from_static(b"From ref1"))
-        .await
-        .unwrap();
-    ref2.tell(bytes::Bytes::from_static(b"From ref2"))
-        .await
-        .unwrap();
+    ref1.tell(bytes::Bytes::from_static(
+        b"From ref1 (well-formed raw tell body)",
+    ))
+    .await
+    .unwrap();
+    ref2.tell(bytes::Bytes::from_static(
+        b"From ref2 (well-formed raw tell body)",
+    ))
+    .await
+    .unwrap();
 
     println!("✅ Both RemoteActorRefs can send messages independently");
 
@@ -386,12 +423,15 @@ async fn test_lookup_caches_connection_for_zero_lookup_sending_inner() {
     sleep(Duration::from_millis(100)).await;
 
     // Lookup once - this does ALL the work
-    let remote_actor = handle_a.lookup("fast_service").await.unwrap();
+    let remote_actor = eventually(|| handle_a.lookup("fast_service"))
+        .await
+        .expect("registered actor must become visible to the peer");
 
     // Send many messages - ZERO additional lookups per message
     let iterations = 100;
     for i in 0..iterations {
-        let msg = format!("Message {}", i);
+        let msg = format!("Message {i:04} (well-formed raw tell body)");
+        assert!(msg.len() >= MIN_RAW_TELL_LEN);
         remote_actor
             .tell(bytes::Bytes::copy_from_slice(msg.as_bytes()))
             .await

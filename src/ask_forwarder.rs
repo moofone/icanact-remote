@@ -1550,6 +1550,16 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cancelled_shutdown_join_owner_keeps_paused_last_worker_for_successor() {
+        // The leader's grace must outlast the worker's exit: the test's
+        // premise is that the last worker has already decremented `remaining`
+        // (and is paused) when the leader enters join reclamation. With a
+        // 10ms grace, a loaded host could let it expire first, forcing the
+        // sticky TimedOut terminal and making the successor correctly return
+        // `Err(Timeout)` instead of the `Ok(())` this test asserts.
+        const LEADER_GRACE: Duration = Duration::from_secs(60);
+        // Hang detector for hook rendezvous and the final join; not a
+        // latency expectation.
+        const HOOK_WAIT: Duration = Duration::from_secs(60);
         let worker_exit_after_remaining = SyncPause::new();
         let join_before_await = AsyncPause::new();
         let waiting_before_registration = AsyncPause::new();
@@ -1573,7 +1583,7 @@ mod tests {
                     .expect("shutdown executor must build");
                 runtime.block_on(async move {
                     tokio::select! {
-                        result = forwarder.shutdown(Duration::from_millis(10)) => {
+                        result = forwarder.shutdown(LEADER_GRACE) => {
                             leader_done_tx.send(Some(result)).expect("leader result receiver");
                         }
                         _ = leader_cancel.notified() => {
@@ -1583,30 +1593,21 @@ mod tests {
                 });
             })
         };
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            worker_exit_after_remaining.wait_until_entered(),
-        )
-        .await
-        .expect("the last worker must decrement before join reclamation");
+        tokio::time::timeout(HOOK_WAIT, worker_exit_after_remaining.wait_until_entered())
+            .await
+            .expect("the last worker must decrement before join reclamation");
         assert_eq!(forwarder.inner.control.remaining.load(Ordering::SeqCst), 0);
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            join_before_await.wait_until_entered(),
-        )
-        .await
-        .expect("the leader must enter join await while the worker is paused");
+        tokio::time::timeout(HOOK_WAIT, join_before_await.wait_until_entered())
+            .await
+            .expect("the leader must enter join await while the worker is paused");
 
         let mut follower = tokio::spawn({
             let forwarder = forwarder.clone();
             async move { forwarder.shutdown(Duration::ZERO).await }
         });
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            waiting_before_registration.wait_until_entered(),
-        )
-        .await
-        .expect("the successor must reach its registration gate");
+        tokio::time::timeout(HOOK_WAIT, waiting_before_registration.wait_until_entered())
+            .await
+            .expect("the successor must reach its registration gate");
 
         // Cancellation drops the only active shutdown leader after it has
         // claimed the join handle, so a successor must inherit that handle.
@@ -1637,7 +1638,7 @@ mod tests {
             "the successor must not publish completion before the paused worker is joined"
         );
         assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(2), follower)
+            tokio::time::timeout(HOOK_WAIT, follower)
                 .await
                 .expect("successor must finish after worker release")
                 .expect("successor task must not panic"),

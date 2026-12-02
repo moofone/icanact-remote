@@ -1,11 +1,40 @@
 //! Non-destructive reproduction of security finding cb0f1d4108348191ac0697f6e2bebb67.
 //! Exercise production parsing/dispatch while the peer concurrently drains every reply.
 use super::*;
+use std::sync::atomic::AtomicU32;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 static NACK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const ASK_COUNT: u32 = 20_000;
-const BOUND: Duration = Duration::from_secs(15);
+/// Hang detector: the exchange fails only if no reply is verified for this
+/// long. A wall-clock bound on the whole exchange is not a valid proxy: the
+/// 8-byte-duplex stages need ~10^6 scheduler round-trips on one thread, so
+/// their wall time scales with host CPU starvation (they were observed
+/// consistently exceeding a flat 15s on a host with load average > 250 while
+/// making steady progress). Progress is what proves ordered delivery; a lost
+/// wakeup or deadlock stops progress and still fails within this window.
+const IDLE_LIMIT: Duration = Duration::from_secs(30);
+/// Shutdown/join of an already-drained writer is not load-proportional work.
+const BOUND: Duration = Duration::from_secs(60);
+/// Replies verified so far in the current stage (progress signal).
+static VERIFIED: AtomicU32 = AtomicU32::new(0);
+
+/// Drives `exchange` to completion, failing only if `VERIFIED` stops
+/// advancing for `IDLE_LIMIT`.
+async fn complete_while_progressing<F: std::future::Future>(exchange: F, msg: &str) -> F::Output {
+    tokio::pin!(exchange);
+    let mut last = VERIFIED.load(Ordering::Relaxed);
+    loop {
+        tokio::select! {
+            out = &mut exchange => return out,
+            _ = tokio::time::sleep(IDLE_LIMIT) => {
+                let now = VERIFIED.load(Ordering::Relaxed);
+                assert!(now != last, "{msg}: no reply verified for {IDLE_LIMIT:?} (stuck at {now}/{ASK_COUNT})");
+                last = now;
+            }
+        }
+    }
+}
 
 fn ask_frames() -> Vec<u8> {
     let mut frames = Vec::new();
@@ -17,6 +46,7 @@ fn ask_frames() -> Vec<u8> {
 }
 
 async fn verify_all_replies<R: AsyncRead + Unpin>(reader: &mut R) {
+    VERIFIED.store(0, Ordering::Relaxed);
     for expected in 1..=ASK_COUNT {
         loop {
             let mut prefix = [0; crate::framing::LENGTH_PREFIX_LEN];
@@ -34,6 +64,7 @@ async fn verify_all_replies<R: AsyncRead + Unpin>(reader: &mut R) {
                 crate::framing::ask_nack_reason(&body),
                 Some(crate::framing::AskNackReason::NoDispatcher),
             );
+            VERIFIED.store(expected, Ordering::Relaxed);
             break;
         }
     }
@@ -129,21 +160,23 @@ async fn sustained_direct_asks_bound_nacks_in_primary_and_idle_paths() {
         }
         let (mut reader, mut sender) = tokio::io::split(peer);
         let frames = ask_frames();
-        tokio::time::timeout(BOUND, async {
-            tokio::try_join!(
-                async {
-                    sender.write_all(&frames).await?;
-                    sender.flush().await
-                },
-                async {
-                    verify_all_replies(&mut reader).await;
-                    Ok::<_, std::io::Error>(())
-                },
-            )
-            .unwrap();
-        })
-        .await
-        .expect("every admitted ask must receive its ordered terminal reply");
+        complete_while_progressing(
+            async {
+                tokio::try_join!(
+                    async {
+                        sender.write_all(&frames).await?;
+                        sender.flush().await
+                    },
+                    async {
+                        verify_all_replies(&mut reader).await;
+                        Ok::<_, std::io::Error>(())
+                    },
+                )
+                .unwrap();
+            },
+            "every admitted ask must receive its ordered terminal reply",
+        )
+        .await;
         writer.shutdown();
         tokio::time::timeout(BOUND, task).await.unwrap().unwrap();
         assert_bounded(&format!(
@@ -204,21 +237,23 @@ async fn sustained_authenticated_tls_direct_asks_bound_nacks_and_deliver_all_rep
     tls.flush().await.unwrap();
     let (mut reader, mut sender) = tokio::io::split(tls);
     let frames = ask_frames();
-    tokio::time::timeout(BOUND, async {
-        tokio::try_join!(
-            async {
-                sender.write_all(&frames).await?;
-                sender.flush().await
-            },
-            async {
-                verify_all_replies(&mut reader).await;
-                Ok::<_, std::io::Error>(())
-            },
-        )
-        .unwrap();
-    })
-    .await
-    .expect("sustained accepted-peer TLS traffic must receive every ordered NACK");
+    complete_while_progressing(
+        async {
+            tokio::try_join!(
+                async {
+                    sender.write_all(&frames).await?;
+                    sender.flush().await
+                },
+                async {
+                    verify_all_replies(&mut reader).await;
+                    Ok::<_, std::io::Error>(())
+                },
+            )
+            .unwrap();
+        },
+        "sustained accepted-peer TLS traffic must receive every ordered NACK",
+    )
+    .await;
     handle.shutdown().await;
     assert_bounded("authenticated TLS");
 }

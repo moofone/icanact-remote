@@ -569,6 +569,12 @@ fn resumed_queue_overflow_cannot_bypass_rotation() {
     );
 }
 
+/// Upper bound for each step of `registered_lease_notification`. Every wait is
+/// on an acknowledged, observable condition, so the bound only needs to be a
+/// hang detector. The 128 KiB frame crosses a 64-byte duplex (~2k single-thread
+/// scheduler round-trips), which exceeded a 2s bound on a CPU-starved host.
+const LOAD_TOLERANT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[tokio::test]
 async fn registered_lease_notification() {
     use tokio::io::AsyncReadExt;
@@ -633,13 +639,13 @@ async fn registered_lease_notification() {
     // or socket drain can satisfy this gate.
     let parked_wait = parked.notified();
     tokio::pin!(parked_wait);
-    tokio::time::timeout(std::time::Duration::from_secs(2), &mut parked_wait)
+    tokio::time::timeout(LOAD_TOLERANT_WAIT, &mut parked_wait)
         .await
         .expect("the owner must reach the blocked ordinary write");
     assert!(saw_pending.load(std::sync::atomic::Ordering::Acquire));
     let registration = lease_gate.wait_registered();
     tokio::pin!(registration);
-    tokio::time::timeout(std::time::Duration::from_secs(2), &mut registration)
+    tokio::time::timeout(LOAD_TOLERANT_WAIT, &mut registration)
         .await
         .expect("the parked select must acknowledge lease registration");
     let wire_before_lease = wire_bytes.load(std::sync::atomic::Ordering::Acquire);
@@ -660,7 +666,7 @@ async fn registered_lease_notification() {
     .expect("lease admission");
     drop(lease);
     tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        LOAD_TOLERANT_WAIT,
         &mut lease_branch_observed,
     )
     .await
@@ -695,7 +701,7 @@ async fn registered_lease_notification() {
     };
     let mut received_ordinary = vec![0u8; ordinary_wire_len];
     tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        LOAD_TOLERANT_WAIT,
         peer.read_exact(&mut received_ordinary),
     )
     .await
@@ -704,7 +710,7 @@ async fn registered_lease_notification() {
     assert_eq!(received_ordinary, ordinary_frame);
     let mut received_terminal = vec![0u8; terminal_wire_len];
     tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        LOAD_TOLERANT_WAIT,
         peer.read_exact(&mut received_terminal),
     )
     .await

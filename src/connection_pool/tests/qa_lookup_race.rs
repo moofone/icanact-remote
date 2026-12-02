@@ -369,7 +369,22 @@ async fn retired_instance_does_not_clear_successor_address_route() {
     let resume = Arc::new(Barrier::new(2));
     let hook_captured = Arc::clone(&captured);
     let hook_resume = Arc::clone(&resume);
-    set_address_route_retire_hook(Some(Arc::new(move |_addr, _retired| {
+    // `ADDRESS_ROUTE_RETIRE_HOOK` is process-global, so every concurrently
+    // running test that retires an address route (e.g.
+    // `retire_displaced_expected_*`, via `compare_and_publish_peer_connection`)
+    // invokes this closure too. Those callers are not parties to the two
+    // 2-party barriers below and would block on them forever, and they do so
+    // while holding the process-global disconnect-publication gate
+    // (`DISCONNECT_DELIVERY_STATE` is Publishing across the hook). This test's
+    // own `publish_address_index` then spins in `begin()` for a gate its
+    // peer-test never releases, and so does every other test that publishes a
+    // session: a cross-test deadlock that froze whole `cargo test` runs. Only
+    // act on this test's own retirement.
+    let hook_retired = Arc::clone(&retired);
+    set_address_route_retire_hook(Some(Arc::new(move |_addr, candidate| {
+        if !Arc::ptr_eq(candidate, &hook_retired) {
+            return;
+        }
         hook_captured.wait();
         hook_resume.wait();
     })));

@@ -9,6 +9,13 @@ use std::sync::{
 };
 use std::time::Duration;
 
+/// Hang detector for setup steps (poll an observable condition, return as soon
+/// as it holds).
+const SETUP_DEADLINE: Duration = Duration::from_secs(30);
+/// How long the burst may go without a single newly delivered frame before it
+/// is declared wedged.
+const STALL_LIMIT: Duration = Duration::from_secs(30);
+
 struct CountTells(Arc<AtomicUsize>);
 
 impl ActorMessageHandlerSync for CountTells {
@@ -68,7 +75,7 @@ async fn bidirectional_inline_burst_must_resume_delivery() {
         .connect(&b.registry.bind_addr)
         .await
         .unwrap();
-    let (ab, ba) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (ab, ba) = tokio::time::timeout(SETUP_DEADLINE, async {
         loop {
             let ab = a
                 .lookup_peer(&b.registry.peer_id)
@@ -94,7 +101,7 @@ async fn bidirectional_inline_burst_must_resume_delivery() {
     ba.tell_actor_frame(1, 1, Bytes::from_static(b"warmup"))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(SETUP_DEADLINE, async {
         while a_count.load(Ordering::Relaxed) < 1 || b_count.load(Ordering::Relaxed) < 1 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -113,13 +120,29 @@ async fn bidirectional_inline_burst_must_resume_delivery() {
         accepted_ab > 0 && accepted_ba > 0,
         "burst admitted no messages: accepted_ab={accepted_ab}, accepted_ba={accepted_ba}"
     );
-    let progress = tokio::time::timeout(Duration::from_secs(12), async {
+    // Drain check: succeed once every accepted frame was delivered; fail only
+    // if delivery stops advancing for `STALL_LIMIT` (the stall this test
+    // guards against). A flat wall-clock bound is wrong here: 2 x 128 MiB
+    // crosses TLS in a debug build, so total time scales with how much CPU the
+    // host gives the test, while a genuine wedge still makes the delivered
+    // count stop moving and is caught by the stall window.
+    let progress: Result<(), ()> = async {
+        let mut last = a_count.load(Ordering::Relaxed) + b_count.load(Ordering::Relaxed);
+        let mut last_change = tokio::time::Instant::now();
         while a_count.load(Ordering::Relaxed) < accepted_ba + 1
             || b_count.load(Ordering::Relaxed) < accepted_ab + 1
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
+            let now = a_count.load(Ordering::Relaxed) + b_count.load(Ordering::Relaxed);
+            if now != last {
+                last = now;
+                last_change = tokio::time::Instant::now();
+            } else if last_change.elapsed() >= STALL_LIMIT {
+                return Err(());
+            }
         }
-    })
+        Ok(())
+    }
     .await;
     eprintln!(
         "accepted_ab={accepted_ab}, accepted_ba={accepted_ba}, delivered_a={}, delivered_b={}, closed_ab={}, closed_ba={}",
