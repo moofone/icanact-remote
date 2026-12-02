@@ -15264,12 +15264,30 @@ impl<T: 'static> GossipRegistry<T> {
     fn record_peer_discovery_connected(&self, gossip_state: &mut GossipState, addr: SocketAddr) {
         // A transport-source-keyed entry's key is one connection's
         // ephemeral TCP source, not a dialable discovery candidate --
-        // admitting it here consumes a `PeerDiscovery` slot per fallback
-        // session instead of per physical peer, so `at_soft_cap` trips at
-        // a fraction of the configured `max_peers`.
-        if gossip_state.peers.get(&addr).is_some_and(|peer| {
-            peer.transport_source_keyed && !self.is_effectively_dialable(addr, peer)
-        }) {
+        // admitting it here per ADDRESS consumes a `PeerDiscovery` slot per
+        // fallback session instead of per physical peer, so `at_soft_cap`
+        // trips at a fraction of the configured `max_peers`.
+        //
+        // A client-only peer (declared in its authenticated Hello) is never a
+        // discovery slot at all, under any key: it cannot be dialed and is
+        // not a mesh peer, so on a server hub many clients would otherwise
+        // fill `max_peers` and stop mesh dialing, and advance the
+        // mesh-formation latch.
+        let client_only = gossip_state
+            .peers
+            .get(&addr)
+            .is_some_and(|peer| self.peer_is_client_only(peer));
+        if client_only {
+            if let Some(ref mut discovery) = gossip_state.peer_discovery {
+                discovery.on_peer_disconnected(addr);
+            }
+            return;
+        }
+        if gossip_state
+            .peers
+            .get(&addr)
+            .is_some_and(|peer| self.is_transport_source_only(addr, peer))
+        {
             // The flag can become known AFTER this address was already
             // admitted here (e.g. this call raced the inbound-accept
             // bookkeeping that learns the fallback was taken, or a later
@@ -15280,21 +15298,128 @@ impl<T: 'static> GossipRegistry<T> {
             if let Some(ref mut discovery) = gossip_state.peer_discovery {
                 discovery.on_peer_disconnected(addr);
             }
+            self.admit_identity_only_session(gossip_state, addr);
             return;
         }
 
-        let should_track_mesh_time =
-            self.config.mesh_formation_target > 0 && gossip_state.mesh_formation_time_ms.is_none();
-
         if let Some(ref mut discovery) = gossip_state.peer_discovery {
             discovery.on_peer_connected(addr);
+        }
+        // This identity now holds a dialable `Connected` key; a slot it
+        // previously held under a transport-source key is the SAME physical
+        // peer and must not be counted a second time.
+        self.retract_source_only_siblings(gossip_state, addr);
+        self.latch_mesh_formation_if_reached(gossip_state);
+    }
 
-            if should_track_mesh_time
-                && discovery.connected_peer_count() >= self.config.mesh_formation_target
-            {
-                gossip_state.mesh_formation_time_ms =
-                    Some(self.start_instant.elapsed().as_millis() as u64);
+    /// Whether `peer`'s entry (keyed by `addr`) is only an inbound session's
+    /// transport source: flagged `transport_source_keyed` and not made
+    /// dialable by an owner pin. Such a key is never a discovery candidate.
+    #[inline]
+    fn is_transport_source_only(&self, addr: SocketAddr, peer: &PeerInfo) -> bool {
+        peer.transport_source_keyed && !self.is_effectively_dialable(addr, peer)
+    }
+
+    /// Every other `peers` key carrying the same authenticated identity as
+    /// `addr`'s entry (the same physical peer, tracked under another alias).
+    fn identity_sibling_addrs(
+        &self,
+        gossip_state: &GossipState,
+        addr: SocketAddr,
+    ) -> Vec<SocketAddr> {
+        let Some(node_id) = gossip_state.peers.get(&addr).and_then(|peer| peer.node_id) else {
+            return Vec::new();
+        };
+        gossip_state
+            .peers
+            .iter()
+            .filter(|(other, peer)| **other != addr && peer.node_id == Some(node_id))
+            .map(|(other, _)| *other)
+            .collect()
+    }
+
+    /// Admit an inbound session that has no dialable key into discovery.
+    ///
+    /// A peer that dialed us and whose advertised bind address was never
+    /// independently verified (arbitration rejects a merely self-reported
+    /// address) is indexed only under its connection's transport source, so
+    /// address-keyed discovery state has nowhere to hold it, even though a
+    /// live, authenticated session to that identity exists. Count the
+    /// identity instead, under that session's transport key, with exactly one
+    /// slot per identity:
+    ///
+    /// - only when the session is actually published under `addr` (a
+    ///   pre-publish mark, or a session that lost the tie-break, must not
+    ///   occupy a slot);
+    /// - never when the identity already holds a `Connected` dialable key;
+    /// - superseding any older transport key of the same identity, so a
+    ///   reconnect replaces its slot rather than adding a second one.
+    fn admit_identity_only_session(&self, gossip_state: &mut GossipState, addr: SocketAddr) {
+        if !self.connection_pool.has_connection(&addr) {
+            return;
+        }
+        let siblings = self.identity_sibling_addrs(gossip_state, addr);
+        let Some(ref mut discovery) = gossip_state.peer_discovery else {
+            return;
+        };
+        let mut source_only = Vec::new();
+        for sibling in &siblings {
+            if !matches!(
+                discovery.get_peer_state(sibling),
+                Some(crate::peer_discovery::PeerState::Connected)
+            ) {
+                continue;
             }
+            match gossip_state.peers.get(sibling) {
+                Some(peer) if self.is_transport_source_only(*sibling, peer) => {
+                    source_only.push(*sibling);
+                }
+                // The identity already holds a dialable `Connected` key.
+                _ => return,
+            }
+        }
+        for sibling in source_only {
+            discovery.on_peer_disconnected(sibling);
+        }
+        discovery.on_peer_connected(addr);
+        self.latch_mesh_formation_if_reached(gossip_state);
+    }
+
+    /// Drop `Connected` slots that the same identity holds under
+    /// transport-source keys; see `record_peer_discovery_connected`.
+    fn retract_source_only_siblings(&self, gossip_state: &mut GossipState, addr: SocketAddr) {
+        let stale: Vec<SocketAddr> = self
+            .identity_sibling_addrs(gossip_state, addr)
+            .into_iter()
+            .filter(|sibling| {
+                gossip_state
+                    .peers
+                    .get(sibling)
+                    .is_some_and(|peer| self.is_transport_source_only(*sibling, peer))
+            })
+            .collect();
+        if let Some(ref mut discovery) = gossip_state.peer_discovery {
+            for sibling in stale {
+                discovery.on_peer_disconnected(sibling);
+            }
+        }
+    }
+
+    /// Fire the write-once mesh-formation latch once discovery counts
+    /// `mesh_formation_target` connected peers.
+    fn latch_mesh_formation_if_reached(&self, gossip_state: &mut GossipState) {
+        if self.config.mesh_formation_target == 0 || gossip_state.mesh_formation_time_ms.is_some() {
+            return;
+        }
+        let reached = gossip_state
+            .peer_discovery
+            .as_ref()
+            .is_some_and(|discovery| {
+                discovery.connected_peer_count() >= self.config.mesh_formation_target
+            });
+        if reached {
+            gossip_state.mesh_formation_time_ms =
+                Some(self.start_instant.elapsed().as_millis() as u64);
         }
     }
 
@@ -15314,18 +15439,36 @@ impl<T: 'static> GossipRegistry<T> {
         // LOCAL CONNECTION WINS: If we have an active connection to this peer,
         // don't mark it as failed based on gossip reports from other nodes.
         // We trust our direct connection over third-party reports.
+        let mut gossip_state = self.gossip_state.lock().await;
+
         {
             let pool = &self.connection_pool;
-            if pool.has_connection(&addr) {
+            // A peer that dialed us can hold a live session indexed only
+            // under its connection's transport source. That is still a live
+            // session to this address's authenticated identity, so a failed
+            // (re)dial of its advertised address is a report about a
+            // connected peer, not evidence the peer is down.
+            let identity_live = gossip_state
+                .peers
+                .get(&addr)
+                .and_then(|peer| peer.node_id)
+                .map(|node_id| node_id.to_peer_id())
+                .or_else(|| pool.get_peer_id_by_addr(&addr))
+                .is_some_and(|peer_id| pool.has_connection_by_peer_id(&peer_id));
+            if pool.has_connection(&addr) || identity_live {
                 debug!(
                     addr = %addr,
                     "local connection wins - skipping failure mark for connected peer"
                 );
+                // The dial attempt is resolved (the peer is already
+                // connected): release its pending slot rather than holding it
+                // until expiry. Failure history is untouched.
+                if let Some(ref mut discovery) = gossip_state.peer_discovery {
+                    discovery.clear_pending(&addr);
+                }
                 return;
             }
         }
-
-        let mut gossip_state = self.gossip_state.lock().await;
 
         let now = current_timestamp();
 
@@ -15392,26 +15535,45 @@ impl<T: 'static> GossipRegistry<T> {
     /// stranding an incorrect decline would cause.
     async fn clear_discovery_state_if_no_live_connection(&self, addr: SocketAddr) {
         let mut gossip_state = self.gossip_state.lock().await;
-        let Some(ref mut discovery) = gossip_state.peer_discovery else {
-            return;
-        };
-        if !matches!(
-            discovery.get_peer_state(&addr),
-            Some(crate::peer_discovery::PeerState::Connected)
-        ) {
-            // Not Connected (Pending/Failed/untracked) -- nothing to clear,
-            // and this must not disturb it.
-            return;
+        // The key that was torn down is not necessarily the key discovery
+        // holds the peer under: a session attributed to a transport source
+        // is counted under that key, a reindexed one under its bind address.
+        // Re-evaluate every key the same identity holds, each against its
+        // own liveness, so a closed session is never left counted under a
+        // sibling key.
+        let mut keys = vec![addr];
+        keys.extend(self.identity_sibling_addrs(&gossip_state, addr));
+        for key in keys {
+            let is_connected = gossip_state
+                .peer_discovery
+                .as_ref()
+                .is_some_and(|discovery| {
+                    matches!(
+                        discovery.get_peer_state(&key),
+                        Some(crate::peer_discovery::PeerState::Connected)
+                    )
+                });
+            if !is_connected {
+                // Not Connected (Pending/Failed/untracked) -- nothing to
+                // clear, and this must not disturb it.
+                continue;
+            }
+            let live = match gossip_state.peers.get(&key) {
+                Some(peer) => self.addr_has_live_connection(key, peer),
+                None => self.connection_pool.has_connection(&key),
+            };
+            if live {
+                debug!(
+                    addr = %key,
+                    "declining to clear peer discovery state; a live connection exists for \
+                     this address right now"
+                );
+                continue;
+            }
+            if let Some(ref mut discovery) = gossip_state.peer_discovery {
+                discovery.on_peer_disconnected(key);
+            }
         }
-        if self.connection_pool.has_connection(&addr) {
-            debug!(
-                addr = %addr,
-                "declining to clear peer discovery state; a live connection exists for \
-                 this address right now"
-            );
-            return;
-        }
-        discovery.on_peer_disconnected(addr);
     }
 
     /// Invalidates `addr`'s session-authentication state on a CONFIRMED
@@ -20016,6 +20178,314 @@ mod tests {
         );
     }
 
+    /// Discovery-enabled registry with one transport-source-keyed entry for
+    /// `peer_id` at `source_addr`, as the inbound-accept path leaves it when
+    /// the peer's advertised bind address could not be verified.
+    async fn registry_with_source_keyed_peer(
+        seed: &str,
+        local_port: u16,
+        mesh_target: usize,
+        peer_id: &crate::PeerId,
+        source_addr: SocketAddr,
+    ) -> GossipRegistry<()> {
+        let mut config = test_config_with_seed(seed);
+        config.enable_peer_discovery = true;
+        config.max_peers = 4;
+        config.mesh_formation_target = mesh_target;
+        let registry = GossipRegistry::<()>::new(test_addr(local_port), config);
+        {
+            let mut state = registry.gossip_state.lock().await;
+            let mut info = peer_info_with_node_id(source_addr, peer_id.to_node_id());
+            info.transport_source_keyed = true;
+            state.peers.insert(source_addr, info);
+        }
+        registry
+    }
+
+    async fn discovery_connected_count(registry: &GossipRegistry<()>) -> usize {
+        let state = registry.gossip_state.lock().await;
+        state
+            .peer_discovery
+            .as_ref()
+            .unwrap()
+            .connected_peer_count()
+    }
+
+    /// A peer whose only session is an inbound one attributed to its
+    /// transport source is still a connected peer: discovery counts it (one
+    /// slot for the identity) and the mesh latch fires. The pre-publish mark
+    /// must not occupy a slot, because nothing is published under that key
+    /// yet.
+    #[tokio::test]
+    async fn inbound_only_session_under_transport_source_counts_as_connected() {
+        let peer_id = test_peer_id("inbound-only-counted-peer");
+        let source = test_addr(20_131);
+        let registry =
+            registry_with_source_keyed_peer("inbound-only-counted", 20_130, 1, &peer_id, source)
+                .await;
+
+        // Inbound accept's early mark runs before the session is published.
+        registry.mark_peer_connected(source).await;
+        assert_eq!(
+            discovery_connected_count(&registry).await,
+            0,
+            "an unpublished session must not occupy a discovery slot"
+        );
+        assert!(
+            registry
+                .gossip_state
+                .lock()
+                .await
+                .mesh_formation_time_ms
+                .is_none()
+        );
+
+        let _conn = publish_connected_instance(&registry, &peer_id, source).await;
+        registry.mark_peer_connected_if_live(source).await;
+
+        assert_eq!(
+            discovery_connected_count(&registry).await,
+            1,
+            "a live inbound session to a peer must be counted as connected"
+        );
+        let state = registry.gossip_state.lock().await;
+        assert_eq!(
+            state.peer_discovery.as_ref().unwrap().remaining_slots(),
+            3,
+            "the identity occupies exactly one slot"
+        );
+        assert!(
+            state.mesh_formation_time_ms.is_some(),
+            "reaching the mesh target through inbound-only sessions must fire the latch"
+        );
+    }
+
+    /// Reverse transition: once the inbound session is gone, discovery stops
+    /// counting the peer, and a failed re-dial of its advertised address while
+    /// the session is live does not mark it failed.
+    #[tokio::test]
+    async fn inbound_only_peer_is_uncounted_when_its_session_closes() {
+        let peer_id = test_peer_id("inbound-only-closes-peer");
+        let source = test_addr(20_141);
+        let registry =
+            registry_with_source_keyed_peer("inbound-only-closes", 20_140, 1, &peer_id, source)
+                .await;
+        let _conn = publish_connected_instance(&registry, &peer_id, source).await;
+        registry.mark_peer_connected_if_live(source).await;
+        assert_eq!(discovery_connected_count(&registry).await, 1);
+
+        // A stale/other teardown report while the session is live is a no-op.
+        registry
+            .clear_discovery_state_if_no_live_connection(source)
+            .await;
+        assert_eq!(discovery_connected_count(&registry).await, 1);
+
+        // The session closes; the teardown clear releases the slot.
+        registry.connection_pool.remove_connection(source);
+        registry
+            .clear_discovery_state_if_no_live_connection(source)
+            .await;
+        assert_eq!(
+            discovery_connected_count(&registry).await,
+            0,
+            "a closed inbound session must no longer be counted"
+        );
+    }
+
+    /// A failed (re)dial of an inbound-only peer's advertised address while
+    /// its inbound session is live must not mark the peer failed (no
+    /// backoff, no failure count); once the session is gone it is a real
+    /// failure again.
+    #[tokio::test]
+    async fn failed_dial_of_advertised_addr_is_ignored_while_inbound_session_is_live() {
+        let peer_id = test_peer_id("live-inbound-failed-dial-peer");
+        let source = test_addr(20_146);
+        let advertised = test_addr(20_147);
+        let registry = registry_with_source_keyed_peer(
+            "live-inbound-failed-dial",
+            20_145,
+            1,
+            &peer_id,
+            source,
+        )
+        .await;
+        {
+            let mut state = registry.gossip_state.lock().await;
+            state.peers.insert(
+                advertised,
+                peer_info_with_node_id(advertised, peer_id.to_node_id()),
+            );
+            state.known_peers.put(
+                advertised,
+                peer_info_with_node_id(advertised, peer_id.to_node_id()),
+            );
+        }
+        let _conn = publish_connected_instance(&registry, &peer_id, source).await;
+
+        registry.mark_peer_failed(advertised).await;
+        {
+            let state = registry.gossip_state.lock().await;
+            assert_eq!(
+                state.known_peers.peek(&advertised).unwrap().failures,
+                0,
+                "a failed dial must not count against a peer with a live inbound session"
+            );
+            assert!(
+                !state
+                    .peer_discovery
+                    .as_ref()
+                    .unwrap()
+                    .get_peer_state(&advertised)
+                    .is_some_and(crate::peer_discovery::PeerState::is_failed)
+            );
+        }
+
+        registry.connection_pool.remove_connection(source);
+        registry.mark_peer_failed(advertised).await;
+        let state = registry.gossip_state.lock().await;
+        assert_eq!(state.known_peers.peek(&advertised).unwrap().failures, 1);
+    }
+
+    /// A teardown reported against the peer's advertised/bind key must also
+    /// release the slot held under its transport-source key (and vice versa):
+    /// the closed session is the same identity either way.
+    #[tokio::test]
+    async fn teardown_via_sibling_key_releases_transport_source_slot() {
+        let peer_id = test_peer_id("sibling-teardown-peer");
+        let source = test_addr(20_151);
+        let bind = test_addr(20_152);
+        let registry =
+            registry_with_source_keyed_peer("sibling-teardown", 20_150, 1, &peer_id, source).await;
+        {
+            let mut state = registry.gossip_state.lock().await;
+            state
+                .peers
+                .insert(bind, peer_info_with_node_id(bind, peer_id.to_node_id()));
+        }
+        let _conn = publish_connected_instance(&registry, &peer_id, source).await;
+        registry.mark_peer_connected_if_live(source).await;
+        assert_eq!(discovery_connected_count(&registry).await, 1);
+
+        registry.connection_pool.remove_connection(source);
+        registry
+            .clear_discovery_state_if_no_live_connection(bind)
+            .await;
+        assert_eq!(
+            discovery_connected_count(&registry).await,
+            0,
+            "tearing down via the identity's bind key must release its transport-source slot"
+        );
+    }
+
+    /// One slot per identity: a reconnect from a new ephemeral source
+    /// replaces the old key's slot, and an identity that already holds a
+    /// dialable `Connected` key does not also count its transport source.
+    #[tokio::test]
+    async fn inbound_only_identity_holds_one_slot_across_reconnect_and_dialable_key() {
+        let peer_id = test_peer_id("one-slot-per-identity-peer");
+        let first = test_addr(20_161);
+        let second = test_addr(20_162);
+        let bind = test_addr(20_163);
+        let registry =
+            registry_with_source_keyed_peer("one-slot-identity", 20_160, 4, &peer_id, first).await;
+        {
+            let mut state = registry.gossip_state.lock().await;
+            let mut info = peer_info_with_node_id(second, peer_id.to_node_id());
+            info.transport_source_keyed = true;
+            state.peers.insert(second, info);
+        }
+
+        let _first_conn = publish_connected_instance(&registry, &peer_id, first).await;
+        registry.mark_peer_connected_if_live(first).await;
+        assert_eq!(discovery_connected_count(&registry).await, 1);
+
+        // Reconnect from a new source: still one slot.
+        registry.connection_pool.remove_connection(first);
+        let _second_conn = publish_connected_instance(&registry, &peer_id, second).await;
+        registry.mark_peer_connected_if_live(second).await;
+        assert_eq!(
+            discovery_connected_count(&registry).await,
+            1,
+            "a reconnect must replace the identity's slot, not add one"
+        );
+
+        // The identity now also becomes Connected under a dialable key: the
+        // transport-source slot is the same physical peer and is released.
+        {
+            let mut state = registry.gossip_state.lock().await;
+            state
+                .peers
+                .insert(bind, peer_info_with_node_id(bind, peer_id.to_node_id()));
+        }
+        registry.mark_peer_connected(bind).await;
+        assert_eq!(
+            discovery_connected_count(&registry).await,
+            1,
+            "one physical peer must not be counted under both its dialable and transport keys"
+        );
+        registry.mark_peer_connected_if_live(second).await;
+        assert_eq!(
+            discovery_connected_count(&registry).await,
+            1,
+            "a transport-source mark must not add a slot beside a dialable Connected key"
+        );
+    }
+
+    /// Client-only peers are not mesh peers: a hub that accepts more of them
+    /// than `max_peers` must still have every slot for mesh peers, and they
+    /// must not advance the mesh-formation latch.
+    #[tokio::test]
+    async fn client_only_inbound_sessions_take_no_discovery_slot() {
+        let mut config = test_config_with_seed("client-only-no-slot");
+        config.enable_peer_discovery = true;
+        config.max_peers = 2;
+        config.mesh_formation_target = 2;
+        let registry = GossipRegistry::<()>::new(test_addr(20_170), config);
+
+        // 3 client-only peers (> max_peers), each with a published inbound
+        // session attributed to its transport source.
+        for i in 0..3u16 {
+            let peer_id = test_peer_id(&format!("client-only-slot-{i}"));
+            let source = test_addr(20_171 + i);
+            let _ = registry.note_remote_role(&peer_id, true);
+            {
+                let mut state = registry.gossip_state.lock().await;
+                let mut info = peer_info_with_node_id(source, peer_id.to_node_id());
+                info.transport_source_keyed = true;
+                state.peers.insert(source, info);
+            }
+            let _conn = publish_connected_instance(&registry, &peer_id, source).await;
+            registry.mark_peer_connected_if_live(source).await;
+        }
+        {
+            let state = registry.gossip_state.lock().await;
+            let discovery = state.peer_discovery.as_ref().unwrap();
+            assert_eq!(discovery.connected_peer_count(), 0);
+            assert_eq!(discovery.remaining_slots(), 2);
+            assert!(state.mesh_formation_time_ms.is_none());
+        }
+
+        // Mesh peers dialing in are counted, up to max_peers.
+        for i in 0..2u16 {
+            let peer_id = test_peer_id(&format!("client-only-slot-mesh-{i}"));
+            let source = test_addr(20_181 + i);
+            {
+                let mut state = registry.gossip_state.lock().await;
+                let mut info = peer_info_with_node_id(source, peer_id.to_node_id());
+                info.transport_source_keyed = true;
+                state.peers.insert(source, info);
+            }
+            let _conn = publish_connected_instance(&registry, &peer_id, source).await;
+            registry.mark_peer_connected_if_live(source).await;
+            let state = registry.gossip_state.lock().await;
+            let discovery = state.peer_discovery.as_ref().unwrap();
+            assert_eq!(discovery.connected_peer_count(), usize::from(i) + 1);
+        }
+        let state = registry.gossip_state.lock().await;
+        assert!(state.peer_discovery.as_ref().unwrap().at_soft_cap());
+        assert!(state.mesh_formation_time_ms.is_some());
+    }
+
     /// An inbound observation for an address already marked
     /// `transport_source_keyed` must never un-mark it. Only dialability
     /// evidence (a genuine outbound dial to this exact address, or
@@ -20753,13 +21223,20 @@ mod tests {
              dialable peer: {snapshot:?}"
         );
 
+        // The published inbound session is a live session to this peer's
+        // identity, so discovery counts it -- once. What a transport-source
+        // key must never do is occupy a slot PER SESSION (see
+        // `inbound_only_identity_holds_one_slot_across_reconnect_and_dialable_key`),
+        // nor without a published session
+        // (`transport_source_keyed_entry_does_not_occupy_discovery_slot`).
         registry.mark_peer_connected(addr).await;
+        registry.mark_peer_connected_if_live(addr).await;
         let state = registry.gossip_state.lock().await;
         let discovery = state.peer_discovery.as_ref().unwrap();
         assert_eq!(
             discovery.connected_peer_count(),
-            0,
-            "a transport-source-keyed entry must not occupy a PeerDiscovery slot"
+            1,
+            "a live inbound session to the peer occupies exactly one PeerDiscovery slot"
         );
     }
 
