@@ -15267,6 +15267,22 @@ impl<T: 'static> GossipRegistry<T> {
         // admitting it here per ADDRESS consumes a `PeerDiscovery` slot per
         // fallback session instead of per physical peer, so `at_soft_cap`
         // trips at a fraction of the configured `max_peers`.
+        //
+        // A client-only peer (declared in its authenticated Hello) is never a
+        // discovery slot at all, under any key: it cannot be dialed and is
+        // not a mesh peer, so on a server hub many clients would otherwise
+        // fill `max_peers` and stop mesh dialing, and advance the
+        // mesh-formation latch.
+        let client_only = gossip_state
+            .peers
+            .get(&addr)
+            .is_some_and(|peer| self.peer_is_client_only(peer));
+        if client_only {
+            if let Some(ref mut discovery) = gossip_state.peer_discovery {
+                discovery.on_peer_disconnected(addr);
+            }
+            return;
+        }
         if gossip_state
             .peers
             .get(&addr)
@@ -15444,6 +15460,12 @@ impl<T: 'static> GossipRegistry<T> {
                     addr = %addr,
                     "local connection wins - skipping failure mark for connected peer"
                 );
+                // The dial attempt is resolved (the peer is already
+                // connected): release its pending slot rather than holding it
+                // until expiry. Failure history is untouched.
+                if let Some(ref mut discovery) = gossip_state.peer_discovery {
+                    discovery.clear_pending(&addr);
+                }
                 return;
             }
         }
@@ -20407,6 +20429,61 @@ mod tests {
             1,
             "a transport-source mark must not add a slot beside a dialable Connected key"
         );
+    }
+
+    /// Client-only peers are not mesh peers: a hub that accepts more of them
+    /// than `max_peers` must still have every slot for mesh peers, and they
+    /// must not advance the mesh-formation latch.
+    #[tokio::test]
+    async fn client_only_inbound_sessions_take_no_discovery_slot() {
+        let mut config = test_config_with_seed("client-only-no-slot");
+        config.enable_peer_discovery = true;
+        config.max_peers = 2;
+        config.mesh_formation_target = 2;
+        let registry = GossipRegistry::<()>::new(test_addr(20_170), config);
+
+        // 3 client-only peers (> max_peers), each with a published inbound
+        // session attributed to its transport source.
+        for i in 0..3u16 {
+            let peer_id = test_peer_id(&format!("client-only-slot-{i}"));
+            let source = test_addr(20_171 + i);
+            let _ = registry.note_remote_role(&peer_id, true);
+            {
+                let mut state = registry.gossip_state.lock().await;
+                let mut info = peer_info_with_node_id(source, peer_id.to_node_id());
+                info.transport_source_keyed = true;
+                state.peers.insert(source, info);
+            }
+            let _conn = publish_connected_instance(&registry, &peer_id, source).await;
+            registry.mark_peer_connected_if_live(source).await;
+        }
+        {
+            let state = registry.gossip_state.lock().await;
+            let discovery = state.peer_discovery.as_ref().unwrap();
+            assert_eq!(discovery.connected_peer_count(), 0);
+            assert_eq!(discovery.remaining_slots(), 2);
+            assert!(state.mesh_formation_time_ms.is_none());
+        }
+
+        // Mesh peers dialing in are counted, up to max_peers.
+        for i in 0..2u16 {
+            let peer_id = test_peer_id(&format!("client-only-slot-mesh-{i}"));
+            let source = test_addr(20_181 + i);
+            {
+                let mut state = registry.gossip_state.lock().await;
+                let mut info = peer_info_with_node_id(source, peer_id.to_node_id());
+                info.transport_source_keyed = true;
+                state.peers.insert(source, info);
+            }
+            let _conn = publish_connected_instance(&registry, &peer_id, source).await;
+            registry.mark_peer_connected_if_live(source).await;
+            let state = registry.gossip_state.lock().await;
+            let discovery = state.peer_discovery.as_ref().unwrap();
+            assert_eq!(discovery.connected_peer_count(), usize::from(i) + 1);
+        }
+        let state = registry.gossip_state.lock().await;
+        assert!(state.peer_discovery.as_ref().unwrap().at_soft_cap());
+        assert!(state.mesh_formation_time_ms.is_some());
     }
 
     /// An inbound observation for an address already marked

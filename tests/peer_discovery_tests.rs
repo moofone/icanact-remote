@@ -382,6 +382,99 @@ fn test_hub_stops_counting_inbound_peer_after_session_closes() -> Result<(), Dyn
     })
 }
 
+/// Client-only peers cannot be dialed and are not mesh peers: even on a hub
+/// that accepts more of them than `max_peers`, they must take no discovery
+/// slot and must not count toward mesh formation, while mesh peers that dial
+/// in are counted up to `max_peers`.
+#[test]
+fn test_client_only_inbound_peers_take_no_discovery_slot() -> Result<(), DynError> {
+    run_peer_discovery_test(async {
+        let mut hub_config = peer_discovery_config();
+        hub_config.max_peers = 2;
+        hub_config.mesh_formation_target = 2;
+        let mut client_config = peer_discovery_config();
+        client_config.client_only = true;
+        let (key_a, key_b, key_c) = hub_highest_keys();
+
+        let hub = create_tls_node_with_key(hub_config, &key_a).await?;
+        let addr_hub = hub.registry.bind_addr;
+        let peer_hub = hub.registry.peer_id.clone();
+
+        // More client-only peers (3) than max_peers (2).
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            let client = create_tls_node_with_key(
+                client_config.clone(),
+                &icanact_remote::KeyPair::generate(),
+            )
+            .await?;
+            client.add_peer(&peer_hub).await.connect(&addr_hub).await?;
+            clients.push(client);
+        }
+        for client in &clients {
+            let id = client.registry.peer_id.clone();
+            assert!(
+                common::wait_for_condition(Duration::from_secs(10), || async {
+                    hub.registry.has_connection_to_peer(&id).await
+                })
+                .await,
+                "hub should hold a live session to each client-only peer"
+            );
+        }
+
+        // One mesh peer dials in: it is counted, the clients are not.
+        let node_b = create_tls_node_with_key(peer_discovery_config(), &key_b).await?;
+        node_b.add_peer(&peer_hub).await.connect(&addr_hub).await?;
+        assert!(
+            common::wait_for_condition(Duration::from_secs(10), || async {
+                discovery_connected_count(&hub).await == 1
+            })
+            .await,
+            "the mesh peer must be counted and client-only peers must not (count={})",
+            discovery_connected_count(&hub).await
+        );
+        // Settle: nothing else may be admitted, and the latch (target 2)
+        // must not be reached by client-only peers.
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(discovery_connected_count(&hub).await, 1);
+        assert!(hub.stats().await.mesh_formation_time_ms.is_none());
+        {
+            let state = hub.registry.gossip_state.lock().await;
+            let discovery = state.peer_discovery.as_ref().unwrap();
+            assert_eq!(
+                discovery.remaining_slots(),
+                1,
+                "client-only peers must leave max_peers slots for mesh peers \
+                 (connected={} pending={} failed={})",
+                discovery.connected_peer_count(),
+                discovery.pending_peer_count(),
+                discovery.failed_peer_count()
+            );
+        }
+
+        // A second mesh peer fills the mesh target and max_peers.
+        let node_c = create_tls_node_with_key(peer_discovery_config(), &key_c).await?;
+        node_c.add_peer(&peer_hub).await.connect(&addr_hub).await?;
+        assert!(
+            common::wait_for_condition(Duration::from_secs(10), || async {
+                discovery_connected_count(&hub).await == 2
+                    && hub.stats().await.mesh_formation_time_ms.is_some()
+            })
+            .await,
+            "two mesh peers must be counted and fire the latch (count={})",
+            discovery_connected_count(&hub).await
+        );
+
+        for client in clients {
+            client.shutdown().await;
+        }
+        node_b.shutdown().await;
+        node_c.shutdown().await;
+        hub.shutdown().await;
+        Ok(())
+    })
+}
+
 /// Scenario 2: Split-brain prevention (local connection wins)
 /// A connected to B, C reports A as unavailable - B should ignore gossip
 #[test]
