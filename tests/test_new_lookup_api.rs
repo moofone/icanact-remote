@@ -37,18 +37,6 @@ async fn eventually<T, Fut: Future<Output = Option<T>>>(
     }
 }
 
-/// Smallest raw `tell` body a peer accepts.
-///
-/// A raw `tell(bytes)` is framed with a bare 4-byte length, which the receiver
-/// decodes as a V5 control word of kind `Gossip`. Bodies shorter than
-/// `framing::GOSSIP_HEADER_LEN` are rejected as `truncated gossip` and the
-/// receiver closes the connection (correct hardening against a malformed
-/// frame). Sub-12-byte payloads such as `"Message 0"` therefore kill the
-/// session; the tests only passed because the sender finished its burst before
-/// the close propagated back, and failed with `ConnectionClosed` whenever the
-/// host was slow enough for the close to win the race.
-const MIN_RAW_TELL_LEN: usize = icanact_remote::framing::GOSSIP_HEADER_LEN;
-
 fn key_pair_ordered_for_outbound_a(seed_a: &str, seed_b: &str) -> (KeyPair, KeyPair) {
     let first = KeyPair::new_for_testing(seed_a);
     let second = KeyPair::new_for_testing(seed_b);
@@ -356,16 +344,12 @@ async fn test_multiple_lookups_return_different_refs_inner() {
     }
 
     // Both refs can send messages independently
-    ref1.tell(bytes::Bytes::from_static(
-        b"From ref1 (well-formed raw tell body)",
-    ))
-    .await
-    .unwrap();
-    ref2.tell(bytes::Bytes::from_static(
-        b"From ref2 (well-formed raw tell body)",
-    ))
-    .await
-    .unwrap();
+    ref1.tell(bytes::Bytes::from_static(b"From ref1"))
+        .await
+        .unwrap();
+    ref2.tell(bytes::Bytes::from_static(b"From ref2"))
+        .await
+        .unwrap();
 
     println!("✅ Both RemoteActorRefs can send messages independently");
 
@@ -430,8 +414,7 @@ async fn test_lookup_caches_connection_for_zero_lookup_sending_inner() {
     // Send many messages - ZERO additional lookups per message
     let iterations = 100;
     for i in 0..iterations {
-        let msg = format!("Message {i:04} (well-formed raw tell body)");
-        assert!(msg.len() >= MIN_RAW_TELL_LEN);
+        let msg = format!("Message {}", i);
         remote_actor
             .tell(bytes::Bytes::copy_from_slice(msg.as_bytes()))
             .await

@@ -118,6 +118,57 @@ mod read_pipeline_tests {
         );
     }
 
+    /// `RawTell` is the one kind whose body has no fixed header, so a frame
+    /// that is only the control word (an empty raw tell) is valid and must be
+    /// delivered as an empty raw payload, leaving the reader ready for the
+    /// next frame.
+    #[tokio::test]
+    async fn zero_length_raw_tell_is_delivered_and_reader_stays_in_sync() {
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        let mut wire =
+            crate::framing::encode_control(crate::framing::WireKind::RawTell, 0).to_vec();
+        wire.extend_from_slice(&crate::framing::encode_control(
+            crate::framing::WireKind::RawTell,
+            3,
+        ));
+        wire.extend_from_slice(b"abc");
+        writer.write_all(&wire).await.unwrap();
+
+        let ctx = super::ReadContext {
+            authenticated_peer_id: None,
+            streaming_state_handoff: None,
+            registry_weak: std::sync::Weak::new(),
+            peer_addr: "127.0.0.1:9000".parse().unwrap(),
+            session_source: "127.0.0.1:9000".parse().unwrap(),
+            peer_id: None,
+            max_message_size: 1024,
+            expected_schema_hash: None,
+            aligned_pool: Arc::new(crate::AlignedBytesPool::default()),
+            inbound_routes: Arc::new(crate::route_interning::RouteTable::new()),
+            response_correlation: None,
+            response_writer: None,
+            tell_handler_sync: None,
+            tell_handler_sync_context: None,
+            ask_immediate_handler_sync: None,
+            ask_handler_sync: None,
+            sync_actor_handler: None,
+        };
+        let mut state = super::ReadState::new();
+        let mut streaming = crate::protocol::StreamingState::new();
+        let mut delivered = Vec::new();
+        while delivered.len() < 2 {
+            if let Some(crate::handle::MessageReadResult::Raw(payload)) =
+                super::read_message_step(&mut reader, &mut state, &ctx, &mut streaming)
+                    .await
+                    .expect("raw tells must parse")
+            {
+                delivered.push(payload);
+            }
+        }
+        assert_eq!(delivered[0].as_ref(), b"");
+        assert_eq!(delivered[1].as_ref(), b"abc");
+    }
+
     #[tokio::test]
     async fn stream_abort_uses_complete_frame_path_without_reservation() {
         let frame = crate::framing::write_stream_abort_header(7, 9);
@@ -1182,7 +1233,11 @@ where
                         ))
                     })?;
                     let msg_len = control.body_len;
-                    if msg_len == 0 {
+                    // `RawTell` is the only kind whose body is entirely caller
+                    // bytes (no structured header), so an empty body is a
+                    // legitimate zero-byte tell. Every other kind carries at
+                    // least a fixed header, so a zero-length body is invalid.
+                    if msg_len == 0 && control.kind != crate::framing::WireKind::RawTell {
                         return Poll::Ready(Err(reject_zero_length_frame()));
                     }
                     if msg_len > ctx.max_message_size {
@@ -1215,6 +1270,21 @@ where
                     let mut buffer =
                         crate::PooledAlignedBuffer::with_len(total_len, ctx.aligned_pool.clone());
                     buffer.as_mut_slice()[..crate::framing::LENGTH_PREFIX_LEN].copy_from_slice(buf);
+
+                    if msg_len == 0 {
+                        // Zero-byte `RawTell`: the frame is just the control
+                        // word, so there is no body to read.
+                        *state = ReadState::new();
+                        let result = crate::handle::parse_message_from_pooled_buffer_with_routes(
+                            buffer,
+                            0,
+                            Some(&ctx.inbound_routes),
+                        )?;
+                        return Poll::Ready(Ok(ReadPollResult {
+                            result: Some(result),
+                            progressed: true,
+                        }));
+                    }
 
                     *state = ReadState::ReadBody {
                         msg_len,
