@@ -10,6 +10,9 @@ pub const CONTROL_BODY_LEN_MASK: u32 = (1 << CONTROL_BODY_LEN_BITS) - 1;
 /// Fixed bytes after the control word.
 pub const ASK_RESPONSE_HEADER_LEN: usize = 12;
 pub const GOSSIP_HEADER_LEN: usize = 12;
+/// A raw tell has no structured header: the body is exactly the caller's
+/// bytes, of any length including zero.
+pub const RAW_TELL_HEADER_LEN: usize = 0;
 pub const ACTOR_TELL_HEADER_LEN: usize = 12;
 pub const ACTOR_ASK_HEADER_LEN: usize = 28;
 pub const ROUTED_ACTOR_ASK_HEADER_LEN: usize = 12;
@@ -28,6 +31,7 @@ pub const STREAM_DATA_FRAME_HEADER_LEN: usize = LENGTH_PREFIX_LEN + STREAM_DATA_
 
 pub const ASK_RESPONSE_FRAME_HEADER_LEN: usize = LENGTH_PREFIX_LEN + ASK_RESPONSE_HEADER_LEN;
 pub const GOSSIP_FRAME_HEADER_LEN: usize = LENGTH_PREFIX_LEN + GOSSIP_HEADER_LEN;
+pub const RAW_TELL_FRAME_HEADER_LEN: usize = LENGTH_PREFIX_LEN + RAW_TELL_HEADER_LEN;
 pub const ACTOR_TELL_FRAME_HEADER_LEN: usize = LENGTH_PREFIX_LEN + ACTOR_TELL_HEADER_LEN;
 pub const ACTOR_ASK_FRAME_HEADER_LEN: usize = LENGTH_PREFIX_LEN + ACTOR_ASK_HEADER_LEN;
 pub const ROUTED_ACTOR_ASK_FRAME_HEADER_LEN: usize =
@@ -65,6 +69,10 @@ pub enum WireKind {
     StreamAbort = 12,
     RouteBind = 13,
     RoutedActorAsk = 14,
+    /// Fire-and-forget caller bytes with no structured header (body_len is
+    /// the payload length, zero allowed). Previously these were framed as
+    /// `Gossip` with a bare length and the receiver had to guess.
+    RawTell = 15,
 }
 
 impl WireKind {
@@ -77,7 +85,7 @@ impl WireKind {
     /// site iterates every kind), which a non-test `cargo clippy` build
     /// reports as dead code.
     #[allow(dead_code)]
-    pub(crate) const ALL: [WireKind; 15] = [
+    pub(crate) const ALL: [WireKind; 16] = [
         Self::Gossip,
         Self::Ask,
         Self::Response,
@@ -93,6 +101,7 @@ impl WireKind {
         Self::StreamAbort,
         Self::RouteBind,
         Self::RoutedActorAsk,
+        Self::RawTell,
     ];
 
     pub const fn from_message_type(msg_type: MessageType) -> Option<Self> {
@@ -129,6 +138,7 @@ impl WireKind {
             Self::PubSub => MessageType::PubSub,
             Self::StreamAbort => MessageType::StreamEnd,
             Self::RouteBind | Self::RoutedActorAsk => MessageType::ActorAsk,
+            Self::RawTell => MessageType::ActorTell,
         }
     }
 
@@ -149,6 +159,7 @@ impl WireKind {
             12 => Some(Self::StreamAbort),
             13 => Some(Self::RouteBind),
             14 => Some(Self::RoutedActorAsk),
+            15 => Some(Self::RawTell),
             _ => None,
         }
     }
@@ -237,7 +248,7 @@ pub fn try_encode_control(kind: WireKind, body_len: usize) -> Result<[u8; LENGTH
 ///
 /// `fixed_header_len` must be the same constant (e.g. `ACTOR_TELL_HEADER_LEN`)
 /// the caller's `write_*_header` will add to the payload length. Pass `0` for
-/// the raw-tell/typed-tell paths: their bare-length control word has no
+/// the raw-tell/typed-tell paths (`WireKind::RawTell`): they have no
 /// separate structured header, so body_len == payload_len exactly.
 #[inline]
 pub fn reject_oversize_for_inline_send(
@@ -850,6 +861,7 @@ mod tests {
                 WireKind::PubSub => PUBSUB_FRAME_HEADER_LEN,
                 WireKind::RouteBind => ROUTE_BIND_FRAME_HEADER_LEN,
                 WireKind::RoutedActorAsk => ROUTED_ACTOR_ASK_FRAME_HEADER_LEN,
+                WireKind::RawTell => RAW_TELL_FRAME_HEADER_LEN,
             };
             let prefix = format!("| {} | {kind:?} |", kind as u8);
             let rows: Vec<_> = spec

@@ -25,6 +25,76 @@ pub fn record_raw_payload(payload: Bytes) {
     capture.notify.notify_waiters();
 }
 
+/// Raw payloads captured per receiving node, keyed by that node's bind
+/// address, so concurrent tests (each with its own nodes) never see each
+/// other's raw tells. The process-global capture above is kept for callers
+/// that only run one node pair at a time.
+struct ScopedRawCapture {
+    messages:
+        Mutex<std::collections::HashMap<std::net::SocketAddr, std::collections::VecDeque<Bytes>>>,
+    notify: Notify,
+}
+
+fn scoped_raw_capture() -> &'static ScopedRawCapture {
+    static CAPTURE: OnceLock<ScopedRawCapture> = OnceLock::new();
+    CAPTURE.get_or_init(|| ScopedRawCapture {
+        messages: Mutex::new(std::collections::HashMap::new()),
+        notify: Notify::new(),
+    })
+}
+
+/// Record `payload` as received raw by the node bound at `receiver`.
+pub fn record_raw_payload_for(receiver: std::net::SocketAddr, payload: Bytes) {
+    let capture = scoped_raw_capture();
+    capture
+        .messages
+        .lock()
+        .expect("scoped raw payload mutex poisoned")
+        .entry(receiver)
+        .or_default()
+        .push_back(payload);
+    capture.notify.notify_waiters();
+}
+
+/// Drain everything the node bound at `receiver` has received raw so far.
+pub fn drain_raw_payloads_for(receiver: std::net::SocketAddr) -> Vec<Bytes> {
+    scoped_raw_capture()
+        .messages
+        .lock()
+        .expect("scoped raw payload mutex poisoned")
+        .remove(&receiver)
+        .map(Vec::from)
+        .unwrap_or_default()
+}
+
+/// Wait up to `timeout` for the next raw payload received by the node bound
+/// at `receiver` (oldest first).
+pub async fn wait_for_raw_payload_for(
+    receiver: std::net::SocketAddr,
+    timeout: Duration,
+) -> Option<Bytes> {
+    let capture = scoped_raw_capture();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let notified = capture.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(payload) = capture
+            .messages
+            .lock()
+            .expect("scoped raw payload mutex poisoned")
+            .get_mut(&receiver)
+            .and_then(|queue| queue.pop_front())
+        {
+            return Some(payload);
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => return None,
+        }
+    }
+}
+
 pub fn drain_raw_payloads() -> Vec<Bytes> {
     let capture = raw_capture();
     let mut guard = capture.messages.lock().expect("raw payload mutex poisoned");

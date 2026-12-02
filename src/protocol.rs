@@ -1875,6 +1875,10 @@ pub(crate) async fn process_read_result_with_instance(
             {
                 if std::env::var("ICANACT_REMOTE_TYPED_TELL_CAPTURE").is_ok() {
                     crate::test_helpers::record_raw_payload(_payload.clone());
+                    crate::test_helpers::record_raw_payload_for(
+                        registry.bind_addr,
+                        _payload.clone(),
+                    );
                 }
             }
         }

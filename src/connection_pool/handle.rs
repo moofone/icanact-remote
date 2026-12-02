@@ -469,12 +469,11 @@ impl<T> ConnectionHandle<T> {
     /// connection down (`read_pipeline`'s `MessageTooLarge` checks) for every
     /// other actor sharing it. `fixed_header_len` must be the same constant
     /// (e.g. `ACTOR_TELL_HEADER_LEN`) the header this send builds will add;
-    /// `0` for the raw-header sends (`tell_bytes`/`tell_typed`) whose bare
-    /// length control word makes body_len == payload_len with no separate
-    /// structured header -- for those, this is also what stops an oversize
-    /// length from bleeding into the `WireKind` bits `decode_control` reads
-    /// back, since config validation always keeps `max_message_size` at or
-    /// under the V5 27-bit body-length limit. Mirrors
+    /// `0` for the `WireKind::RawTell` sends (`tell_bytes`/`tell_typed`),
+    /// whose body_len == payload_len with no separate structured header --
+    /// for those, this is also what keeps the length inside the V5 27-bit
+    /// body-length field, since config validation always keeps
+    /// `max_message_size` at or under that limit. Mirrors
     /// `ask_responder::reject_oversize_for_nonblocking_lane`.
     fn reject_oversize_inline(&self, fixed_header_len: usize, payload_len: usize) -> Result<()> {
         let Some(stream_handle) = self.stream_handle.as_ref() else {
@@ -485,6 +484,17 @@ impl<T> ConnectionHandle<T> {
             payload_len,
             stream_handle.max_message_size(),
         )
+    }
+
+    /// `WireKind::RawTell` control word for a `payload_len`-byte raw body,
+    /// placed in the 16-byte inline header buffer the write queue takes
+    /// (4 bytes used). Same size and cost as the bare length it replaces.
+    #[inline]
+    fn raw_tell_header(payload_len: usize) -> Result<[u8; 16]> {
+        let mut header = [0u8; 16];
+        header[..framing::LENGTH_PREFIX_LEN]
+            .copy_from_slice(&framing::try_encode_control(framing::WireKind::RawTell, payload_len)?);
+        Ok(header)
     }
 
     /// Send a response payload with framing, without copying the payload.
@@ -757,8 +767,7 @@ impl<T> ConnectionHandle<T> {
             Err(GossipError::WriteQueueFull) => {
                 // `try_tell_bytes` already ran `reject_oversize_inline` before
                 // returning `WriteQueueFull`, so `data` is known in-bounds here.
-                let mut header = [0u8; 16];
-                header[..4].copy_from_slice(&(data.len() as u32).to_be_bytes());
+                let header = Self::raw_tell_header(data.len())?;
 
                 self.write_header_and_payload_control_inline(header, 4, data)
                     .await
@@ -769,18 +778,17 @@ impl<T> ConnectionHandle<T> {
 
     /// Non-blocking tell. Returns `GossipError::WriteQueueFull` on backpressure.
     ///
-    /// This raw header carries only a bare length, not a full V5 control word
-    /// (kind:5|body_len:27 packed via `framing::encode_control`) -- with no
-    /// local bound, a payload at or beyond the 27-bit body-length field would
-    /// bleed into the bits `decode_control` reads back as the `WireKind`,
-    /// desyncing the peer's frame parser with no local diagnostic at all.
+    /// The frame is a 4-byte V5 control word of kind `WireKind::RawTell`
+    /// (kind:5|body_len:27) followed by the caller's bytes. The receiver
+    /// delivers the body as raw at any length, including zero, and never
+    /// tries to interpret it as gossip. With no local bound, a payload at or
+    /// beyond the 27-bit body-length field would not fit the control word;
     /// `reject_oversize_inline` closes that: it is always at least as tight
     /// as the 27-bit limit, since config validation caps `max_message_size`
     /// there.
     pub fn try_tell_bytes(&self, data: bytes::Bytes) -> Result<()> {
         self.reject_oversize_inline(0, data.len())?;
-        let mut header = [0u8; 16];
-        header[..4].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        let header = Self::raw_tell_header(data.len())?;
         self.write_header_and_payload_control_inline_nonblocking(header, 4, data)
     }
 
@@ -1097,12 +1105,11 @@ impl<T> ConnectionHandle<T> {
     {
         let payload = crate::typed::encode_typed_pooled(value)?;
         let (payload, prefix, payload_len) = crate::typed::typed_payload_parts::<M>(payload);
-        // Same bare-length raw header as `try_tell_bytes` (body_len ==
+        // Same `WireKind::RawTell` header as `try_tell_bytes` (body_len ==
         // payload_len, no separate structured header -- hence 0) and the
         // same overflow-into-`WireKind` hazard -- see `reject_oversize_inline`.
         self.reject_oversize_inline(0, payload_len)?;
-        let mut header = [0u8; 16];
-        header[..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
+        let header = Self::raw_tell_header(payload_len)?;
         if let Some(stream_handle) = self.stream_handle.as_ref() {
             let prefix_len = prefix.as_ref().map(|p| p.len()).unwrap_or(0) as u8;
             stream_handle
@@ -1933,8 +1940,48 @@ mod oversized_inline_send_gate_tests {
             .expect("connection must still deliver bytes to the peer");
         let control = crate::framing::decode_control(ctrl)
             .expect("subsequent frame must decode as a valid V5 control word");
-        assert_eq!(control.kind, crate::framing::WireKind::Gossip);
+        assert_eq!(control.kind, crate::framing::WireKind::RawTell);
         assert_eq!(control.body_len, b"still-alive".len());
+    }
+
+    /// Every raw-tell entry point frames its body as `WireKind::RawTell`
+    /// with `body_len == payload_len` -- including bodies below
+    /// `GOSSIP_HEADER_LEN` and the empty body -- not the bare length that
+    /// aliased `Gossip`.
+    #[tokio::test]
+    async fn raw_tell_entry_points_frame_as_raw_tell_at_any_length() {
+        for len in [0usize, 9, crate::framing::GOSSIP_HEADER_LEN, 40] {
+            let body = bytes::Bytes::from(vec![0x5A; len]);
+            for entry in 0..4 {
+                let (conn, _stream_handle, _task, mut peer) = make_handle();
+                match entry {
+                    0 => conn.tell(body.clone()).await.unwrap(),
+                    1 => conn.send_raw(body.clone()).await.unwrap(),
+                    2 => conn.tell_bytes(body.clone()).await.unwrap(),
+                    _ => conn.try_tell_bytes(body.clone()).unwrap(),
+                }
+                let mut ctrl = [0u8; crate::framing::LENGTH_PREFIX_LEN];
+                peer.read_exact(&mut ctrl).await.unwrap();
+                let control = crate::framing::decode_control(ctrl).unwrap();
+                assert_eq!(control.kind, crate::framing::WireKind::RawTell, "entry {entry}");
+                assert_eq!(control.body_len, len, "entry {entry}");
+                let mut received = vec![0u8; len];
+                peer.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, body.as_ref());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_tell_frames_as_raw_tell() {
+        let (conn, _stream_handle, _task, mut peer) = make_handle();
+        conn.tell_typed(&GateTestMsg { data: vec![1, 2, 3] })
+            .await
+            .unwrap();
+        let mut ctrl = [0u8; crate::framing::LENGTH_PREFIX_LEN];
+        peer.read_exact(&mut ctrl).await.unwrap();
+        let control = crate::framing::decode_control(ctrl).unwrap();
+        assert_eq!(control.kind, crate::framing::WireKind::RawTell);
     }
 
     #[tokio::test]

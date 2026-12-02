@@ -93,6 +93,10 @@ impl Feature {
 /// `None` means "no capability required" -- every kind today, including
 /// RouteBind/RoutedActorAsk, which are already fleet-wide and would gain
 /// nothing from retroactive gating (see the guard tests in this module).
+/// RawTell (15) follows the same precedent: it replaces the bare-length
+/// raw-tell framing that aliased Gossip, so both ends of a connection must
+/// run a build that knows kind 15 (an older peer closes on the unknown kind);
+/// there is no per-connection fallback to the old framing.
 /// A future extension kind that must be avoided when talking to a peer that
 /// predates it (rather than relying on a fleet-wide schema_hash bump) should
 /// return `Some(Feature::_)` here instead.
@@ -113,7 +117,8 @@ pub const fn wire_kind_capability(kind: crate::framing::WireKind) -> Option<Feat
         | WireKind::PubSub
         | WireKind::StreamAbort
         | WireKind::RouteBind
-        | WireKind::RoutedActorAsk => None,
+        | WireKind::RoutedActorAsk
+        | WireKind::RawTell => None,
     }
 }
 

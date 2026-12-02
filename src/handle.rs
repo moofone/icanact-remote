@@ -6943,13 +6943,18 @@ pub(crate) fn parse_message_from_pooled_buffer_with_routes(
             if body.len() < crate::framing::GOSSIP_HEADER_LEN {
                 return Err(invalid_v5_frame("truncated gossip"));
             }
+            // Strict: kind 0 is registry gossip only. Raw tells have their own
+            // kind (`RawTell`), so there is no raw fallback to guess at here.
             match decode_registry_message(
                 &buffer.as_ref()[crate::framing::GOSSIP_FRAME_HEADER_LEN..],
             ) {
                 Ok(message) => Ok(MessageReadResult::Gossip(message, None)),
-                Err(_) => Ok(raw(buffer)),
+                Err(_) => Err(invalid_v5_frame("undecodable gossip")),
             }
         }
+        // No structured header and no decode attempt: the body is the
+        // caller's bytes at any length, including zero.
+        crate::framing::WireKind::RawTell => Ok(raw(buffer)),
         crate::framing::WireKind::StreamStart => {
             if body.len() < crate::framing::STREAM_REQUEST_START_HEADER_LEN {
                 return Err(invalid_v5_frame("truncated stream start"));
@@ -7336,6 +7341,84 @@ mod framing_tests {
         assert!(
             parse_with_routes(&frame, &routes).is_err(),
             "a DirectAsk with request_id == 0 must be rejected, not parsed"
+        );
+    }
+
+    fn raw_tell_frame(body: &[u8]) -> Vec<u8> {
+        let mut frame = framing::encode_control(framing::WireKind::RawTell, body.len()).to_vec();
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    fn gossip_frame(body: &[u8]) -> Vec<u8> {
+        let mut frame = framing::encode_control(framing::WireKind::Gossip, body.len()).to_vec();
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    /// A `RawTell` body is delivered as raw at any length -- notably below
+    /// `GOSSIP_HEADER_LEN` (which used to be rejected as "truncated gossip")
+    /// and at the exact boundary. Zero-length frames are refused by the
+    /// stream readers before parsing for every other kind; the `RawTell`
+    /// empty body is exercised through the connection pipeline in
+    /// `read_pipeline` tests and `tests/raw_tell_wire_kind.rs`.
+    #[test]
+    fn raw_tell_of_any_length_is_delivered_as_raw() {
+        let routes = crate::route_interning::RouteTable::new();
+        for len in [
+            0usize,
+            1,
+            9,
+            framing::GOSSIP_HEADER_LEN - 1,
+            framing::GOSSIP_HEADER_LEN,
+            13,
+            257,
+        ] {
+            let body: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            match parse_with_routes(&raw_tell_frame(&body), &routes).unwrap() {
+                MessageReadResult::Raw(payload) => assert_eq!(payload.as_ref(), body.as_slice()),
+                other => panic!("{len}-byte raw tell must parse as Raw, got {other:?}"),
+            }
+        }
+    }
+
+    /// A raw tell whose bytes happen to be a valid encoded registry message
+    /// (after the 12 bytes kind 0 skipped) is still raw: the kind, not a
+    /// speculative decode, decides.
+    #[test]
+    fn raw_tell_shaped_like_gossip_is_not_interpreted_as_gossip() {
+        let routes = crate::route_interning::RouteTable::new();
+        let message = RegistryMessage::PeerListGossip {
+            peers: Vec::new(),
+            timestamp: 1,
+            sender_addr: "127.0.0.1:1".to_string(),
+        };
+        let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&message).unwrap();
+        let mut body = vec![0u8; framing::GOSSIP_HEADER_LEN];
+        body.extend_from_slice(&encoded);
+
+        // Sanity: the same bytes under kind 0 do parse as gossip.
+        assert!(matches!(
+            parse_with_routes(&gossip_frame(&body), &routes).unwrap(),
+            MessageReadResult::Gossip(..)
+        ));
+        match parse_with_routes(&raw_tell_frame(&body), &routes).unwrap() {
+            MessageReadResult::Raw(payload) => assert_eq!(payload.as_ref(), body.as_slice()),
+            other => panic!("gossip-shaped raw tell must stay Raw, got {other:?}"),
+        }
+    }
+
+    /// Kind 0 is strict: a body that is too short or does not decode as a
+    /// registry message is a protocol error, not a silent raw fallback.
+    #[test]
+    fn gossip_kind_frames_that_do_not_decode_are_rejected() {
+        let routes = crate::route_interning::RouteTable::new();
+        let short = [0u8; framing::GOSSIP_HEADER_LEN - 1];
+        assert!(parse_with_routes(&gossip_frame(&short), &routes).is_err());
+        let garbage = [0xA5u8; framing::GOSSIP_HEADER_LEN + 40];
+        assert!(
+            parse_with_routes(&gossip_frame(&garbage), &routes).is_err(),
+            "a kind-0 body that is not a registry message must be rejected"
         );
     }
 

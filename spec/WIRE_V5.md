@@ -19,7 +19,8 @@ Every packed data frame starts with a big-endian `u32` control word:
 
 `body_len` counts every byte after the control word, including fixed metadata.
 Writers reject bodies above `134,217,727`; readers also enforce the configured
-`max_message_size`, valid kinds, nonzero body length and each kind's minimum
+`max_message_size`, valid kinds, nonzero body length (except `RawTell`, whose
+body is entirely caller bytes and may be empty) and each kind's minimum
 metadata length. These dense discriminants are **not** the legacy `MessageType`
 repr values. All integers below are big-endian; header sizes include the
 four-byte control word. Reserved bytes are emitted as zero.
@@ -41,6 +42,7 @@ four-byte control word. Reserved bytes are emitted as zero.
 | 12 | StreamAbort | 12 | stream_id:4, reason:4 |
 | 13 | RouteBind | 24 | route_slot:4, actor_id:8, type_hash:4, reserved:4; no payload |
 | 14 | RoutedActorAsk | 16 | correlation_id:4, route_slot:4, reserved:4 |
+| 15 | RawTell | 4 | none; the body is the caller's bytes at any length, including 0 |
 
 `src/framing.rs::tests::wire_spec_table_matches_canonical_kinds_and_sizes`
 checks this table against the canonical enum and header constants. Header
