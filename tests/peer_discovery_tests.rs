@@ -221,6 +221,167 @@ fn test_mesh_formation_3_nodes() -> Result<(), DynError> {
     })
 }
 
+/// Three nodes with the hub (`A`) holding the highest `GossipNodeId`.
+///
+/// `should_keep_connection` keeps the INBOUND session on the higher id, so a
+/// hub with the highest id always prefers sessions its peers dialed in; its
+/// own dials lose the tie-break. That is the deterministic form of the
+/// "hub holds only inbound sessions" outcome that the random-id mesh tests hit
+/// on a fraction of runs.
+fn hub_highest_keys() -> (
+    icanact_remote::KeyPair,
+    icanact_remote::KeyPair,
+    icanact_remote::KeyPair,
+) {
+    let mut keys = [
+        icanact_remote::KeyPair::generate(),
+        icanact_remote::KeyPair::generate(),
+        icanact_remote::KeyPair::generate(),
+    ];
+    keys.sort_by(|l, r| {
+        l.peer_id()
+            .to_node_id()
+            .as_bytes()
+            .cmp(r.peer_id().to_node_id().as_bytes())
+    });
+    let [b, c, a] = keys;
+    (a, b, c)
+}
+
+async fn create_tls_node_with_key(
+    config: GossipConfig,
+    key: &icanact_remote::KeyPair,
+) -> Result<GossipRegistryHandle, DynError> {
+    init_crypto();
+    Ok(GossipRegistryHandle::new_with_transport_stack(
+        "127.0.0.1:0".parse()?,
+        key.to_secret_key(),
+        Some(config),
+        icanact_remote::BuilderTlsBootstrap,
+    )
+    .await?)
+}
+
+async fn discovery_connected_count(node: &GossipRegistryHandle) -> usize {
+    node.registry
+        .gossip_state
+        .lock()
+        .await
+        .peer_discovery
+        .as_ref()
+        .map(|discovery| discovery.connected_peer_count())
+        .unwrap_or(0)
+}
+
+/// A hub whose peers ALL dialed in (its own dials lose the tie-break, so it
+/// holds only inbound sessions) must count every one of them as connected, and
+/// the mesh-formation latch must fire.
+///
+/// Regression: those inbound sessions are attributed to the peers' ephemeral
+/// TCP source addresses (their advertised bind addresses are only provisional,
+/// so ownership arbitration rejects them), and discovery's address-keyed
+/// `Connected` state neither admitted nor kept them. The hub stayed at
+/// `connected_peer_count() == 0..1` against a target of 2 forever.
+#[test]
+fn test_hub_with_only_inbound_sessions_counts_peers_connected() -> Result<(), DynError> {
+    run_peer_discovery_test(async {
+        let config = peer_discovery_config();
+        let (key_a, key_b, key_c) = hub_highest_keys();
+
+        let node_a = create_tls_node_with_key(config.clone(), &key_a).await?;
+        let node_b = create_tls_node_with_key(config.clone(), &key_b).await?;
+        let node_c = create_tls_node_with_key(config.clone(), &key_c).await?;
+        let addr_a = node_a.registry.bind_addr;
+        let peer_a = node_a.registry.peer_id.clone();
+        let peer_b = node_b.registry.peer_id.clone();
+        let peer_c = node_c.registry.peer_id.clone();
+
+        // Sanity: the hub keeps INBOUND for both peers, so only B and C dial.
+        assert!(!node_a.registry.should_keep_connection(&peer_b, true));
+        assert!(!node_a.registry.should_keep_connection(&peer_c, true));
+
+        // B and C dial the hub; the hub never dials them first.
+        node_b.add_peer(&peer_a).await.connect(&addr_a).await?;
+        node_c.add_peer(&peer_a).await.connect(&addr_a).await?;
+
+        // Both sessions are live at the hub...
+        assert!(
+            common::wait_for_condition(Duration::from_secs(10), || async {
+                node_a.registry.has_connection_to_peer(&peer_b).await
+                    && node_a.registry.has_connection_to_peer(&peer_c).await
+            })
+            .await,
+            "hub should hold live sessions to both B and C"
+        );
+
+        // ...so discovery must count both, and the write-once latch must fire.
+        let formed = common::wait_for_condition(Duration::from_secs(10), || async {
+            node_a.stats().await.mesh_formation_time_ms.is_some()
+        })
+        .await;
+        let connected = discovery_connected_count(&node_a).await;
+        assert!(
+            formed && connected >= 2,
+            "hub with live inbound sessions to B and C must report the mesh formed: \
+             formed={formed} discovery_connected_count={connected} (target 2)"
+        );
+
+        node_a.shutdown().await;
+        node_b.shutdown().await;
+        node_c.shutdown().await;
+        Ok(())
+    })
+}
+
+/// Reverse transition: when an inbound-only peer's session closes, discovery
+/// stops counting it as connected (and keeps counting the one still live).
+#[test]
+fn test_hub_stops_counting_inbound_peer_after_session_closes() -> Result<(), DynError> {
+    run_peer_discovery_test(async {
+        let config = peer_discovery_config();
+        let (key_a, key_b, key_c) = hub_highest_keys();
+
+        let node_a = create_tls_node_with_key(config.clone(), &key_a).await?;
+        let node_b = create_tls_node_with_key(config.clone(), &key_b).await?;
+        let node_c = create_tls_node_with_key(config.clone(), &key_c).await?;
+        let addr_a = node_a.registry.bind_addr;
+        let peer_a = node_a.registry.peer_id.clone();
+        let peer_b = node_b.registry.peer_id.clone();
+        let peer_c = node_c.registry.peer_id.clone();
+
+        node_b.add_peer(&peer_a).await.connect(&addr_a).await?;
+        node_c.add_peer(&peer_a).await.connect(&addr_a).await?;
+
+        assert!(
+            common::wait_for_condition(Duration::from_secs(10), || async {
+                discovery_connected_count(&node_a).await == 2
+            })
+            .await,
+            "hub should count both inbound peers (count={})",
+            discovery_connected_count(&node_a).await
+        );
+
+        // C goes away; its inbound session at the hub closes.
+        node_c.shutdown().await;
+        assert!(
+            common::wait_for_condition(Duration::from_secs(10), || async {
+                !node_a.registry.has_connection_to_peer(&peer_c).await
+                    && discovery_connected_count(&node_a).await == 1
+            })
+            .await,
+            "hub must stop counting C once its session closed, and keep B: \
+             has_c={} count={}",
+            node_a.registry.has_connection_to_peer(&peer_c).await,
+            discovery_connected_count(&node_a).await
+        );
+        assert!(node_a.registry.has_connection_to_peer(&peer_b).await);
+
+        node_a.shutdown().await;
+        node_b.shutdown().await;
+        Ok(())
+    })
+}
+
 /// Scenario 2: Split-brain prevention (local connection wins)
 /// A connected to B, C reports A as unavailable - B should ignore gossip
 #[test]
