@@ -378,6 +378,58 @@ async fn ask_once(from: &TlsHandle, to: &PeerId, payload: &'static [u8], expecte
     assert_eq!(reply.as_ref(), expected);
 }
 
+/// Like [`ask_once`], but retries a failed ask for a bounded time.
+///
+/// `connect_preferred_direction` may tear down and re-dial the pair (it
+/// disconnects both sides when its first attempt does not yield a usable
+/// lookup), and the static-peer supervisors reconnect on their own cadence.
+/// An ask issued in that window legitimately observes `ConnectionClosed` /
+/// `ConnectionDropped` for the session that was just superseded
+/// (lifecycle trace: `SessionRemoved` of the old session, then a fresh
+/// `SessionPublished`). That is session churn, not a wrong-route or
+/// stale-address bug, so the contract under test is "the pair converges on a
+/// session that answers", with each attempt re-resolving through
+/// `lookup_peer`.
+async fn ask_until_answered(
+    from: &TlsHandle,
+    to: &PeerId,
+    payload: &'static [u8],
+    expected: &'static [u8],
+    reject_addr: SocketAddr,
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let attempt = async {
+            let remote = from.lookup_peer(to).await?;
+            assert_ne!(
+                remote.location.address,
+                reject_addr.to_string(),
+                "lookup_peer must use the configured peer address, not stale peer-discovery state"
+            );
+            remote
+                .ask_actor_frame(
+                    TEST_ACTOR_ID,
+                    TEST_TYPE_HASH,
+                    Bytes::from_static(payload),
+                    Duration::from_millis(750),
+                )
+                .await
+        }
+        .await;
+        match attempt {
+            Ok(reply) => {
+                assert_eq!(reply.as_ref(), expected);
+                return;
+            }
+            Err(error) => assert!(
+                Instant::now() < deadline,
+                "no session answered the ask within 30s; last error: {error:?}"
+            ),
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn wait_until_connected(handle: &TlsHandle, peer_id: &PeerId) -> icanact_remote::Result<()> {
     timeout(Duration::from_secs(2), async {
         loop {
@@ -1292,11 +1344,12 @@ async fn stale_discovered_addr_does_not_override_configured_peer_connection()
         stale_addr.to_string(),
         "lookup_peer must use the configured peer address, not stale peer-discovery state"
     );
-    ask_once(
+    ask_until_answered(
         &local,
         &remote.registry.peer_id,
         b"configured",
         b"remote:configured",
+        stale_addr,
     )
     .await;
 

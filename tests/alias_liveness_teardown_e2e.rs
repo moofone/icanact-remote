@@ -62,15 +62,26 @@ async fn wait_until(timeout: Duration, mut check: impl AsyncFnMut() -> bool) -> 
     false
 }
 
-/// A quiet, healthy, multi-alias peer relationship stays connected.
+/// How many fresh pairs to try before declaring the multi-alias precondition
+/// unreachable.
+const MAX_SETUP_ATTEMPTS: usize = 25;
+/// How long a pair gets to grow its second alias before it is discarded.
+const ALIAS_SETTLE: Duration = Duration::from_secs(3);
+
+/// Establish a pair and report whether A ended up holding two address aliases
+/// for B. On `true` the pair is returned live for observation.
 ///
-/// Nothing here breaks anything: both nodes stay up, neither is asked to
-/// disconnect, and no failure is synthesised. The test simply establishes a
-/// connection in both directions -- so each node holds two aliases for the other
-/// -- and then watches an idle but perfectly healthy link.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stale_alias_does_not_tear_down_its_identitys_live_connection() -> icanact_remote::Result<()>
-{
+/// Whether the second alias exists is decided by how the duplicate
+/// connection (B's dial to A vs A's dial to B) is resolved: when the
+/// outbound session survives alone, A tracks B under a single entry (the
+/// accepted socket's source address is recorded as that entry's
+/// `peer_address`, not as a separate alias), and no amount of waiting adds
+/// one. That is a legitimate outcome of a benign race, so it is not a test
+/// failure -- but then the multi-alias scenario this test exists to cover has
+/// not been established, and the observation would be vacuous. Such a pair is
+/// discarded and a fresh one tried.
+async fn establish_multi_alias_pair()
+-> icanact_remote::Result<Option<(Node, Node, icanact_remote::PeerId, usize)>> {
     let a_keys = KeyPair::new_for_testing("alias_liveness_a");
     let b_keys = KeyPair::new_for_testing("alias_liveness_b");
     let b_id = b_keys.peer_id();
@@ -91,22 +102,49 @@ async fn stale_alias_does_not_tear_down_its_identitys_live_connection() -> icana
     let _ = a.lookup_address(b_addr).await;
 
     assert!(
-        wait_until(Duration::from_secs(10), async || {
+        wait_until(Duration::from_secs(30), async || {
             a.registry.has_connection_to_peer(&b_id).await
         })
         .await,
         "the pair never connected, so the observation below would be vacuous"
     );
 
-    // Confirm the multi-alias precondition actually holds: more than one
-    // address in A's peer table resolves to B's identity. Without this the test
-    // would silently degrade into a single-alias case and prove nothing.
-    let alias_count = a.registry.peer_alias_count(&b_id).await;
-    assert!(
-        alias_count >= 2,
-        "expected A to hold at least two address aliases for B's identity, \
-         found {alias_count}; the stale-alias path cannot be exercised with one \
-         alias, so this test would be vacuous"
+    // The second alias is learned asynchronously (from the reciprocal dial or
+    // the peer's first gossip), so `has_connection_to_peer` turning true does
+    // not imply it exists yet. Give it a bounded window to appear.
+    let reached = wait_until(ALIAS_SETTLE, async || {
+        a.registry.peer_alias_count(&b_id).await >= 2
+    })
+    .await;
+    if reached {
+        let alias_count = a.registry.peer_alias_count(&b_id).await;
+        return Ok(Some((a, b, b_id, alias_count)));
+    }
+    b.shutdown_and_wait().await;
+    a.shutdown_and_wait().await;
+    Ok(None)
+}
+
+/// A quiet, healthy, multi-alias peer relationship stays connected.
+///
+/// Nothing here breaks anything: both nodes stay up, neither is asked to
+/// disconnect, and no failure is synthesised. The test simply establishes a
+/// connection in both directions -- so each node holds two aliases for the other
+/// -- and then watches an idle but perfectly healthy link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_alias_does_not_tear_down_its_identitys_live_connection() -> icanact_remote::Result<()>
+{
+    let mut pair = None;
+    for _ in 0..MAX_SETUP_ATTEMPTS {
+        if let Some(established) = establish_multi_alias_pair().await? {
+            pair = Some(established);
+            break;
+        }
+    }
+    let (a, b, b_id, alias_count) = pair.expect(
+        "no attempt produced a pair where A holds at least two address aliases for B's \
+         identity; the stale-alias path cannot be exercised with one alias, so this test \
+         would be vacuous",
     );
 
     // Watch an idle, healthy link. Any drop is a false teardown: both processes

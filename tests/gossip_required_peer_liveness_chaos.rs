@@ -23,6 +23,16 @@ use tokio::time::sleep;
 const ACTOR_ID: u64 = 0x1CA0_0001;
 const TYPE_HASH: u32 = 0x1CA0_0002;
 const ASK_TIMEOUT: Duration = Duration::from_millis(200);
+/// Deadline for waits on *setup* preconditions (dial resolution entered, lifecycle
+/// quiescence, actor-route propagation). These poll an observable condition and
+/// return as soon as it holds, so the value is only a hang detector; the former
+/// 2-5s bounds were exceeded on a CPU-starved host while the system was still
+/// making progress. It is deliberately not used for the tests whose subject is
+/// a latency contract.
+const SETUP_DEADLINE: Duration = Duration::from_secs(30);
+/// How long to wait for positive evidence that a dial entered resolution
+/// before falling back to the quiescence proof alone.
+const DIAL_RESOLUTION_GRACE: Duration = Duration::from_secs(8);
 
 static CRYPTO_INIT: Once = Once::new();
 
@@ -62,7 +72,12 @@ fn cadence_chaos_config() -> GossipConfig {
         peer_liveness_window: Duration::from_millis(500),
         peer_supervisor_interval: Duration::from_secs(3600),
         peer_retry_interval: Duration::from_secs(3600),
-        connection_timeout: Duration::from_millis(250),
+        // Dial/handshake budget for test setup. The tests in this config
+        // synthesize silence and failures directly (`make_peer_silent`,
+        // `apply_no_response_rounds`) and never depend on a dial timing out, so a
+        // 250ms budget only made setup fail spuriously when the host was
+        // CPU-starved (`Connection timeout to peer ...`).
+        connection_timeout: Duration::from_secs(10),
         response_timeout: Duration::from_millis(250),
         max_peer_failures: 2,
         max_gossip_peers: 8,
@@ -459,24 +474,37 @@ async fn connect_bidirectional_bounded(a: &TlsHandle, b: &TlsHandle) -> Result<(
         &peer_ids,
         &outbound_baseline,
         &start_baseline,
-        Duration::from_secs(3),
+        DIAL_RESOLUTION_GRACE,
     )
     .await;
     if !resolution_entered {
         capture_connection_diagnostics("chaos/dial-resolution", a, b).await;
     }
-    assert!(
-        resolution_entered,
-        "outbound dial resolution for {peer_ids:?} never started in at least one direction"
-    );
     wait_for_peer_quiescence(
         &peer_ids,
         Duration::from_millis(
             icanact_remote::config::DEFAULT_PREFERRED_INBOUND_WAIT_MS + QUIESCENCE_SETTLE_MARGIN_MS,
         ),
-        Duration::from_secs(5),
+        SETUP_DEADLINE,
     )
     .await;
+    // Positive evidence of resolution is preferred (see
+    // `wait_for_dial_resolution_entered`), but it is not always producible: a
+    // `connect` that records `OutboundStart` and then finds the reciprocal
+    // dial's session already live returns without ever reaching the
+    // finalize/suppress path, so no resolution event exists to wait for, now
+    // or later. Observed on a loaded host: `OutboundStart` counted for one
+    // direction, resolution count unchanged for the full 30s, both registries
+    // already holding a live session to each other, `connect` returned `Ok`.
+    // Both `connect` calls have returned, so an attempt that was going to
+    // finalize has already entered it; when none did, the quiet-window check
+    // above is what proves settlement. Still require the pair to be live.
+    assert!(
+        resolution_entered
+            || (a.registry.has_connection_to_peer(&b.registry.peer_id).await
+                && b.registry.has_connection_to_peer(&a.registry.peer_id).await),
+        "outbound dial resolution for {peer_ids:?} never started and the pair is not connected"
+    );
     result
 }
 
@@ -648,7 +676,7 @@ async fn required_peer_actor_route_and_ask_survive_cadence_gap_silence() -> Resu
         )
         .await?;
     assert!(
-        wait_for_condition(Duration::from_secs(2), || async {
+        wait_for_condition(SETUP_DEADLINE, || async {
             node_a.registry.lookup_actor(actor_name).await.is_some()
         })
         .await,
@@ -711,7 +739,7 @@ async fn required_peer_mesh_does_not_cascade_false_failures_under_jitter() -> Re
         )
         .await?;
     assert!(
-        wait_for_condition(Duration::from_secs(3), || async {
+        wait_for_condition(SETUP_DEADLINE, || async {
             node_a.registry.lookup_actor(actor_name).await.is_some()
                 && node_c.registry.lookup_actor(actor_name).await.is_some()
         })
