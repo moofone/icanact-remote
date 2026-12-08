@@ -406,6 +406,9 @@ struct InterestState {
     dispatch_in_flight: HashMap<TopicKey, u64>,
     /// Source of unique per-claim tokens for `dispatch_in_flight`.
     next_claim_token: u64,
+    /// Wakes any retry backoff sleep in `drive_interest_dispatch` immediately
+    /// when a topic's desired-state generation advances.
+    generation_notify: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     dispatch_abort: HashMap<TopicKey, tokio::task::AbortHandle>,
 }
@@ -1507,6 +1510,7 @@ impl RoutedPubSub {
                     .unwrap_or(0)
                     .saturating_add(1);
                 state.generations.insert(topic_key, next_generation);
+                state.generation_notify.notify_waiters();
             }
 
             // Single-flight per topic: if a dispatch loop is already
@@ -1596,8 +1600,12 @@ impl RoutedPubSub {
         topic_key: u64,
         claim: InterestClaim,
     ) {
+        const INITIAL_RETRY_BACKOFF: Duration = Duration::from_millis(50);
+        const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+        let mut retry_backoff = INITIAL_RETRY_BACKOFF;
+
         loop {
-            let (want_present, generation) = {
+            let (want_present, generation, generation_notify) = {
                 let state = match interest_state.lock() {
                     Ok(g) => g,
                     Err(e) => e.into_inner(),
@@ -1605,6 +1613,7 @@ impl RoutedPubSub {
                 (
                     state.local_counts.get(&topic_key).copied().unwrap_or(0) > 0,
                     state.generations.get(&topic_key).copied().unwrap_or(0),
+                    Arc::clone(&state.generation_notify),
                 )
             };
 
@@ -1634,19 +1643,119 @@ impl RoutedPubSub {
                 let mut location = RemoteActorLocation::new_with_peer(advertised, peer.clone());
                 location.priority = RegistrationPriority::Immediate;
                 registry
-                    .register_actor_with_priority(name, location, RegistrationPriority::Immediate)
+                    .register_actor_with_priority(
+                        name.clone(),
+                        location,
+                        RegistrationPriority::Immediate,
+                    )
                     .await
             } else {
                 registry.unregister_actor(&name).await.map(|_| ())
             };
-            if let Err(err) = result {
-                warn!(
-                    topic_key,
-                    present = want_present,
-                    generation,
-                    error = %err,
-                    "failed to update pubsub interest actor"
-                );
+
+            let should_retry = match result {
+                Ok(()) => {
+                    retry_backoff = INITIAL_RETRY_BACKOFF;
+                    false
+                }
+                Err(GossipError::Shutdown) => {
+                    tracing::debug!(
+                        topic_key,
+                        present = want_present,
+                        generation,
+                        "stopping pubsub interest dispatch on registry shutdown"
+                    );
+                    false
+                }
+                Err(GossipError::ActorAlreadyExists(_))
+                    if want_present
+                        && registry
+                            .actor_state
+                            .local_actors
+                            .contains_sync(name.as_str()) =>
+                {
+                    // Desired local interest actor is already registered.
+                    retry_backoff = INITIAL_RETRY_BACKOFF;
+                    false
+                }
+                Err(err) => {
+                    warn!(
+                        topic_key,
+                        present = want_present,
+                        generation,
+                        retry_in_ms = retry_backoff.as_millis() as u64,
+                        error = %err,
+                        "failed to update pubsub interest actor; will retry"
+                    );
+                    true
+                }
+            };
+
+            if should_retry {
+                if registry.is_shutdown().await {
+                    let mut state = match interest_state.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    claim.release_locked(&mut state);
+                    if !want_present {
+                        state.generations.remove(&topic_key);
+                    }
+                    break;
+                }
+
+                // Wait up to `retry_backoff` unless THIS topic's generation
+                // changes or the registry shuts down. An inner `sleep_until`
+                // loop ensures notifications from unrelated topics neither
+                // reset our backoff nor cause a premature retry.
+                let deadline = tokio::time::Instant::now() + retry_backoff;
+                let mut generation_moved = false;
+                loop {
+                    let notified = generation_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+
+                    let moved_now = {
+                        let state = match interest_state.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        state.generations.get(&topic_key).copied().unwrap_or(0) != generation
+                    };
+                    if moved_now {
+                        generation_moved = true;
+                        break;
+                    }
+                    if registry.is_shutdown().await {
+                        break;
+                    }
+
+                    tokio::select! {
+                        _ = notified => {
+                            continue;
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {
+                            break;
+                        }
+                    }
+                }
+                if generation_moved {
+                    retry_backoff = INITIAL_RETRY_BACKOFF;
+                } else {
+                    retry_backoff = (retry_backoff * 2).min(MAX_RETRY_BACKOFF);
+                }
+                if registry.is_shutdown().await {
+                    let mut state = match interest_state.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    claim.release_locked(&mut state);
+                    if !want_present {
+                        state.generations.remove(&topic_key);
+                    }
+                    break;
+                }
+                continue;
             }
 
             let mut state = match interest_state.lock() {
@@ -1667,6 +1776,7 @@ impl RoutedPubSub {
                 }
                 break;
             }
+            retry_backoff = INITIAL_RETRY_BACKOFF;
             // The desired state moved during the `.await` above (another
             // `note_interest` call bumped the generation). Loop again and
             // dispatch the latest state instead of returning.
@@ -2176,7 +2286,7 @@ pub fn topic_key(topic: &str) -> u64 {
     crate::typed::fnv1a_hash(topic)
 }
 
-fn interest_name(topic_key: u64, peer: &PeerId) -> String {
+pub(crate) fn interest_name(topic_key: u64, peer: &PeerId) -> String {
     format!("{INTEREST_PREFIX}/{topic_key:016x}/{}", peer.to_hex())
 }
 
@@ -3989,6 +4099,50 @@ mod tests {
                 .dispatch_in_flight
                 .contains_key(&topic),
             "the owning guard releases its own claim"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_red_p1_6_drive_interest_dispatch_retries_after_transient_error() {
+        let pubsub = test_pubsub("p1-6-retry-interest");
+        let topic = topic_key("p1-6-transient-error-topic");
+        let name = interest_name(topic, &pubsub.local_peer_id);
+
+        // Pre-seed a conflicting entry in known_actors (with a different peer)
+        // so the first register_actor_with_priority fails with ActorAlreadyExists.
+        let other_peer = crate::KeyPair::new_for_testing("p1-6-blocker").peer_id();
+        let stale_loc =
+            RemoteActorLocation::new_with_peer("127.0.0.1:41999".parse().unwrap(), other_peer);
+        let _ = pubsub
+            .registry
+            .actor_state
+            .known_actors
+            .upsert_sync(name.clone(), stale_loc);
+
+        // Subscribe -> drives interest dispatch; first attempt fails with ActorAlreadyExists.
+        pubsub.note_interest(topic, true);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !pubsub.registry.actor_state.local_actors.contains_sync(name.as_str()),
+            "precondition: first registration attempt must fail while stale known_actors entry exists"
+        );
+
+        // Clear the transient blocker; drive_interest_dispatch must retry and converge!
+        let _ = pubsub.registry.actor_state.known_actors.remove_sync(name.as_str());
+
+        assert!(
+            poll_until(
+                || async {
+                    pubsub
+                        .registry
+                        .actor_state
+                        .local_actors
+                        .contains_sync(name.as_str())
+                },
+                Duration::from_secs(2),
+            )
+            .await,
+            "P1-6: drive_interest_dispatch must retry after transient registry error instead of permanently swallowing it"
         );
     }
 }

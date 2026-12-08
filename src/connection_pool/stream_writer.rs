@@ -2300,6 +2300,11 @@ pub struct LockFreeStreamHandle {
     shutdown_signal: Arc<AtomicBool>,
     exit_flag: Arc<AtomicBool>,
     exit_notify: Arc<Notify>,
+    /// Incremented by the IO task whenever any inbound bytes or frame progress
+    /// is read from the peer stream. Used by bounded incumbent liveness probes.
+    inbound_activity_counter: Arc<std::sync::atomic::AtomicU64>,
+    inbound_activity_notify: Arc<Notify>,
+    liveness_probe_waiters: Arc<AtomicUsize>,
     /// Set by a caller that is authoritatively retiring THIS instance while
     /// its `correlation` tracker is still shared with a live sibling
     /// instance for the same peer (see
@@ -2387,6 +2392,73 @@ impl LockFreeStreamHandle {
 
     pub(crate) fn closed_signal(&self) -> (Arc<AtomicBool>, Arc<Notify>) {
         (Arc::clone(&self.exit_flag), Arc::clone(&self.exit_notify))
+    }
+
+    /// Current inbound-activity counter observed by this stream's IO task.
+    pub(crate) fn inbound_activity_counter(&self) -> u64 {
+        self.inbound_activity_counter.load(Ordering::SeqCst)
+    }
+
+    /// Wait up to `timeout` for any inbound wire progress on this stream after
+    /// `before_counter`, returning `false` if the stream exits or stays silent.
+    pub(crate) async fn wait_for_inbound_activity_since(
+        &self,
+        before_counter: u64,
+        timeout: std::time::Duration,
+    ) -> bool {
+        if self.exit_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.inbound_activity_counter.load(Ordering::SeqCst) != before_counter {
+            return true;
+        }
+
+        struct WaiterGuard(Arc<AtomicUsize>);
+        impl Drop for WaiterGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        // Dekker store-load ordering with the IO task's `inbound_activity_counter`
+        // increment + `liveness_probe_waiters` check requires `SeqCst` on both sides.
+        self.liveness_probe_waiters.fetch_add(1, Ordering::SeqCst);
+        let _guard = WaiterGuard(Arc::clone(&self.liveness_probe_waiters));
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let activity_notified = self.inbound_activity_notify.notified();
+            tokio::pin!(activity_notified);
+            activity_notified.as_mut().enable();
+
+            let exit_notified = self.exit_notify.notified();
+            tokio::pin!(exit_notified);
+            exit_notified.as_mut().enable();
+
+            if self.exit_flag.load(Ordering::Acquire) {
+                return false;
+            }
+            if self.inbound_activity_counter.load(Ordering::SeqCst) != before_counter {
+                return true;
+            }
+
+            tokio::select! {
+                _ = activity_notified => {
+                    if self.inbound_activity_counter.load(Ordering::SeqCst) != before_counter {
+                        return true;
+                    }
+                }
+                _ = exit_notified => {
+                    if self.exit_flag.load(Ordering::Acquire) {
+                        return false;
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    return self.inbound_activity_counter.load(Ordering::SeqCst) != before_counter
+                        && !self.exit_flag.load(Ordering::Acquire);
+                }
+            }
+        }
     }
 
     pub(crate) fn failure_lifecycle_owner(&self) -> Arc<crate::registry::FailureLifecycleOwner> {
@@ -2537,6 +2609,9 @@ impl LockFreeStreamHandle {
         let flush_pending = Arc::new(AtomicBool::new(false));
         let exit_flag = Arc::new(AtomicBool::new(false));
         let exit_notify = Arc::new(Notify::new());
+        let inbound_activity_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let inbound_activity_notify = Arc::new(Notify::new());
+        let liveness_probe_waiters = Arc::new(AtomicUsize::new(0));
         let known_superseded = Arc::new(AtomicBool::new(false));
         let identify_ready = Arc::new(AtomicBool::new(!identify_gated));
         // Set by the IO task when it ends for an expected reason (the peer
@@ -2572,6 +2647,9 @@ impl LockFreeStreamHandle {
             let flush_pending_for_task = flush_pending.clone();
             let exit_flag_for_task = exit_flag.clone();
             let exit_notify_for_task = exit_notify.clone();
+            let inbound_activity_counter_for_task = inbound_activity_counter.clone();
+            let inbound_activity_notify_for_task = inbound_activity_notify.clone();
+            let liveness_probe_waiters_for_task = liveness_probe_waiters.clone();
             let known_superseded_for_task = known_superseded.clone();
             let orderly_exit_for_task = orderly_exit.clone();
             let failure_lifecycle_for_task = failure_lifecycle.clone();
@@ -2607,6 +2685,9 @@ impl LockFreeStreamHandle {
                     instance_id,
                     exit_flag_for_task,
                     exit_notify_for_task,
+                    inbound_activity_counter_for_task,
+                    inbound_activity_notify_for_task,
+                    liveness_probe_waiters_for_task,
                     known_superseded_for_task,
                     identify_ready_for_task,
                     orderly_exit_for_task.clone(),
@@ -2643,6 +2724,9 @@ impl LockFreeStreamHandle {
                 flush_pending,
                 exit_flag,
                 exit_notify,
+                inbound_activity_counter,
+                inbound_activity_notify,
+                liveness_probe_waiters,
                 known_superseded,
                 orderly_exit,
                 streaming_active,
@@ -2684,6 +2768,9 @@ impl LockFreeStreamHandle {
         instance_id: u64,
         exit_flag: Arc<AtomicBool>,
         exit_notify: Arc<Notify>,
+        inbound_activity_counter: Arc<std::sync::atomic::AtomicU64>,
+        inbound_activity_notify: Arc<Notify>,
+        liveness_probe_waiters: Arc<AtomicUsize>,
         known_superseded: Arc<AtomicBool>,
         identify_ready: Arc<AtomicBool>,
         orderly_exit: Arc<AtomicBool>,
@@ -4388,6 +4475,12 @@ impl LockFreeStreamHandle {
                                     return;
                                 }
                             };
+                            if read_result.progressed || read_result.result.is_some() {
+                                inbound_activity_counter.fetch_add(1, Ordering::SeqCst);
+                                if liveness_probe_waiters.load(Ordering::SeqCst) > 0 {
+                                    inbound_activity_notify.notify_waiters();
+                                }
+                            }
                             if let (Some(perf), Some(start)) = (perf, read_start) {
                                 if read_result.progressed || read_result.result.is_some() {
                                     perf.read_calls.fetch_add(1, Ordering::Relaxed);
@@ -4819,6 +4912,12 @@ impl LockFreeStreamHandle {
                                 }
                             };
 
+                            if read_result.progressed || read_result.result.is_some() {
+                                inbound_activity_counter.fetch_add(1, Ordering::SeqCst);
+                                if liveness_probe_waiters.load(Ordering::SeqCst) > 0 {
+                                    inbound_activity_notify.notify_waiters();
+                                }
+                            }
                             if let (Some(perf), Some(start)) = (perf, read_start) {
                                 if read_result.progressed || read_result.result.is_some() {
                                     perf.read_calls.fetch_add(1, Ordering::Relaxed);
@@ -5027,6 +5126,12 @@ impl LockFreeStreamHandle {
                                         return;
                                     }
                                 };
+                                if next.progressed || next.result.is_some() {
+                                    inbound_activity_counter.fetch_add(1, Ordering::SeqCst);
+                                    if liveness_probe_waiters.load(Ordering::SeqCst) > 0 {
+                                        inbound_activity_notify.notify_waiters();
+                                    }
+                                }
                                 if let (Some(perf), Some(start)) = (perf, read_start) {
                                     if next.progressed || next.result.is_some() {
                                         perf.read_calls.fetch_add(1, Ordering::Relaxed);

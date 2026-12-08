@@ -507,6 +507,38 @@ impl VectorClock {
         }
     }
 
+    /// Prune only node IDs positively known to be dead, while unconditionally
+    /// preserving `protected_owner` (and every non-dead / multi-hop node ID).
+    pub(crate) fn prune_dead_nodes(
+        &self,
+        dead_nodes: &std::collections::HashSet<GossipNodeId>,
+        protected_owner: GossipNodeId,
+    ) {
+        if dead_nodes.is_empty() {
+            return;
+        }
+        loop {
+            let current = self.clocks.load();
+            if current.is_empty() {
+                break;
+            }
+            if !current
+                .keys()
+                .any(|node_id| *node_id != protected_owner && dead_nodes.contains(node_id))
+            {
+                break;
+            }
+
+            let mut next = (**current).clone();
+            next.retain(|node_id, _| *node_id == protected_owner || !dead_nodes.contains(node_id));
+
+            let swapped = self.clocks.compare_and_swap(&*current, Arc::new(next));
+            if Arc::ptr_eq(&swapped, &current) {
+                break;
+            }
+        }
+    }
+
     /// Get the number of entries in the vector clock
     pub fn len(&self) -> usize {
         self.clocks.load().len()

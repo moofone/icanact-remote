@@ -5870,29 +5870,51 @@ where
                     accepted
                 }
                 Some(existing_conn) => {
-                    let existing_usable = existing_conn.has_live_stream();
-                    let duplicate_process = crate::connection_pool::has_conflicting_remote_boot(
+                    let mut duplicate_process = crate::connection_pool::has_conflicting_remote_boot(
                         &existing_conn,
                         &connection_arc,
                     );
-                    let keep_existing = existing_usable
-                        && registry.should_keep_connection(
-                            &peer_id,
-                            existing_conn.direction
-                                == crate::connection_pool::ConnectionDirection::Outbound,
-                        );
-                    let keep_new_inbound = registry.should_keep_connection(&peer_id, false);
-
-                    match crate::connection_pool::resolve_authenticated_connection_conflict(
-                        &existing_conn,
-                        &connection_arc,
-                        keep_existing,
-                        keep_new_inbound,
-                        crate::connection_pool::incoming_session_is_newer(
-                            &connection_arc,
+                    let decision = if duplicate_process {
+                        if crate::connection_pool::probe_incumbent_connection_liveness(
+                            &registry,
                             &existing_conn,
-                        ),
-                    ) {
+                        )
+                        .await
+                        {
+                            crate::connection_pool::ConnectionConflictDecision::RejectIncoming
+                        } else {
+                            info!(
+                                target: "icanact_remote_lifecycle",
+                                peer_id = %peer_id,
+                                old_addr = %existing_conn.addr,
+                                new_addr = %peer_state_addr,
+                                "inbound_evict_half_open_incumbent_for_restarted_peer"
+                            );
+                            duplicate_process = false;
+                            crate::connection_pool::ConnectionConflictDecision::AcceptIncoming
+                        }
+                    } else {
+                        let existing_usable = existing_conn.has_live_stream();
+                        let keep_existing = existing_usable
+                            && registry.should_keep_connection(
+                                &peer_id,
+                                existing_conn.direction
+                                    == crate::connection_pool::ConnectionDirection::Outbound,
+                            );
+                        let keep_new_inbound = registry.should_keep_connection(&peer_id, false);
+                        crate::connection_pool::resolve_authenticated_connection_conflict(
+                            &existing_conn,
+                            &connection_arc,
+                            keep_existing,
+                            keep_new_inbound,
+                            crate::connection_pool::incoming_session_is_newer(
+                                &connection_arc,
+                                &existing_conn,
+                            ),
+                        )
+                    };
+
+                    match decision {
                         crate::connection_pool::ConnectionConflictDecision::AcceptIncoming => {
                             info!(
                                 target: "icanact_remote_lifecycle",
