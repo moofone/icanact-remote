@@ -51,6 +51,27 @@ async fn start_node(
     .await
 }
 
+#[tokio::test]
+async fn tls_bootstrap_requires_the_configured_identity_to_match_the_secret_key() {
+    let tls_key = KeyPair::new_for_testing("bootstrap-tls");
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let mut config = test_config();
+    config.key_pair = Some(KeyPair::new_for_testing("other-registry"));
+    let rejected = start_node(bind, &tls_key, config).await;
+    assert!(matches!(
+        rejected,
+        Err(icanact_remote::GossipError::InvalidKeyPair(_))
+    ));
+
+    let mut config = test_config();
+    config.key_pair = Some(tls_key.clone());
+    let accepted = start_node(bind, &tls_key, config)
+        .await
+        .expect("matching TLS identity");
+    assert_eq!(accepted.registry.peer_id, tls_key.peer_id());
+    accepted.shutdown_and_wait().await;
+}
+
 /// Returns `(dialer, listener)` keypairs ordered so the DIALER is the
 /// tie-break-preferred outbound side (`should_keep_connection` keeps the
 /// connection dialed by the lower node id), making the connect direction
