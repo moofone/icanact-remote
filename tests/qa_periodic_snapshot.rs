@@ -7,9 +7,7 @@ use std::time::Duration;
 /// connection; rejected names must not mutate either registry.
 #[tokio::test]
 async fn accepted_registrations_converge_over_existing_connection() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    icanact_remote::tls::ensure_crypto_provider();
     let config = icanact_remote::GossipConfig {
         gossip_interval: Duration::from_millis(100),
         cleanup_interval: Duration::from_secs(3600),

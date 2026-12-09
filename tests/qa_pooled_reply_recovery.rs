@@ -69,9 +69,7 @@ fn assert_payload(reply: &bytes::Bytes, prefix: Option<[u8; 16]>) {
 }
 
 async fn run_burst(default_maintenance: bool, use_immediate_enum: bool, prefix: Option<[u8; 16]>) {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    icanact_remote::tls::ensure_crypto_provider();
     let mut config = icanact_remote::GossipConfig {
         gossip_interval: Duration::from_secs(3600),
         cleanup_interval: Duration::from_secs(3600),

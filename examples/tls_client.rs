@@ -31,9 +31,7 @@ use tracing::debug;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Install crypto provider
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    icanact_remote::tls::ensure_crypto_provider();
 
     // Initialize logging
     tracing_subscriber::fmt()

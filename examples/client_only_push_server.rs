@@ -26,9 +26,7 @@ const CLIENT_PUB: &str = "/tmp/icanact_tls/client_only_push_client.pub";
 /// editing that file swaps the allowed set at runtime (REMOTE-3: by identity).
 #[tokio::main]
 async fn main() -> Result<()> {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    icanact_remote::tls::ensure_crypto_provider();
     tracing_subscriber::fmt().init();
 
     let secret = load_or_generate_key(SERVER_KEY)?;

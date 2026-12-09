@@ -52,16 +52,20 @@ async fn dead_ephemeral_alias_reap_preserves_live_restarted_peer_actors_in_three
 -> Result<(), DynError> {
     const SERVICE: &str = "icemining/public-finder-names/v1";
 
-    let mut observer_cfg = GossipConfig::default();
-    observer_cfg.dead_peer_timeout = Duration::from_millis(250);
-    observer_cfg.gossip_interval = Duration::from_millis(50);
-    observer_cfg.cleanup_interval = Duration::from_secs(3600);
+    let observer_cfg = GossipConfig {
+        dead_peer_timeout: Duration::from_millis(250),
+        gossip_interval: Duration::from_millis(50),
+        cleanup_interval: Duration::from_secs(3600),
+        ..Default::default()
+    };
     let observer = start_node("e2e-bug1-observer", observer_cfg).await?;
     let observer_bind = observer.registry.bind_addr;
 
-    let mut peer_cfg = GossipConfig::default();
-    peer_cfg.gossip_interval = Duration::from_millis(50);
-    peer_cfg.cleanup_interval = Duration::from_secs(3600);
+    let peer_cfg = GossipConfig {
+        gossip_interval: Duration::from_millis(50),
+        cleanup_interval: Duration::from_secs(3600),
+        ..Default::default()
+    };
 
     // 1. Start auth #1, register SERVICE, dial observer outbound.
     let auth_1 = start_node("e2e-bug1-auth-persistent", peer_cfg.clone()).await?;
@@ -231,9 +235,11 @@ async fn clean_shutdown_unregister_and_same_peer_id_restart_recovers_in_three_no
 -> Result<(), DynError> {
     const SERVICE: &str = "icemining/worker-addr-id-registry/v1";
 
-    let mut cfg = GossipConfig::default();
-    cfg.gossip_interval = Duration::from_millis(50);
-    cfg.cleanup_interval = Duration::from_secs(3600);
+    let cfg = GossipConfig {
+        gossip_interval: Duration::from_millis(50),
+        cleanup_interval: Duration::from_secs(3600),
+        ..Default::default()
+    };
 
     let coins = start_node("e2e-bug2-coins", cfg.clone()).await?;
     let relay = start_node("e2e-bug2-relay", cfg.clone()).await?;

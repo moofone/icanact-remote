@@ -38,7 +38,7 @@ for scenario in missing compile assertion flaky zero success; do
         bash "$tmp/project/scripts/full_validation.sh" > "$tmp/output" 2>&1 || status=$?
     fi
     if [[ "$scenario" == success ]]; then
-        [[ "$status" == 0 && $(wc -l < "$CALLS") == 18 ]]
+        [[ "$status" == 0 && $(wc -l < "$CALLS") -eq 18 ]]
         grep -q -- '--all-features' "$CALLS"
         grep -q -- 'test-helpers' "$CALLS"
         grep -q -- '--release' "$CALLS"
@@ -47,13 +47,13 @@ for scenario in missing compile assertion flaky zero success; do
     else
         expected_calls=1
         [[ "$scenario" != assertion ]] || expected_calls=8
-        [[ "$status" != 0 && $(wc -l < "$CALLS") == "$expected_calls" ]]
+        [[ "$status" != 0 && $(wc -l < "$CALLS") -eq "$expected_calls" ]]
         ! grep -q 'VALIDATION COMPLETE' "$tmp/output"
     fi
 done
 export SCENARIO=success
 : > "$CALLS"
 bash "$tmp/project/scripts/full_validation.sh" --focus fixture > "$tmp/output" 2>&1
-[[ $(wc -l < "$CALLS") == 2 ]]
+[[ $(wc -l < "$CALLS") -eq 2 ]]
 grep -q 'FOCUSED PASS (not full validation)' "$tmp/output"
 echo 'PASS: validation harness failure/selection/lane tests'
