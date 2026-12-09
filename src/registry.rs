@@ -7,7 +7,8 @@ use std::{
 use tokio::task::AbortHandle;
 
 use arc_swap::ArcSwapOption;
-use futures::future::BoxFuture;
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use lru::LruCache;
 use scc::HashMap as SccHashMap;
 use std::num::NonZeroUsize;
@@ -3202,7 +3203,7 @@ struct RegistrationBoundary {
 
 #[derive(Default)]
 struct RegistrationState {
-    retired: bool,
+    retirement: Option<Shared<BoxFuture<'static, ()>>>,
 }
 
 impl RegistrationBoundary {
@@ -3220,7 +3221,7 @@ impl RegistrationBoundary {
         cell: Arc<C>,
     ) -> std::result::Result<Option<Arc<C>>, Arc<C>> {
         let state = self.lock();
-        if state.retired {
+        if state.retirement.is_some() {
             return Err(cell);
         }
         Ok(slot.swap(Some(cell)))
@@ -3536,6 +3537,7 @@ pub(crate) enum EnqueueOutcome {
 /// [`Self::retire`], which also drops every pending callback so none can
 /// retain the registry.
 pub(crate) struct CallbackQueue {
+    runtime: Option<tokio::runtime::Handle>,
     state: std::sync::Mutex<CallbackQueueState>,
     wake: Notify,
     coalesced: AtomicU64,
@@ -3556,6 +3558,7 @@ struct CallbackQueueState {
 impl CallbackQueue {
     fn new() -> Self {
         Self {
+            runtime: tokio::runtime::Handle::try_current().ok(),
             state: std::sync::Mutex::new(CallbackQueueState::default()),
             wake: Notify::new(),
             coalesced: AtomicU64::new(0),
@@ -3613,12 +3616,21 @@ impl CallbackQueue {
                     outcome = EnqueueOutcome::Queued;
                 }
             }
-            if state.worker.is_none() {
-                match tokio::runtime::Handle::try_current() {
-                    Ok(runtime) => {
+            if state
+                .worker
+                .as_ref()
+                .is_none_or(|worker| worker.is_finished())
+            {
+                // A standalone registry may be constructed outside Tokio.
+                match self
+                    .runtime
+                    .clone()
+                    .or_else(|| tokio::runtime::Handle::try_current().ok())
+                {
+                    Some(runtime) => {
                         state.worker = Some(runtime.spawn(Self::run_worker(self.clone())));
                     }
-                    Err(_) => {
+                    None => {
                         warn!("callback queued outside a tokio runtime; delivery deferred");
                     }
                 }
@@ -3657,10 +3669,14 @@ impl CallbackQueue {
         }
     }
 
-    /// Terminal: abort the worker (dropping the in-flight callback), drop every
-    /// pending callback, and refuse new ones. Returns the aborted worker so an
-    /// async caller can join it.
-    pub(crate) fn retire(&self) -> Option<tokio::task::JoinHandle<()>> {
+    /// Abort the worker, remove pending callbacks, and refuse new ones. The caller drops
+    /// the removed jobs after releasing any outer registration lock.
+    fn retire(
+        &self,
+    ) -> (
+        Option<tokio::task::JoinHandle<()>>,
+        std::collections::HashMap<CallbackKey, CallbackJob>,
+    ) {
         let (jobs, worker) = {
             let mut state = self.lock();
             state.retired = true;
@@ -3670,8 +3686,7 @@ impl CallbackQueue {
         if let Some(worker) = &worker {
             worker.abort();
         }
-        drop(jobs);
-        worker
+        (worker, jobs)
     }
 }
 
@@ -5382,7 +5397,7 @@ impl<T: 'static> GossipRegistry<T> {
     pub(crate) fn begin_drop_retirement(&self) {
         self.shutdown.store(true, Ordering::Release);
         // Aborted tasks are not joined here; `shutdown().await` joins them.
-        let _ = self.retire_registration();
+        drop(self.retire_registration());
         self.connection_pool.close_terminal();
     }
 
@@ -5395,33 +5410,43 @@ impl<T: 'static> GossipRegistry<T> {
     /// connection pool. Shutdown is final, so no callback can be invoked again.
     /// Callbacks are released after the boundary lock is dropped.
     ///
-    /// Retirement also retires the background work that delivers or schedules
-    /// callbacks: the callback worker (dropping the in-flight and every pending
-    /// callback) and the peer sweep. Both are aborted here, after the boundary
-    /// lock is released; the aborted tasks are returned so an async caller can
-    /// join them.
-    fn retire_registration(&self) -> Vec<tokio::task::JoinHandle<()>> {
-        let displaced = {
-            let mut state = self.registration.lock();
-            state.retired = true;
-            (
-                self.actor_message_handler.swap(None),
-                self.actor_tell_handler_sync.swap(None),
-                self.actor_tell_handler_sync_context.swap(None),
-                self.actor_ask_immediate_handler_sync.swap(None),
-                self.actor_ask_handler_sync.swap(None),
-                self.actor_message_handler_sync.swap(None),
-                self.pubsub_ingress_handler.swap(None),
-                self.peer_disconnect_handler.swap(None),
-                self.peer_connect_handler.swap(None),
-                self.peer_liveness_handler.swap(None),
-            )
-        };
-        let mut retired_work = self.peer_sweep.retire();
-        retired_work.extend(self.gossip_round.retire());
-        retired_work.extend(self.callbacks.retire());
+    /// Keep the join future in the registration state. Concurrent shutdowns,
+    /// a cancelled waiter, and a later shutdown after handle drop all observe
+    /// completion of the same retired tasks.
+    fn retire_registration(&self) -> Shared<BoxFuture<'static, ()>> {
+        let mut state = self.registration.lock();
+        if let Some(retirement) = &state.retirement {
+            return retirement.clone();
+        }
+        let displaced = (
+            self.actor_message_handler.swap(None),
+            self.actor_tell_handler_sync.swap(None),
+            self.actor_tell_handler_sync_context.swap(None),
+            self.actor_ask_immediate_handler_sync.swap(None),
+            self.actor_ask_handler_sync.swap(None),
+            self.actor_message_handler_sync.swap(None),
+            self.pubsub_ingress_handler.swap(None),
+            self.peer_disconnect_handler.swap(None),
+            self.peer_connect_handler.swap(None),
+            self.peer_liveness_handler.swap(None),
+        );
+        let mut tasks = self.peer_sweep.retire();
+        tasks.extend(self.gossip_round.retire());
+        let (worker, pending_jobs) = self.callbacks.retire();
+        tasks.extend(worker);
+        let retirement = async move {
+            for task in tasks {
+                join_retired_task(task).await;
+            }
+        }
+        .boxed()
+        .shared();
+        state.retirement = Some(retirement.clone());
+        drop(state);
+        // Captured application values may re-enter registration in Drop.
         drop(displaced);
-        retired_work
+        drop(pending_jobs);
+        retirement
     }
 
     /// Handle an incoming actor message by forwarding to the registered callback
@@ -13513,9 +13538,7 @@ impl<T: 'static> GossipRegistry<T> {
         // connection teardown can emit any terminal disconnect notifications.
         // The sweep and callback worker are retired with it and joined here, so
         // no scheduled work outlives `shutdown().await`.
-        for task in self.retire_registration() {
-            join_retired_task(task).await;
-        }
+        self.retire_registration().await;
 
         // Close all connections in the pool: orderly TLS close first (bounded),
         // forced teardown for whatever has not exited by then.
@@ -43197,7 +43220,9 @@ mod maintenance_queue_tests {
         }
         assert_eq!(queue.pending(), 2);
 
-        let worker = queue.retire().expect("worker handed back");
+        let (worker, pending) = queue.retire();
+        drop(pending);
+        let worker = worker.expect("worker handed back");
         let joined = tokio::time::timeout(WAIT, worker).await.expect("join");
         assert!(joined.unwrap_err().is_cancelled());
         assert_eq!(
