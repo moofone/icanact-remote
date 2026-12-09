@@ -116,57 +116,95 @@ fn stable_concurrent_removal_wins(
     }
 }
 
+/// Distinguishes why local-actor self-heal was invoked so reflected steady-state
+/// equal-clock gossip does not trigger a feedback loop, while an equal-clock
+/// `ActorRemoved` still re-asserts the live actor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelfHealKind {
+    Removal,
+    ReflectedActor,
+}
+
+/// Maximum jump allowed when healing `local_clock_floor` from a remote peer's
+/// observed vector clock for our own node ID (24 hours in nanoseconds). Bounds
+/// self-clock healing so a misbehaving peer cannot saturate `local_clock_floor`
+/// near `u64::MAX`.
+const MAX_SELF_CLOCK_HEAL_JUMP_NS: u64 = 86_400_000_000_000;
+
+/// Ceiling above which remote vector-clock components are treated as untrusted
+/// saturation values and ignored during self-clock healing / local re-assertion.
+const MAX_SAFE_VECTOR_CLOCK_VALUE: u64 = u64::MAX - 1_000_000_000;
+
 #[inline]
 fn owner_recovery_wins_tombstone(
     location: &RemoteActorLocation,
     sender_peer_id: &PeerId,
     tombstone: &RemovedActorTombstone,
     owner_restart_authenticated: bool,
+    current_session_epoch: Option<u64>,
 ) -> bool {
-    // A peer-death tombstone is created by an observer. A direct authenticated
-    // announcement from the actor owner is the recovery signal after a
-    // transient disconnect, even when the actor itself did not re-register.
-    // Also allow owner-clock advancement, which older equality-only recovery
-    // checks rejected when the tombstone's observer component made the clocks
-    // concurrent. This forward-progress case is safe regardless of tombstone
-    // kind: a genuinely higher owner clock component proves the SAME live
-    // owner did more work after the removal was recorded, whether that
-    // removal was an explicit unregister or a peer-death reap.
+    let owner_clock = location.vector_clock.get(&location.node_id);
+    let tombstone_owner_clock = tombstone.vector_clock.get(&location.node_id);
+
+    // Causal forward progress by the actor's own owner:
+    // - Direct owner traffic with a strictly higher owner clock always wins
+    //   regardless of tombstone kind.
+    // - Multi-hop relayed traffic with a strictly higher owner clock also wins
+    //   when the tombstone explicitly belongs to this same owner (e.g. a
+    //   PeerDeath tombstone carrying an orthogonal observer component
+    //   `{ owner: c1, observer: 1 }` vs the owner's newer `{ owner: c2 }`
+    //   with `c2 > c1`).
+    if owner_clock > tombstone_owner_clock {
+        if location.peer_id == *sender_peer_id {
+            return true;
+        }
+        if tombstone_owner_clock > 0 && tombstone.owner_node_id == Some(location.node_id) {
+            return true;
+        }
+    }
+
     if location.peer_id != *sender_peer_id {
         return false;
     }
-    let owner_clock = location.vector_clock.get(&location.node_id);
-    let tombstone_owner_clock = tombstone.vector_clock.get(&location.node_id);
-    if owner_clock > tombstone_owner_clock {
+
+    // Equal owner-clock recovery (no restart): retains established
+    // compatibility for transient disconnects against observer PeerDeath
+    // tombstones, while still rejecting equal-clock replays against explicit
+    // unregistrations.
+    if owner_clock == tombstone_owner_clock && tombstone.kind == TombstoneKind::PeerDeath {
         return true;
     }
-    if owner_clock == tombstone_owner_clock {
-        return tombstone.kind == TombstoneKind::PeerDeath;
-    }
 
-    // Below this point the owner's clock component is LOWER than the
-    // tombstone's -- the reset-clock-after-restart shape, not mere forward
-    // progress. Bypassing the tombstone here needs BOTH:
-    //
-    // - `tombstone.kind == PeerDeath`: an explicit `unregister_actor`
-    //   removal is the owner's own deliberate decision and must NEVER be
-    //   silently undone just because its session later looks like a restart
-    //   -- that would resurrect an actor its owner intentionally took down.
-    //   Only a removal an OBSERVER inferred on the owner's behalf (the owner
-    //   never asked for it) may be reversed once the owner is confirmed
-    //   live.
+    // Below this point the owner's clock component is <= the tombstone's
+    // (the reset-clock-after-restart shape, e.g. backward wall-clock step or
+    // pre-HLC peer). Bypassing the tombstone here requires BOTH:
     //
     // - `owner_restart_authenticated`: durable evidence
     //   (`PeerInfo::session_restart_confirmed`) that a genuine sequence-reset
     //   restart was actually observed for this exact, currently-authenticated
-    //   session -- not merely that a session is currently armed. Arming
-    //   happens on every routine reconnect too, not only on restarts, so
-    //   "armed" alone proves nothing about whether the owner actually
-    //   restarted. A replay, a steady-state reconnect with no restart, or a
-    //   message from a non-current/unauthenticated connection can never set
-    //   this -- those are dropped, or leave the flag `false`, before any
-    //   upsert plan is even built.
-    owner_restart_authenticated && tombstone.kind == TombstoneKind::PeerDeath
+    //   session -- never a replay, routine reconnect, or non-current socket.
+    // - A PRIOR-session tombstone (`owner_session_epoch != Some(current_epoch)`)
+    //   of known kind (`PeerDeath` or `ExplicitUnregister`). A clean service
+    //   shutdown explicitly unregisters its actors before exiting and then
+    //   re-registers them after restarting under the same `PeerId`; blocking
+    //   that on a confirmed new session strands lookups for the full 2-hour
+    //   tombstone TTL. By contrast, an explicit unregister recorded DURING
+    //   THIS SAME session is never bypassed by a lower-clock replay, and
+    //   `TombstoneKind::Unknown` remains fail-closed.
+    if owner_restart_authenticated {
+        let recorded_in_current_session = current_session_epoch
+            .is_some_and(|epoch| epoch != 0 && tombstone.owner_session_epoch == Some(epoch));
+        if !recorded_in_current_session
+            && matches!(
+                tombstone.kind,
+                TombstoneKind::PeerDeath | TombstoneKind::ExplicitUnregister
+            )
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Does `location` (an actor's own, independently current record) still
@@ -2104,6 +2142,12 @@ pub struct RemovedActorTombstone {
     /// Owner identity captured while the live actor record still existed.
     /// This lets a later owner removal refine an earlier peer-death tombstone.
     pub owner_node_id: Option<crate::GossipNodeId>,
+    /// Owner's `PeerInfo::current_session_epoch` when this tombstone was
+    /// recorded directly from the owner's authenticated session, if any.
+    /// Prevents a lower-clock replay in the SAME session from bypassing an
+    /// explicit unregister performed during that session, while allowing a
+    /// freshly restarted process on a new session epoch to re-register.
+    pub owner_session_epoch: Option<u64>,
 }
 
 impl RemovedActorTombstone {
@@ -2115,7 +2159,7 @@ impl RemovedActorTombstone {
         Self::with_kind_and_owner(vector_clock, TombstoneKind::PeerDeath, None)
     }
 
-    fn new_with_owner(
+    pub(crate) fn new_with_owner(
         vector_clock: crate::VectorClock,
         owner_node_id: crate::GossipNodeId,
     ) -> Self {
@@ -2143,11 +2187,21 @@ impl RemovedActorTombstone {
         kind: TombstoneKind,
         owner_node_id: Option<crate::GossipNodeId>,
     ) -> Self {
+        Self::with_kind_owner_and_epoch(vector_clock, kind, owner_node_id, None)
+    }
+
+    fn with_kind_owner_and_epoch(
+        vector_clock: crate::VectorClock,
+        kind: TombstoneKind,
+        owner_node_id: Option<crate::GossipNodeId>,
+        owner_session_epoch: Option<u64>,
+    ) -> Self {
         Self {
             vector_clock,
             removed_at: current_timestamp(),
             kind,
             owner_node_id,
+            owner_session_epoch,
         }
     }
 }
@@ -2278,6 +2332,23 @@ impl ActorState {
     }
 }
 
+/// Outbound gossip message kind prepared for a peer so `apply_gossip_results`
+/// updates `consecutive_deltas` on outbound sends rather than inbound frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutboundGossipKind {
+    Delta,
+    FullSync,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingOutboundGossip {
+    pub sequence: u64,
+    pub session_epoch: u64,
+    pub outbound_sync_generation: u64,
+    pub kind: OutboundGossipKind,
+    pub invalidated: bool,
+}
+
 /// Gossip coordination state for write-heavy operations
 #[derive(Debug)]
 pub struct GossipState {
@@ -2295,6 +2366,26 @@ pub struct GossipState {
     pub actor_admissions_by_peer: HashMap<crate::PeerId, HashSet<String>>,
     /// Reverse index used to release per-peer admission capacity on removal.
     pub actor_admission_peer_by_name: HashMap<String, crate::PeerId>,
+    /// Owner's `current_session_epoch` when a direct-owner update installed or
+    /// refreshed `known_actors[name]`. Cleared on removal or relayed overwrite
+    /// so a lagging pre-restart relayed `ExplicitUnregister` cannot be
+    /// misattributed to a newly restarted session epoch.
+    known_actor_owner_session_epoch: HashMap<String, u64>,
+    /// Prepared outbound gossip kind/epoch per peer so `apply_gossip_results`
+    /// tracks `consecutive_deltas` on outbound sends and ignores pre-restart
+    /// in-flight sends after a confirmed peer restart.
+    pub(crate) pending_outbound_gossip: HashMap<SocketAddr, PendingOutboundGossip>,
+    /// Monotonic outbound-sync reset counter per peer address, incremented on
+    /// every restart/displacement reset of `last_sent_sequence = 0` so no
+    /// in-flight pre-restart `apply_gossip_results` can ever clobber the reset.
+    pub(crate) peer_outbound_sync_generation: HashMap<SocketAddr, u64>,
+    /// Last authenticated `RemoteBootId` observed per peer address, used to
+    /// reset outbound sync progress (`last_sent_sequence`, `consecutive_deltas`)
+    /// when a restarted process connects even if its prior `last_sequence` was 0.
+    pub(crate) peer_last_boot_id: HashMap<SocketAddr, crate::handshake::RemoteBootId>,
+    /// Per-local-actor self-heal cooldown timestamps to prevent repeated
+    /// incoming frames from causing a per-packet broadcast storm.
+    last_self_heal_at: HashMap<String, Instant>,
     /// Running compact-FullSync admission charge. Counts the same variable
     /// fields that rkyv serializes (name, address, metadata) plus fixed slack
     /// for peer_id/node_id/clock. Charged under this mutex so concurrent local
@@ -2356,10 +2447,41 @@ impl GossipState {
     /// same peer's bind address after another session has already established
     /// replay/session state there; replacing the bind entry wholesale would
     /// regress those monotonic guards.
+    /// Reset outbound sync progress for `addr` on a confirmed restart or
+    /// ownership change and fence any already-in-flight `GossipTask` for `addr`
+    /// so its completion cannot clobber `last_sent_sequence = 0` back up.
+    pub(crate) fn reset_peer_outbound_sync(&mut self, addr: SocketAddr) {
+        if let Some(peer_info) = self.peers.get_mut(&addr) {
+            peer_info.last_sent_sequence = 0;
+            peer_info.consecutive_deltas = 0;
+        }
+        let sync_gen = self
+            .peer_outbound_sync_generation
+            .entry(addr)
+            .or_insert(0);
+        *sync_gen = sync_gen.saturating_add(1);
+        if let Some(pending) = self.pending_outbound_gossip.get_mut(&addr) {
+            pending.invalidated = true;
+        }
+    }
+
+    /// Purge all address-keyed outbound-sync and boot-id side tables when
+    /// `addr` is removed from `self.peers`.
+    pub(crate) fn remove_peer_outbound_tracking(&mut self, addr: &SocketAddr) {
+        self.pending_outbound_gossip.remove(addr);
+        self.peer_last_boot_id.remove(addr);
+        self.peer_outbound_sync_generation.remove(addr);
+    }
+
     pub(crate) fn migrate_peer_entry(&mut self, old_addr: SocketAddr, new_addr: SocketAddr) {
         let Some(mut moved) = self.peers.remove(&old_addr) else {
             return;
         };
+        // Never blindly carry `old_addr`'s pending outbound entry across
+        // addresses: an in-flight `GossipTask` carries `peer_addr = old_addr`.
+        self.pending_outbound_gossip.remove(&old_addr);
+        let moved_boot_id = self.peer_last_boot_id.remove(&old_addr);
+        let moved_sync_gen = self.peer_outbound_sync_generation.remove(&old_addr);
         moved.address = new_addr;
         moved.peer_address = Some(old_addr);
         moved.transport_source_keyed = false;
@@ -2369,16 +2491,74 @@ impl GossipState {
                 let existing = slot.get();
                 let same_identity = moved.node_id.is_some() && moved.node_id == existing.node_id;
                 if same_identity {
-                    moved.last_sequence = moved.last_sequence.max(existing.last_sequence);
-                    moved.last_sent_sequence =
-                        moved.last_sent_sequence.max(existing.last_sent_sequence);
                     if existing.current_session_epoch > moved.current_session_epoch {
                         moved.current_session_source = existing.current_session_source;
                         moved.current_session_connection =
                             existing.current_session_connection.clone();
                         moved.current_session_epoch = existing.current_session_epoch;
                         moved.accept_lower_sequence_from = existing.accept_lower_sequence_from;
+                        moved.session_restart_confirmed = existing.session_restart_confirmed;
+                        moved.last_sequence = existing.last_sequence;
+                        moved.last_sent_sequence = existing.last_sent_sequence;
+                        moved.consecutive_deltas = existing.consecutive_deltas;
                         moved.peer_address = existing.peer_address;
+                        // Winning epoch is `existing`: preserve `new_addr`'s boot id if present.
+                        if let Some(boot_id) = moved_boot_id {
+                            self.peer_last_boot_id.entry(new_addr).or_insert(boot_id);
+                        }
+                    } else if moved.current_session_epoch > existing.current_session_epoch {
+                        // `moved` carries the strictly newer session epoch: keep its
+                        // `session_restart_confirmed`, `last_sequence`, `last_sent_sequence`,
+                        // `consecutive_deltas`, and `peer_last_boot_id` intact rather than
+                        // `max()`ing against an older session epoch.
+                        if let Some(boot_id) = moved_boot_id {
+                            self.peer_last_boot_id.insert(new_addr, boot_id);
+                        }
+                        if let Some(pending) = self.pending_outbound_gossip.get_mut(&new_addr) {
+                            pending.invalidated = true;
+                        }
+                    } else {
+                        match (
+                            moved.session_restart_confirmed,
+                            existing.session_restart_confirmed,
+                        ) {
+                            (false, true) => {
+                                moved.session_restart_confirmed = true;
+                                moved.last_sequence = existing.last_sequence;
+                                moved.last_sent_sequence = existing.last_sent_sequence;
+                                moved.consecutive_deltas = existing.consecutive_deltas;
+                                if let Some(boot_id) = moved_boot_id {
+                                    self.peer_last_boot_id.entry(new_addr).or_insert(boot_id);
+                                }
+                            }
+                            (true, false) => {
+                                // Keep `moved`'s restart-confirmed sequence state and boot id.
+                                if let Some(boot_id) = moved_boot_id {
+                                    self.peer_last_boot_id.insert(new_addr, boot_id);
+                                }
+                                if let Some(pending) = self.pending_outbound_gossip.get_mut(&new_addr)
+                                {
+                                    pending.invalidated = true;
+                                }
+                            }
+                            _ => {
+                                moved.last_sequence = moved.last_sequence.max(existing.last_sequence);
+                                moved.last_sent_sequence =
+                                    moved.last_sent_sequence.max(existing.last_sent_sequence);
+                                moved.consecutive_deltas =
+                                    moved.consecutive_deltas.max(existing.consecutive_deltas);
+                                if let Some(boot_id) = moved_boot_id {
+                                    self.peer_last_boot_id.entry(new_addr).or_insert(boot_id);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(sync_gen) = moved_sync_gen {
+                        let entry = self
+                            .peer_outbound_sync_generation
+                            .entry(new_addr)
+                            .or_insert(0);
+                        *entry = (*entry).max(sync_gen);
                     }
 
                     let PeerInfo {
@@ -2393,7 +2573,7 @@ impl GossipState {
                         last_success: existing_last_success,
                         last_sequence: _,
                         last_sent_sequence: _,
-                        consecutive_deltas: existing_consecutive_deltas,
+                        consecutive_deltas: _,
                         last_failure_time: existing_last_failure_time,
                         last_failure_instant: existing_last_failure_instant,
                         last_dns_refresh_attempt: existing_last_dns_refresh_attempt,
@@ -2419,8 +2599,6 @@ impl GossipState {
                     moved.last_response_received_ms = moved
                         .last_response_received_ms
                         .max(existing_last_response_received_ms);
-                    moved.consecutive_deltas =
-                        moved.consecutive_deltas.max(existing_consecutive_deltas);
                     if existing_last_attempt > moved.last_attempt {
                         moved.failures = existing_failures;
                         moved.last_failure_time = existing_last_failure_time;
@@ -2428,11 +2606,38 @@ impl GossipState {
                     }
                     moved.last_attempt = moved.last_attempt.max(existing_last_attempt);
                     moved.last_success = moved.last_success.max(existing_last_success);
+                } else {
+                    // Different identity replaced `new_addr`: adopt `moved`'s boot id (or clear)
+                    // and invalidate any pending outbound task from the previous occupant.
+                    match moved_boot_id {
+                        Some(boot_id) => {
+                            self.peer_last_boot_id.insert(new_addr, boot_id);
+                        }
+                        None => {
+                            self.peer_last_boot_id.remove(&new_addr);
+                        }
+                    }
+                    if let Some(pending) = self.pending_outbound_gossip.get_mut(&new_addr) {
+                        pending.invalidated = true;
+                    }
+                    let entry = self
+                        .peer_outbound_sync_generation
+                        .entry(new_addr)
+                        .or_insert(0);
+                    *entry = (*entry)
+                        .max(moved_sync_gen.unwrap_or(0))
+                        .saturating_add(1);
                 }
                 *slot.get_mut() = moved;
             }
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(moved);
+                if let Some(boot_id) = moved_boot_id {
+                    self.peer_last_boot_id.insert(new_addr, boot_id);
+                }
+                if let Some(sync_gen) = moved_sync_gen {
+                    self.peer_outbound_sync_generation.insert(new_addr, sync_gen);
+                }
             }
         }
     }
@@ -2586,6 +2791,7 @@ impl GossipState {
     }
 
     fn release_actor_admission(&mut self, name: &str) {
+        self.known_actor_owner_session_epoch.remove(name);
         let Some(peer_id) = self.actor_admission_peer_by_name.remove(name) else {
             return;
         };
@@ -3553,6 +3759,11 @@ pub struct GossipRegistry<T = ()> {
     pub(crate) tie_break_evictions: Arc<AtomicU64>,
     /// Inbound `Response`/`AskNack` frames that matched no pending ask slot.
     pub(crate) unmatched_responses: Arc<AtomicU64>,
+    /// Monotonic nanosecond-seeded floor for this node's own `VectorClock`
+    /// component so a cleanly restarted process reusing the same `PeerId`
+    /// naturally emits clocks strictly greater than pre-restart tombstones
+    /// across all hops (1-hop and multi-hop relays alike).
+    local_clock_floor: Arc<AtomicU64>,
 
     // Callback slots. Delivery reads these lock-free (`load`/`load_full`
     // snapshots); they are WRITTEN only through the registration boundary
@@ -3675,6 +3886,7 @@ impl<T> Clone for GossipRegistry<T> {
             relayed_unusable_addr_kept: self.relayed_unusable_addr_kept.clone(),
             tie_break_evictions: self.tie_break_evictions.clone(),
             unmatched_responses: self.unmatched_responses.clone(),
+            local_clock_floor: self.local_clock_floor.clone(),
             actor_message_handler: self.actor_message_handler.clone(),
             actor_tell_handler_sync: self.actor_tell_handler_sync.clone(),
             actor_tell_handler_sync_context: self.actor_tell_handler_sync_context.clone(),
@@ -3992,6 +4204,11 @@ impl<T: 'static> GossipRegistry<T> {
                 peer_to_actors: HashMap::new(),
                 actor_admissions_by_peer: HashMap::new(),
                 actor_admission_peer_by_name: HashMap::new(),
+                known_actor_owner_session_epoch: HashMap::new(),
+                pending_outbound_gossip: HashMap::new(),
+                peer_outbound_sync_generation: HashMap::new(),
+                peer_last_boot_id: HashMap::new(),
+                last_self_heal_at: HashMap::new(),
                 compact_admission_bytes: GossipRegistry::<()>::GOSSIP_MESSAGE_SIZE_SLACK,
                 compact_charge_by_name: HashMap::new(),
                 // Peer discovery state
@@ -4051,6 +4268,9 @@ impl<T: 'static> GossipRegistry<T> {
             relayed_unusable_addr_kept: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             tie_break_evictions: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             unmatched_responses: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            local_clock_floor: Arc::new(std::sync::atomic::AtomicU64::new(
+                crate::current_timestamp_nanos(),
+            )),
             actor_message_handler: Arc::new(ArcSwapOption::empty()),
             actor_tell_handler_sync: Arc::new(ArcSwapOption::empty()),
             actor_tell_handler_sync_context: Arc::new(ArcSwapOption::empty()),
@@ -4303,6 +4523,7 @@ impl<T: 'static> GossipRegistry<T> {
                 }
                 None => {
                     state.peers.remove(&addr);
+                    state.remove_peer_outbound_tracking(&addr);
                 }
             }
             match snapshot.peer_to_actors.clone() {
@@ -4373,10 +4594,14 @@ impl<T: 'static> GossipRegistry<T> {
                             .upsert_sync(name.clone(), location.clone());
                     }
                     None => {
-                        let _ = self
+                        if self
                             .actor_state
                             .known_actors
-                            .remove_if_sync(name, |current| current.peer_id == *candidate);
+                            .remove_if_sync(name, |current| current.peer_id == *candidate)
+                            .is_some()
+                        {
+                            state.known_actor_owner_session_epoch.remove(name);
+                        }
                     }
                 }
             }
@@ -5386,7 +5611,8 @@ impl<T: 'static> GossipRegistry<T> {
         connection_instance: &std::sync::Arc<crate::connection_pool::LockFreeConnection>,
     ) {
         let mut gossip_state = self.gossip_state.lock().await;
-        if let Some(peer_info) = gossip_state.peers.get_mut(&peer_addr)
+        let state = &mut *gossip_state;
+        if let Some(peer_info) = state.peers.get_mut(&peer_addr)
             && peer_info.node_id == Some(node_id)
         {
             let superseded_by_a_different_connection = self
@@ -5443,6 +5669,21 @@ impl<T: 'static> GossipRegistry<T> {
             // sequence reset in `merge_full_sync_from_guarded`) before the
             // tombstone-recovery exemption may fire for this session.
             peer_info.session_restart_confirmed = false;
+            if let Some(new_boot_id) = connection_instance.remote_boot_id {
+                let prev_boot_id = state.peer_last_boot_id.insert(peer_addr, new_boot_id);
+                if prev_boot_id.is_some_and(|prev| prev != new_boot_id) {
+                    peer_info.last_sent_sequence = 0;
+                    peer_info.consecutive_deltas = 0;
+                    let sync_gen = state
+                        .peer_outbound_sync_generation
+                        .entry(peer_addr)
+                        .or_insert(0);
+                    *sync_gen = sync_gen.saturating_add(1);
+                    if let Some(pending) = state.pending_outbound_gossip.get_mut(&peer_addr) {
+                        pending.invalidated = true;
+                    }
+                }
+            }
         }
     }
 
@@ -6031,14 +6272,6 @@ impl<T: 'static> GossipRegistry<T> {
         }
 
         // Check if we already have this peer
-        // Captured only when this is a genuine owner change (below), so the
-        // displaced identity's actors can be released from `known_actors`
-        // and their admission budget freed AFTER the lock is dropped.
-        let mut displaced_owner_actors: Option<(
-            crate::GossipNodeId,
-            HashMap<String, RemoteActorLocation>,
-        )> = None;
-
         if let Some(existing_peer) = gossip_state.peers.get_mut(&peer_addr) {
             let old_node_id = existing_peer.node_id;
             let old_connection_addr = existing_peer.peer_address;
@@ -6106,35 +6339,64 @@ impl<T: 'static> GossipRegistry<T> {
                 existing_peer.last_success = now;
                 existing_peer.last_response_received_ms = now_ms;
 
-                // Release the displaced identity's admission budget for the
-                // actors it had routed through this address, and free the
-                // side table itself, BEFORE dropping the old actor names.
+                // Purge displaced owner's boot id and fence any in-flight
+                // outbound gossip task targeted at `peer_addr`.
+                gossip_state.peer_last_boot_id.remove(&peer_addr);
+                gossip_state.reset_peer_outbound_sync(peer_addr);
+
+                // Remove only actors still belonging to the displaced identity at
+                // this address, and only release admission for actors actually
+                // removed (or absent from `known_actors` while still charged to
+                // the displaced peer) so a relocated actor's admission under its
+                // new owner is preserved.
                 let old_actors = gossip_state.peer_to_actors.remove(&peer_addr);
+                let mut displaced_removed_any = false;
+                let mut displaced_pubsub_changed = false;
                 if let Some(actor_names) = &old_actors {
+                    let old_peer_id = old_node_id.map(|id| id.to_peer_id());
                     for actor_name in actor_names {
-                        gossip_state.release_actor_admission(actor_name);
-                    }
-                }
-                if let Some(old_node_id) = old_node_id {
-                    let mut exact_locations = HashMap::new();
-                    for actor_name in old_actors.iter().flatten() {
-                        if let Some(location) = self
-                            .actor_state
-                            .known_actors
-                            .read_sync(actor_name.as_str(), |_, location| location.clone())
-                            && (location.node_id == old_node_id
-                                || location.peer_id.to_node_id() == old_node_id)
-                            && location.address.parse::<SocketAddr>().ok().is_some_and(
-                                |location_addr| {
-                                    location_addr == peer_addr
-                                        || Some(location_addr) == old_connection_addr
-                                },
-                            )
+                        let removed = if let Some(old_node_id) = old_node_id {
+                            self.actor_state
+                                .known_actors
+                                .remove_if_sync(actor_name.as_str(), |location| {
+                                    (location.node_id == old_node_id
+                                        || location.peer_id.to_node_id() == old_node_id)
+                                        && location
+                                            .address
+                                            .parse::<SocketAddr>()
+                                            .ok()
+                                            .is_some_and(|location_addr| {
+                                                location_addr == peer_addr
+                                                    || Some(location_addr) == old_connection_addr
+                                            })
+                                })
+                                .is_some()
+                        } else {
+                            false
+                        };
+                        if removed {
+                            displaced_removed_any = true;
+                            displaced_pubsub_changed |=
+                                crate::pubsub::is_interest_actor_name(actor_name);
+                        }
+                        let admitted_by_displaced = old_peer_id.as_ref().is_none_or(|old_peer| {
+                            gossip_state.actor_admission_peer_by_name.get(actor_name)
+                                == Some(old_peer)
+                        });
+                        if removed
+                            || (admitted_by_displaced
+                                && !self
+                                    .actor_state
+                                    .known_actors
+                                    .contains_sync(actor_name.as_str()))
                         {
-                            exact_locations.insert(actor_name.clone(), location);
+                            gossip_state.release_actor_admission(actor_name);
                         }
                     }
-                    displaced_owner_actors = Some((old_node_id, exact_locations));
+                }
+                if displaced_removed_any {
+                    self.actor_state
+                        .mark_routing_changed_with_pubsub(displaced_pubsub_changed);
                 }
                 debug!(
                     peer = %peer_addr,
@@ -6257,22 +6519,6 @@ impl<T: 'static> GossipRegistry<T> {
             pool.reindex_connection_addr(&peer_id, peer_addr);
         }
         drop(gossip_state);
-
-        if let Some((_old_node_id, actor_locations)) = displaced_owner_actors {
-            // The displaced identity's admission budget was already
-            // released above; now drop its entries from `known_actors` too,
-            // so routing (`lookup_actor`) stops returning the squatter's
-            // actors once its address has been taken over by the genuine
-            // owner. Each removal atomically compares the exact location
-            // captured while the displacement guard was held; a concurrent
-            // refresh or transfer of the same actor name therefore survives.
-            for (actor_name, displaced_location) in &actor_locations {
-                let _ = self
-                    .actor_state
-                    .known_actors
-                    .remove_if_sync(actor_name.as_str(), |current| current == displaced_location);
-            }
-        }
 
         (
             AddrClaimOutcome::Accepted,
@@ -7437,6 +7683,19 @@ impl<T: 'static> GossipRegistry<T> {
                 if let Some(actors) = gossip_state.peer_to_actors.remove(&peer_addr) {
                     gossip_state.peer_to_actors.insert(new_addr, actors);
                 }
+                // Drop old-address pending outbound task; carry boot id and sync generation.
+                gossip_state.pending_outbound_gossip.remove(&peer_addr);
+                if let Some(boot_id) = gossip_state.peer_last_boot_id.remove(&peer_addr) {
+                    gossip_state.peer_last_boot_id.insert(new_addr, boot_id);
+                }
+                if let Some(sync_gen) = gossip_state
+                    .peer_outbound_sync_generation
+                    .remove(&peer_addr)
+                {
+                    gossip_state
+                        .peer_outbound_sync_generation
+                        .insert(new_addr, sync_gen);
+                }
 
                 // Also update known_peers to avoid stale addresses being re-gossiped
                 gossip_state.known_peers.pop(&peer_addr);
@@ -7979,19 +8238,64 @@ impl<T: 'static> GossipRegistry<T> {
         // Increment vector clock before insertion for atomicity of "this write".
         // Fit/charge checks run after this so a merged tombstone clock is part
         // of the encoded record and the compact admission occupancy.
+        let base_location = location.clone();
         let previous_tombstone = self
             .actor_state
             .removed_actors
             .read_sync(name.as_str(), |_, tombstone| tombstone.clone());
+        let mut bounded_self_cap = self.local_clock_floor.load(Ordering::Acquire);
+        let tombstone_self_clock = previous_tombstone
+            .as_ref()
+            .map(|t| t.vector_clock.get(&self_node_id))
+            .unwrap_or(0);
         if let Some(tombstone) = previous_tombstone.as_ref() {
-            location.vector_clock.merge(&tombstone.vector_clock);
+            self.observe_remote_self_clock(tombstone_self_clock);
+            bounded_self_cap = self.local_clock_floor.load(Ordering::Acquire);
+            location.vector_clock.merge_bounded(
+                &tombstone.vector_clock,
+                self_node_id,
+                bounded_self_cap,
+                MAX_SAFE_VECTOR_CLOCK_VALUE,
+            );
         }
-        location.vector_clock.increment(location.node_id);
+        let next_local_self_clock = if location.node_id == self_node_id {
+            let next_clock = self.next_local_clock(location.vector_clock.get(&self_node_id));
+            location.vector_clock.advance_to(self_node_id, next_clock);
+            Some(next_clock)
+        } else {
+            location.vector_clock.increment(location.node_id);
+            None
+        };
 
-        // A single record must fit one gossip frame. The aggregate compact
-        // FullSync budget is charged below under `gossip_state` so concurrent
-        // registers cannot each observe a fitting snapshot and both commit.
-        self.ensure_solo_change_fits(&name, &location)?;
+        let build_fallback_location = || {
+            let fallback = base_location.clone();
+            if let Some(next_clock) = next_local_self_clock {
+                let capped_tombstone_self = tombstone_self_clock.min(bounded_self_cap);
+                let target_clock = next_clock.max(capped_tombstone_self.saturating_add(1));
+                fallback
+                    .vector_clock
+                    .advance_to(self_node_id, target_clock);
+            } else {
+                fallback.vector_clock.increment(fallback.node_id);
+            }
+            fallback
+        };
+
+        // A single record must fit one gossip frame. If merging foreign
+        // tombstone keys bloated the vector clock past the solo-frame limit,
+        // fall back to advancing only our own component (mirroring
+        // `reassert_local_actor_against_clock`).
+        let mut used_tombstone_fallback = false;
+        if let Err(err) = self.ensure_solo_change_fits(&name, &location) {
+            if previous_tombstone.is_some() {
+                let fallback = build_fallback_location();
+                self.ensure_solo_change_fits(&name, &fallback)?;
+                location = fallback;
+                used_tombstone_fallback = true;
+            } else {
+                return Err(err);
+            }
+        }
 
         // Charge compact admission, insert, and enqueue the gossip change in
         // one critical section. The previous check-then-insert window let two
@@ -8012,7 +8316,18 @@ impl<T: 'static> GossipRegistry<T> {
                 &location,
                 self.config.max_message_size,
             ) {
-                return Err(err);
+                if previous_tombstone.is_some() && !used_tombstone_fallback {
+                    let fallback = build_fallback_location();
+                    self.ensure_solo_change_fits(&name, &fallback)?;
+                    gossip_state.try_charge_compact_snapshot(
+                        &name,
+                        &fallback,
+                        self.config.max_message_size,
+                    )?;
+                    location = fallback;
+                } else {
+                    return Err(err);
+                }
             }
 
             if self
@@ -8099,54 +8414,51 @@ impl<T: 'static> GossipRegistry<T> {
             return Err(GossipError::Shutdown);
         }
 
-        // Remove from actor state
-        let removed = self
-            .actor_state
-            .local_actors
-            .remove_sync(name)
-            .map(|(_, v)| v);
-        if removed.is_some() {
-            self.actor_state.mark_routing_changed_for_actor(name);
-        }
-
-        // If we learned our own actor via gossip (e.g., peers reflecting state back),
-        // clear the known_actors entry too so re-register behaves as expected.
         let self_node_id = self.peer_id.to_node_id();
-        if let Some(loc) = self
-            .actor_state
-            .known_actors
-            .read_sync(name, |_, location| location.clone())
-        {
-            if loc.node_id == self_node_id {
-                if self.actor_state.known_actors.remove_sync(name).is_some() {
-                    self.actor_state.mark_routing_changed_for_actor(name);
-                    let mut gossip_state = self.gossip_state.lock().await;
-                    gossip_state.release_actor_admission(name);
+        let (removed, should_trigger_immediate) = {
+            let mut gossip_state = self.gossip_state.lock().await;
+
+            // Re-check shutdown under the lock — see register_actor_with_priority.
+            if self.shutdown.load(Ordering::Acquire) {
+                return Err(GossipError::Shutdown);
+            }
+
+            // Remove from actor state atomically under `gossip_state` so this
+            // cannot race with a concurrent `register_actor_with_priority`.
+            let removed = self
+                .actor_state
+                .local_actors
+                .remove_sync(name)
+                .map(|(_, v)| v);
+            if removed.is_some() {
+                self.actor_state.mark_routing_changed_for_actor(name);
+            }
+
+            // If we learned our own actor via gossip (e.g., peers reflecting state back),
+            // clear the known_actors entry too so re-register behaves as expected.
+            if let Some(loc) = self
+                .actor_state
+                .known_actors
+                .read_sync(name, |_, location| location.clone())
+            {
+                if loc.node_id == self_node_id {
+                    if self.actor_state.known_actors.remove_sync(name).is_some() {
+                        self.actor_state.mark_routing_changed_for_actor(name);
+                        gossip_state.release_actor_admission(name);
+                    }
                 }
             }
-        }
 
-        if let Some(ref location) = removed {
-            info!(actor_name = %name, "unregistered local actor");
+            let should_trigger_immediate = if let Some(ref location) = removed {
+                info!(actor_name = %name, "unregistered local actor");
 
-            // Track this change for delta gossip - use the priority from the removed actor
-            let should_trigger_immediate = {
-                let mut gossip_state = self.gossip_state.lock().await;
-
-                // Re-check shutdown under the lock — see register_actor_with_priority.
-                if self.shutdown.load(Ordering::Acquire) {
-                    let _ = self
-                        .actor_state
-                        .local_actors
-                        .upsert_sync(name.to_string(), location.clone());
-                    self.actor_state.mark_routing_changed_for_actor(name);
-                    return Err(GossipError::Shutdown);
-                }
                 gossip_state.release_compact_snapshot(name);
+                gossip_state.last_self_heal_at.remove(name);
 
                 // Create a new vector clock for the removal with proper causality
                 let removal_clock = location.vector_clock.clone();
-                removal_clock.increment(self.peer_id.to_node_id());
+                let next_clock = self.next_local_clock(removal_clock.get(&self_node_id));
+                removal_clock.advance_to(self_node_id, next_clock);
                 // This node is explicitly unregistering its OWN actor -- a
                 // deliberate decision, never to be silently undone by a
                 // later restart-looking session (see `TombstoneKind`).
@@ -8154,14 +8466,14 @@ impl<T: 'static> GossipRegistry<T> {
                     name.to_string(),
                     RemovedActorTombstone::new_explicit_unregister_by_owner(
                         removal_clock.clone(),
-                        self.peer_id.to_node_id(),
+                        self_node_id,
                     ),
                 );
 
                 let change = RegistryChange::ActorRemoved {
                     name: name.to_string(),
                     vector_clock: removal_clock,
-                    removing_node_id: self.peer_id.to_node_id(),
+                    removing_node_id: self_node_id,
                     priority: location.priority,
                 };
 
@@ -8175,13 +8487,17 @@ impl<T: 'static> GossipRegistry<T> {
                     gossip_state.pending_changes.push(change);
                     false
                 }
+            } else {
+                false
             };
 
-            // Trigger immediate gossip if this was an urgent change
-            if should_trigger_immediate {
-                if let Err(err) = self.trigger_immediate_gossip().await {
-                    warn!(error = %err, "failed to trigger immediate gossip for actor removal");
-                }
+            (removed, should_trigger_immediate)
+        };
+
+        // Trigger immediate gossip if this was an urgent change
+        if should_trigger_immediate {
+            if let Err(err) = self.trigger_immediate_gossip().await {
+                warn!(error = %err, "failed to trigger immediate gossip for actor removal");
             }
         }
         Ok(removed)
@@ -8411,6 +8727,7 @@ impl<T: 'static> GossipRegistry<T> {
         let mut applied_count = 0usize;
         let mut peer_actor_names_changed = std::collections::HashSet::new();
         let mut applied_immediate: Vec<String> = Vec::new();
+        let mut should_trigger_immediate_self_heal = false;
         if let Some((session_peer_addr, _)) = session_guard {
             crate::lifecycle::record_transport_event(
                 crate::lifecycle::TransportLifecycleEvent::DeltaApplyPendingMutation {
@@ -8452,6 +8769,7 @@ impl<T: 'static> GossipRegistry<T> {
                         .get(&session_peer_addr)
                         .is_some_and(|peer_info| peer_info.session_restart_confirmed)
                 });
+            let current_session_epoch = session_guard.map(|(_, epoch)| epoch);
 
             let mut log_adds = Vec::new();
             let mut sender_actors = bookkeeping_addr
@@ -8466,6 +8784,17 @@ impl<T: 'static> GossipRegistry<T> {
                         mut location,
                         priority,
                     } => {
+                        if location.peer_id == self.peer_id {
+                            if self.reassert_local_actor_against_clock(
+                                &mut gossip_state,
+                                name.as_str(),
+                                &location.vector_clock,
+                                SelfHealKind::ReflectedActor,
+                            ) {
+                                should_trigger_immediate_self_heal = true;
+                            }
+                            continue;
+                        }
                         // This is the wire path used by
                         // `RegistrationPriority::Immediate` (e.g. routed-pubsub
                         // interest registration, `pubsub.rs::note_interest`).
@@ -8505,6 +8834,7 @@ impl<T: 'static> GossipRegistry<T> {
                             &location,
                             &sender_peer_id,
                             owner_restart_authenticated,
+                            current_session_epoch,
                         ) else {
                             continue;
                         };
@@ -8552,6 +8882,15 @@ impl<T: 'static> GossipRegistry<T> {
                             .known_actors
                             .upsert_sync(name.clone(), location.clone());
                         gossip_state.record_actor_admission(&sender_peer_id, &name);
+                        if owner_is_sender
+                            && let Some(epoch) = current_session_epoch.filter(|epoch| *epoch != 0)
+                        {
+                            gossip_state
+                                .known_actor_owner_session_epoch
+                                .insert(name.clone(), epoch);
+                        } else {
+                            gossip_state.known_actor_owner_session_epoch.remove(&name);
+                        }
                         sender_actors.insert(name.clone());
                         peer_actor_names_changed.insert(name.clone());
                         applied_count += 1;
@@ -8568,6 +8907,24 @@ impl<T: 'static> GossipRegistry<T> {
                         removing_node_id,
                         priority,
                     } => {
+                        // If a remote peer gossips an ActorRemoved for an actor
+                        // we STILL host locally (e.g. a stale pre-restart
+                        // tombstone after a backward wall-clock step, or an
+                        // observer's false PeerDeath reap), heal our local
+                        // clock above the sanitized removal clock and re-assert
+                        // the live actor so every hop converges on it.
+                        if self.actor_state.local_actors.contains_sync(name.as_str()) {
+                            if self.reassert_local_actor_against_clock(
+                                &mut gossip_state,
+                                name.as_str(),
+                                &vector_clock,
+                                SelfHealKind::Removal,
+                            ) {
+                                should_trigger_immediate_self_heal = true;
+                            }
+                            continue;
+                        }
+
                         // Captured BEFORE `current_actor_removal_plan` (which
                         // may `remove_sync` the entry): the actor's current
                         // owner, if this node still has it in `known_actors`
@@ -8593,6 +8950,9 @@ impl<T: 'static> GossipRegistry<T> {
                         let existing_owner_node_id = existing_tombstone
                             .as_ref()
                             .and_then(|tombstone| tombstone.owner_node_id);
+                        let existing_owner_session_epoch = existing_tombstone
+                            .as_ref()
+                            .and_then(|tombstone| tombstone.owner_session_epoch);
                         // `owner_node_id` is `None` in two very different
                         // situations that must not be conflated: the actor
                         // was never known here at all (no tombstone exists
@@ -8637,6 +8997,38 @@ impl<T: 'static> GossipRegistry<T> {
                                 },
                             },
                         };
+                        let direct_owner_session_epoch = current_session_epoch.filter(|epoch| {
+                            *epoch != 0
+                                && kind == TombstoneKind::ExplicitUnregister
+                                && sender_peer_id.to_node_id() == removing_node_id
+                                && tombstone_owner_node_id == Some(removing_node_id)
+                        });
+                        let known_actor_epoch = gossip_state
+                            .known_actor_owner_session_epoch
+                            .get(&name)
+                            .copied();
+                        let active_owner_session_epoch = if direct_owner_session_epoch.is_none()
+                            && kind == TombstoneKind::ExplicitUnregister
+                            && owner_node_id == Some(removing_node_id)
+                        {
+                            match (
+                                known_actor_epoch,
+                                self.active_session_epoch_for_owner(&gossip_state, removing_node_id),
+                            ) {
+                                (Some(known_epoch), Some(active_epoch))
+                                    if known_epoch == active_epoch =>
+                                {
+                                    Some(active_epoch)
+                                }
+                                (Some(prior_epoch), _) => Some(prior_epoch),
+                                (None, _) => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let recorded_owner_session_epoch = direct_owner_session_epoch
+                            .or(active_owner_session_epoch)
+                            .or(existing_owner_session_epoch);
 
                         let Some((removal_clock, tombstone_only)) = self
                             .current_actor_removal_plan(
@@ -8645,6 +9037,23 @@ impl<T: 'static> GossipRegistry<T> {
                                 &removing_node_id,
                             )
                         else {
+                            // If a relayed removal already recorded this exact
+                            // ExplicitUnregister tombstone without a session
+                            // epoch, backfill the epoch when the owner's direct
+                            // equal-clock ActorRemoved arrives.
+                            if let (Some(epoch), Some(mut existing)) =
+                                (direct_owner_session_epoch, existing_tombstone)
+                                && existing.owner_session_epoch.is_none()
+                                && existing.kind == TombstoneKind::ExplicitUnregister
+                                && vector_clock.compare(&existing.vector_clock)
+                                    == crate::ClockOrdering::Equal
+                            {
+                                existing.owner_session_epoch = Some(epoch);
+                                let _ = self
+                                    .actor_state
+                                    .removed_actors
+                                    .upsert_sync(name, existing);
+                            }
                             continue;
                         };
 
@@ -8655,12 +9064,14 @@ impl<T: 'static> GossipRegistry<T> {
                             priority,
                         };
                         if tombstone_only {
+                            gossip_state.known_actor_owner_session_epoch.remove(&name);
                             let _ = self.actor_state.removed_actors.upsert_sync(
                                 name.clone(),
-                                RemovedActorTombstone::with_kind_and_owner(
+                                RemovedActorTombstone::with_kind_owner_and_epoch(
                                     removal_clock,
                                     kind,
                                     tombstone_owner_node_id,
+                                    recorded_owner_session_epoch,
                                 ),
                             );
                             gossip_state
@@ -8680,10 +9091,11 @@ impl<T: 'static> GossipRegistry<T> {
                             applied_count += 1;
                             let _ = self.actor_state.removed_actors.upsert_sync(
                                 name,
-                                RemovedActorTombstone::with_kind_and_owner(
+                                RemovedActorTombstone::with_kind_owner_and_epoch(
                                     removal_clock,
                                     kind,
                                     tombstone_owner_node_id,
+                                    recorded_owner_session_epoch,
                                 ),
                             );
                             gossip_state
@@ -8762,6 +9174,12 @@ impl<T: 'static> GossipRegistry<T> {
                 .mark_routing_changed_with_pubsub(pubsub_changed);
         }
 
+        if should_trigger_immediate_self_heal {
+            if let Err(err) = self.trigger_immediate_gossip().await {
+                warn!(error = %err, "failed to trigger immediate gossip for local actor self-heal");
+            }
+        }
+
         debug!(
             sender = %sender_peer_id,
             total_changes,
@@ -8779,14 +9197,14 @@ impl<T: 'static> GossipRegistry<T> {
         // must be delivered (e.g. removals). In that case, we can safely bootstrap them with a delta
         // starting from sequence zero because create_delta_from_state includes the entire registry
         // snapshot when since_sequence == 0.
-        if peer_info.last_sequence == 0 {
+        if peer_info.last_sent_sequence == 0 {
             if gossip_state.gossip_sequence == 0 {
                 return false;
             }
             debug!(
                 peer = %peer_info.address,
                 committed_sequence = gossip_state.gossip_sequence,
-                "peer has no recorded sequence but committed changes exist; using delta bootstrap"
+                "peer has no recorded outbound sequence but committed changes exist; using delta bootstrap"
             );
         }
 
@@ -8800,10 +9218,10 @@ impl<T: 'static> GossipRegistry<T> {
             .count();
         let total_healthy_nodes = healthy_peers + 1;
         if total_healthy_nodes <= self.config.small_cluster_threshold {
-            if gossip_state.gossip_sequence <= peer_info.last_sequence {
+            if gossip_state.gossip_sequence <= peer_info.last_sent_sequence {
                 debug!(
                     total_healthy_nodes,
-                    peer_last_sequence = peer_info.last_sequence,
+                    peer_last_sent_sequence = peer_info.last_sent_sequence,
                     current_sequence = gossip_state.gossip_sequence,
                     "using full sync for small cluster with no new changes"
                 );
@@ -8812,7 +9230,7 @@ impl<T: 'static> GossipRegistry<T> {
 
             debug!(
                 total_healthy_nodes,
-                peer_last_sequence = peer_info.last_sequence,
+                peer_last_sent_sequence = peer_info.last_sent_sequence,
                 current_sequence = gossip_state.gossip_sequence,
                 "small cluster override: pending changes exist, allowing delta"
             );
@@ -8824,17 +9242,17 @@ impl<T: 'static> GossipRegistry<T> {
         }
 
         // Check if we have the required delta history.
-        // For peers that have never seen a delta (last_sequence == 0), we can still bootstrap them
-        // because create_delta_from_state includes the full snapshot when since_sequence == 0.
+        // For peers that have never seen a delta (last_sent_sequence == 0), we can still bootstrap
+        // them because create_delta_from_state includes the full snapshot when since_sequence == 0.
         let oldest_available = gossip_state
             .delta_history
             .front()
             .map(|d| d.sequence)
             .unwrap_or(gossip_state.gossip_sequence);
 
-        if peer_info.last_sequence > 0 && peer_info.last_sequence < oldest_available {
+        if peer_info.last_sent_sequence > 0 && peer_info.last_sent_sequence < oldest_available {
             debug!(
-                peer_last_sequence = peer_info.last_sequence,
+                peer_last_sent_sequence = peer_info.last_sent_sequence,
                 oldest_available,
                 "peer is too far behind for available delta history; using full sync"
             );
@@ -8860,8 +9278,8 @@ impl<T: 'static> GossipRegistry<T> {
 
     /// Whether a delta/full-sync message for this peer must read the local and
     /// known actor snapshots.
-    fn gossip_message_needs_actor_maps(use_delta: bool, peer_last_sequence: u64) -> bool {
-        !use_delta || peer_last_sequence == 0
+    fn gossip_message_needs_actor_maps(use_delta: bool, peer_last_sent_sequence: u64) -> bool {
+        !use_delta || peer_last_sent_sequence == 0
     }
 
     /// Create a delta containing changes since the specified sequence
@@ -9534,12 +9952,311 @@ impl<T: 'static> GossipRegistry<T> {
         (local, known)
     }
 
+    /// Wall-clock-anchored ceiling for self-clock healing so repeated untrusted
+    /// observations can never walk `local_clock_floor` unboundedly into the
+    /// future.
+    #[inline]
+    fn self_clock_wall_cap() -> u64 {
+        crate::current_timestamp_nanos()
+            .saturating_add(MAX_SELF_CLOCK_HEAL_JUMP_NS)
+            .min(MAX_SAFE_VECTOR_CLOCK_VALUE)
+    }
+
+    /// Monotonically allocate the next vector-clock value for this registry's
+    /// own `GossipNodeId`, seeded from wall-clock nanoseconds so a cleanly
+    /// restarted process reusing the same `PeerId` naturally dominates its
+    /// pre-restart tombstones across all hops.
+    fn next_local_clock(&self, existing_min: u64) -> u64 {
+        let safe_existing_min = if existing_min > MAX_SAFE_VECTOR_CLOCK_VALUE {
+            0
+        } else {
+            existing_min
+        };
+        let now_ns = crate::current_timestamp_nanos();
+        let mut prev = self.local_clock_floor.load(Ordering::Acquire);
+        loop {
+            let next = prev.max(safe_existing_min).saturating_add(1).max(now_ns);
+            match self.local_clock_floor.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    /// Boundedly advance `local_clock_floor` when observing a higher counter
+    /// for our own `GossipNodeId` in inbound gossip (e.g. after a backward
+    /// wall-clock step across restart), anchored to wall clock so repeated
+    /// untrusted frames can neither saturate `u64::MAX` nor walk monotonically
+    /// past `now + MAX_SELF_CLOCK_HEAL_JUMP_NS`.
+    fn observe_remote_self_clock(&self, observed_self_clock: u64) {
+        if observed_self_clock == 0 || observed_self_clock > MAX_SAFE_VECTOR_CLOCK_VALUE {
+            return;
+        }
+        let wall_cap = Self::self_clock_wall_cap();
+        let bounded_target = observed_self_clock.min(wall_cap);
+        let mut prev = self.local_clock_floor.load(Ordering::Acquire);
+        loop {
+            if bounded_target <= prev {
+                return;
+            }
+            match self.local_clock_floor.compare_exchange_weak(
+                prev,
+                bounded_target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    /// Re-assert a live local actor if an incoming remote clock (`ActorRemoved`
+    /// or reflected `ActorAdded`/FullSync entry) is not strictly dominated by
+    /// the local actor's current vector clock.
+    ///
+    /// Operates against a sanitized/bounded copy of `incoming_clock` (ignoring
+    /// saturated entries `> MAX_SAFE_VECTOR_CLOCK_VALUE` and capping our own
+    /// node component at `self_clock_wall_cap()`), validates frame-size bounds
+    /// (`ensure_solo_change_fits`), and deduplicates queued `ActorAdded`
+    /// updates so repeated/malicious frames cannot amplify into gossip storms.
+    ///
+    /// Returns `true` when the caller should invoke `trigger_immediate_gossip()`
+    /// after releasing the `gossip_state` lock.
+    fn reassert_local_actor_against_clock(
+        &self,
+        gossip_state: &mut GossipState,
+        name: &str,
+        incoming_clock: &crate::VectorClock,
+        kind: SelfHealKind,
+    ) -> bool {
+        let self_node_id = self.peer_id.to_node_id();
+        self.observe_remote_self_clock(incoming_clock.get(&self_node_id));
+
+        let Some(local_loc) = self
+            .actor_state
+            .local_actors
+            .read_sync(name, |_, loc| loc.clone())
+        else {
+            return false;
+        };
+
+        let wall_cap = Self::self_clock_wall_cap();
+        let sanitized_incoming = crate::VectorClock::new();
+        sanitized_incoming.merge_bounded(
+            incoming_clock,
+            self_node_id,
+            wall_cap,
+            MAX_SAFE_VECTOR_CLOCK_VALUE,
+        );
+        if sanitized_incoming.is_effectively_empty() {
+            return false;
+        }
+        let ordering = sanitized_incoming.compare(&local_loc.vector_clock);
+        match kind {
+            SelfHealKind::Removal if matches!(ordering, crate::ClockOrdering::Before) => {
+                return false;
+            }
+            SelfHealKind::ReflectedActor
+                if matches!(
+                    ordering,
+                    crate::ClockOrdering::Before | crate::ClockOrdering::Equal
+                ) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+
+        // If our own actor clock component ALREADY strictly dominates the
+        // sanitized incoming owner component, skip merging untrusted foreign
+        // keys and skip self-only fallback: `owner_recovery_wins_tombstone`
+        // already allows strictly higher owner clocks to clear same-owner
+        // tombstones carrying orthogonal observer components, so pure
+        // foreign-key noise must not bloat compact_admission_bytes or trigger
+        // re-broadcasts.
+        let local_self = local_loc.vector_clock.get(&self_node_id);
+        let incoming_self = sanitized_incoming.get(&self_node_id);
+        if local_self > incoming_self {
+            return false;
+        }
+
+        // Per-actor self-heal cooldown prevents repeated frames (including
+        // rolling `wall_cap` ticks) from causing a per-packet broadcast storm.
+        let cooldown = self.config.gossip_interval.max(Duration::from_secs(1));
+        let now_instant = Instant::now();
+        if gossip_state
+            .last_self_heal_at
+            .get(name)
+            .is_some_and(|last| now_instant.saturating_duration_since(*last) < cooldown)
+        {
+            return false;
+        }
+
+        let projected_compact_fits = |candidate: &RemoteActorLocation, state: &GossipState| {
+            let new_charge = GossipState::compact_record_charge(name, candidate);
+            let old_charge = state.compact_charge_by_name.get(name).copied().unwrap_or(0);
+            let projected = state
+                .compact_admission_bytes
+                .saturating_sub(old_charge)
+                .saturating_add(new_charge);
+            crate::framing::reject_oversize_for_inline_send(
+                crate::framing::GOSSIP_HEADER_LEN,
+                projected,
+                self.config.max_message_size,
+            )
+            .is_ok()
+        };
+
+        // Prefer merging sanitized foreign components so the re-asserted clock
+        // strictly happens-after `sanitized_incoming`. If merging foreign
+        // entries would exceed either the solo frame size or the aggregate
+        // compact admission budget, fall back to advancing only our own node
+        // component.
+        let mut reasserted = local_loc.clone();
+        reasserted.vector_clock.merge(&sanitized_incoming);
+        let next_clock = self.next_local_clock(reasserted.vector_clock.get(&self_node_id));
+        reasserted.vector_clock.advance_to(self_node_id, next_clock);
+
+        if self.ensure_solo_change_fits(name, &reasserted).is_err()
+            || !projected_compact_fits(&reasserted, gossip_state)
+        {
+            let fallback = local_loc.clone();
+            let min_self = local_self.max(incoming_self);
+            let fallback_next = self.next_local_clock(min_self);
+            fallback
+                .vector_clock
+                .advance_to(self_node_id, fallback_next);
+            if self.ensure_solo_change_fits(name, &fallback).is_err()
+                || !projected_compact_fits(&fallback, gossip_state)
+            {
+                return false;
+            }
+            reasserted = fallback;
+        }
+
+        if gossip_state
+            .try_charge_compact_snapshot(name, &reasserted, self.config.max_message_size)
+            .is_err()
+        {
+            return false;
+        }
+
+        gossip_state
+            .last_self_heal_at
+            .insert(name.to_string(), now_instant);
+
+        let _ = self
+            .actor_state
+            .local_actors
+            .upsert_sync(name.to_string(), reasserted.clone());
+
+        let reassert_change = RegistryChange::ActorAdded {
+            name: name.to_string(),
+            location: reasserted.clone(),
+            priority: reasserted.priority,
+        };
+
+        // Deduplicate against already-queued ActorAdded entries in urgent and
+        // pending queues separately so Immediate actors keep both urgent push
+        // and regular-gossip backup without amplifying queue length.
+        let mut updated_urgent = false;
+        for existing in &mut gossip_state.urgent_changes {
+            if let RegistryChange::ActorAdded {
+                name: queued_name,
+                location: queued_loc,
+                ..
+            } = existing
+                && queued_name == name
+            {
+                *queued_loc = reasserted.clone();
+                updated_urgent = true;
+            }
+        }
+        let mut updated_pending = false;
+        for existing in &mut gossip_state.pending_changes {
+            if let RegistryChange::ActorAdded {
+                name: queued_name,
+                location: queued_loc,
+                ..
+            } = existing
+                && queued_name == name
+            {
+                *queued_loc = reasserted.clone();
+                updated_pending = true;
+            }
+        }
+
+        let should_trigger_immediate = if reasserted.priority.should_trigger_immediate_gossip() {
+            if !updated_urgent {
+                gossip_state.urgent_changes.push(reassert_change.clone());
+            }
+            if !updated_pending {
+                gossip_state
+                    .pending_changes
+                    .push(Self::as_regular_gossip_change(&reassert_change));
+            }
+            true
+        } else {
+            if !updated_pending {
+                gossip_state.pending_changes.push(reassert_change);
+            }
+            false
+        };
+
+        debug!(
+            actor_name = %name,
+            "re-asserted live local actor with bounded dominating vector clock"
+        );
+        should_trigger_immediate
+    }
+
+    /// Highest non-zero `current_session_epoch` among active peer entries in
+    /// `gossip_state.peers` matching `owner_node_id`, preferring entries with a
+    /// live pooled connection. Used to stamp `owner_session_epoch` on relayed
+    /// in-session `ExplicitUnregister` tombstones.
+    fn active_session_epoch_for_owner(
+        &self,
+        gossip_state: &GossipState,
+        owner_node_id: crate::GossipNodeId,
+    ) -> Option<u64> {
+        let mut best_live: Option<u64> = None;
+        let mut best_healthy: Option<u64> = None;
+        for (addr, peer) in &gossip_state.peers {
+            if peer.node_id != Some(owner_node_id) || peer.current_session_epoch == 0 {
+                continue;
+            }
+            if self.addr_has_live_connection(*addr, peer) {
+                best_live = Some(
+                    best_live
+                        .map_or(peer.current_session_epoch, |prev| {
+                            prev.max(peer.current_session_epoch)
+                        }),
+                );
+            } else if peer.failures < self.config.max_peer_failures {
+                best_healthy = Some(
+                    best_healthy
+                        .map_or(peer.current_session_epoch, |prev| {
+                            prev.max(peer.current_session_epoch)
+                        }),
+                );
+            }
+        }
+        best_live.or(best_healthy)
+    }
+
     fn current_actor_upsert_plan(
         &self,
         name: &str,
         location: &RemoteActorLocation,
         sender_peer_id: &PeerId,
         owner_restart_authenticated: bool,
+        current_session_epoch: Option<u64>,
     ) -> Option<(bool, bool)> {
         if location.peer_id == self.peer_id {
             debug!(
@@ -9575,6 +10292,7 @@ impl<T: 'static> GossipRegistry<T> {
                         sender_peer_id,
                         &tombstone,
                         owner_restart_authenticated,
+                        current_session_epoch,
                     ) =>
                 {
                     clear_tombstone = true;
@@ -9883,38 +10601,108 @@ impl<T: 'static> GossipRegistry<T> {
             return;
         }
         let node_id = peer.to_node_id();
-        let mut gossip_state = self.gossip_state.lock().await;
-        // Re-check under the lock, after the await gap.
-        if !self.client_only_peers.is_current(peer, session)
-            || self.connection_pool.has_connection_by_peer_id(peer)
-        {
-            return;
-        }
-        let addrs: Vec<SocketAddr> = gossip_state
-            .peers
-            .iter()
-            .filter(|(addr, info)| {
-                info.node_id == Some(node_id) && !self.registry_owner.pin_is_current(addr, peer)
-            })
-            .map(|(addr, _)| *addr)
-            .collect();
-        for addr in &addrs {
-            gossip_state.peers.remove(addr);
-            gossip_state.known_peers.pop(addr);
-            if let Some(ref mut discovery) = gossip_state.peer_discovery {
-                discovery.on_peer_disconnected(*addr);
+        let (removed_any, pubsub_changed, should_trigger_immediate) = {
+            let mut gossip_state = self.gossip_state.lock().await;
+            // Re-check under the lock, after the await gap.
+            if !self.client_only_peers.is_current(peer, session)
+                || self.connection_pool.has_connection_by_peer_id(peer)
+            {
+                return;
             }
+            let addrs: Vec<SocketAddr> = gossip_state
+                .peers
+                .iter()
+                .filter(|(addr, info)| {
+                    info.node_id == Some(node_id) && !self.registry_owner.pin_is_current(addr, peer)
+                })
+                .map(|(addr, _)| *addr)
+                .collect();
+            let mut removed_any = false;
+            let mut pubsub_changed = false;
+            let mut should_trigger_immediate = false;
+            for addr in &addrs {
+                gossip_state.peers.remove(addr);
+                gossip_state.known_peers.pop(addr);
+                gossip_state.remove_peer_outbound_tracking(addr);
+                if let Some(ref mut discovery) = gossip_state.peer_discovery {
+                    discovery.on_peer_disconnected(*addr);
+                }
+                if let Some(actor_names) = gossip_state.peer_to_actors.remove(addr) {
+                    for actor_name in actor_names {
+                        let removed_location = self
+                            .actor_state
+                            .known_actors
+                            .remove_if_sync(actor_name.as_str(), |current| {
+                                current.peer_id == *peer
+                                    && !self.connection_pool.has_connection_by_peer_id(peer)
+                            })
+                            .map(|(_, loc)| loc);
+                        if let Some(location) = removed_location {
+                            gossip_state.release_actor_admission(&actor_name);
+                            removed_any = true;
+                            pubsub_changed |= crate::pubsub::is_interest_actor_name(&actor_name);
+
+                            let removal_clock = location.vector_clock.clone();
+                            removal_clock.increment(self.peer_id.to_node_id());
+                            let _ = self.actor_state.removed_actors.upsert_sync(
+                                actor_name.clone(),
+                                RemovedActorTombstone::new_with_owner(
+                                    removal_clock.clone(),
+                                    location.node_id,
+                                ),
+                            );
+
+                            let change = RegistryChange::ActorRemoved {
+                                name: actor_name,
+                                vector_clock: removal_clock,
+                                removing_node_id: self.peer_id.to_node_id(),
+                                priority: location.priority,
+                            };
+                            if location.priority.should_trigger_immediate_gossip() {
+                                gossip_state.urgent_changes.push(change.clone());
+                                gossip_state
+                                    .pending_changes
+                                    .push(Self::as_regular_gossip_change(&change));
+                                should_trigger_immediate = true;
+                            } else {
+                                gossip_state.pending_changes.push(change);
+                            }
+                        } else if gossip_state.actor_admission_peer_by_name.get(&actor_name)
+                            == Some(peer)
+                            && !self
+                                .actor_state
+                                .known_actors
+                                .contains_sync(actor_name.as_str())
+                        {
+                            gossip_state.release_actor_admission(&actor_name);
+                        }
+                    }
+                }
+            }
+            let stale_known: Vec<SocketAddr> = gossip_state
+                .known_peers
+                .iter()
+                .filter(|(addr, info)| {
+                    info.node_id == Some(node_id) && !self.registry_owner.pin_is_current(addr, peer)
+                })
+                .map(|(addr, _)| *addr)
+                .collect();
+            for addr in stale_known {
+                gossip_state.known_peers.pop(&addr);
+            }
+            (removed_any, pubsub_changed, should_trigger_immediate)
+        };
+        if removed_any {
+            self.actor_state
+                .mark_routing_changed_with_pubsub(pubsub_changed);
         }
-        let stale_known: Vec<SocketAddr> = gossip_state
-            .known_peers
-            .iter()
-            .filter(|(addr, info)| {
-                info.node_id == Some(node_id) && !self.registry_owner.pin_is_current(addr, peer)
-            })
-            .map(|(addr, _)| *addr)
-            .collect();
-        for addr in stale_known {
-            gossip_state.known_peers.pop(&addr);
+        if should_trigger_immediate {
+            if let Err(err) = self.trigger_immediate_gossip().await {
+                warn!(
+                    error = %err,
+                    "failed to trigger immediate gossip for client-only session actor removal"
+                );
+            }
         }
     }
 
@@ -10189,12 +10977,12 @@ impl<T: 'static> GossipRegistry<T> {
 
                 let use_delta = self.should_use_delta_state(&gossip_state, &peer_info);
 
-                if Self::gossip_message_needs_actor_maps(use_delta, peer_info.last_sequence) {
+                if Self::gossip_message_needs_actor_maps(use_delta, peer_info.last_sent_sequence) {
                     actor_maps.get_or_insert_with(|| self.snapshot_actor_maps());
                 }
 
                 let message = if use_delta {
-                    if let Some(message) = delta_messages.get(&peer_info.last_sequence) {
+                    if let Some(message) = delta_messages.get(&peer_info.last_sent_sequence) {
                         message.clone()
                     } else {
                         match self
@@ -10202,7 +10990,7 @@ impl<T: 'static> GossipRegistry<T> {
                                 &gossip_state,
                                 actor_maps.as_ref().map_or(&empty_actors, |maps| &maps.0),
                                 actor_maps.as_ref().map_or(&empty_actors, |maps| &maps.1),
-                                peer_info.last_sequence,
+                                peer_info.last_sent_sequence,
                             )
                             .await
                         {
@@ -10211,7 +10999,7 @@ impl<T: 'static> GossipRegistry<T> {
                                     delta,
                                     extensions: None,
                                 };
-                                delta_messages.insert(peer_info.last_sequence, message.clone());
+                                delta_messages.insert(peer_info.last_sent_sequence, message.clone());
                                 message
                             }
                             Err(err) => {
@@ -10258,25 +11046,42 @@ impl<T: 'static> GossipRegistry<T> {
                         .clone()
                 };
 
-                match &message {
+                let outbound_kind = match &message {
                     RegistryMessage::DeltaGossip { .. } => {
                         debug!(
                             peer = %peer_addr,
                             current_sequence,
-                            peer_last_sequence = peer_info.last_sequence,
+                            peer_last_sent_sequence = peer_info.last_sent_sequence,
                             "📤 sending delta gossip"
                         );
+                        OutboundGossipKind::Delta
                     }
                     RegistryMessage::FullSync { .. } => {
                         debug!(
                             peer = %peer_addr,
                             current_sequence,
-                            peer_last_sequence = peer_info.last_sequence,
+                            peer_last_sent_sequence = peer_info.last_sent_sequence,
                             "📤 sending full sync"
                         );
+                        OutboundGossipKind::FullSync
                     }
-                    _ => {}
-                }
+                    _ => OutboundGossipKind::FullSync,
+                };
+                let outbound_sync_generation = gossip_state
+                    .peer_outbound_sync_generation
+                    .get(&peer_addr)
+                    .copied()
+                    .unwrap_or(0);
+                gossip_state.pending_outbound_gossip.insert(
+                    peer_addr,
+                    PendingOutboundGossip {
+                        sequence: current_sequence,
+                        session_epoch: peer_info.current_session_epoch,
+                        outbound_sync_generation,
+                        kind: outbound_kind,
+                        invalidated: false,
+                    },
+                );
 
                 tasks.push(GossipTask {
                     peer_addr,
@@ -10307,9 +11112,37 @@ impl<T: 'static> GossipRegistry<T> {
                 Ok(response_opt) => {
                     {
                         let mut gossip_state = self.gossip_state.lock().await;
+                        let pending_outbound = gossip_state
+                            .pending_outbound_gossip
+                            .get(&result.peer_addr)
+                            .copied()
+                            .filter(|pending| pending.sequence == result.sent_sequence)
+                            .inspect(|_| {
+                                gossip_state.pending_outbound_gossip.remove(&result.peer_addr);
+                            });
+                        let current_sync_gen = gossip_state
+                            .peer_outbound_sync_generation
+                            .get(&result.peer_addr)
+                            .copied()
+                            .unwrap_or(0);
                         if let Some(peer_info) = gossip_state.peers.get_mut(&result.peer_addr) {
                             peer_info.last_attempt = current_time;
-                            peer_info.last_sent_sequence = result.sent_sequence;
+                            if let Some(pending) = pending_outbound
+                                && !pending.invalidated
+                                && pending.session_epoch == peer_info.current_session_epoch
+                                && pending.outbound_sync_generation == current_sync_gen
+                            {
+                                peer_info.last_sent_sequence = result.sent_sequence;
+                                match pending.kind {
+                                    OutboundGossipKind::Delta => {
+                                        peer_info.consecutive_deltas =
+                                            peer_info.consecutive_deltas.saturating_add(1);
+                                    }
+                                    OutboundGossipKind::FullSync => {
+                                        peer_info.consecutive_deltas = 0;
+                                    }
+                                }
+                            }
 
                             // A successful fire-and-forget gossip write is transport
                             // progress, but it is not a liveness-probe response. The
@@ -10358,6 +11191,13 @@ impl<T: 'static> GossipRegistry<T> {
                           "failed to gossip to peer");
                     {
                         let mut gossip_state = self.gossip_state.lock().await;
+                        if gossip_state
+                            .pending_outbound_gossip
+                            .get(&result.peer_addr)
+                            .is_some_and(|pending| pending.sequence == result.sent_sequence)
+                        {
+                            gossip_state.pending_outbound_gossip.remove(&result.peer_addr);
+                        }
                         if let Some(peer_info) = gossip_state.peers.get_mut(&result.peer_addr) {
                             // Hard socket termination (BrokenPipe, ConnectionReset,
                             // ConnectionAborted, NotConnected, RefusedConnection) is
@@ -10477,7 +11317,6 @@ impl<T: 'static> GossipRegistry<T> {
                     // per-peer high-water mark; mirror the
                     // `merge_full_sync` behavior.
                     peer_info.last_sequence = peer_info.last_sequence.max(delta_sequence);
-                    peer_info.consecutive_deltas += 1;
                     // Preserve the response high-water mark as direct inbound
                     // evidence for diagnostics/address ownership. SWIM, not
                     // registry gossip, owns the peer-liveness verdict.
@@ -10560,7 +11399,6 @@ impl<T: 'static> GossipRegistry<T> {
                 let now = crate::current_timestamp_millis();
                 let mut gossip_state = self.gossip_state.lock().await;
                 if let Some(peer_info) = gossip_state.peers.get_mut(&sender_socket_addr) {
-                    peer_info.consecutive_deltas = 0;
                     // `last_sequence` is NOT touched here: `merge_full_sync_from`
                     // above already owns it atomically, including the
                     // session-scoped restart-reset semantics. A second,
@@ -10881,7 +11719,8 @@ impl<T: 'static> GossipRegistry<T> {
                 );
                 return false;
             }
-            if let Some(peer_info) = gossip_state.peers.get_mut(&sender_addr) {
+            let mut clear_pending_outbound = false;
+            let epoch = if let Some(peer_info) = gossip_state.peers.get_mut(&sender_addr) {
                 // Once a session has been armed for this peer, only the
                 // connection that armed it is treated as authoritative for
                 // *any* sequence update, not merely for the lower-sequence
@@ -10957,6 +11796,9 @@ impl<T: 'static> GossipRegistry<T> {
                     // any other connection's traffic (see above).
                     peer_info.accept_lower_sequence_from = None;
                     peer_info.last_sequence = sequence;
+                    peer_info.last_sent_sequence = 0;
+                    peer_info.consecutive_deltas = 0;
+                    clear_pending_outbound = true;
                     // Durable restart evidence for the rest of this session:
                     // a genuine sequence reset was just observed on this
                     // exact, currently-authenticated session.
@@ -10978,7 +11820,11 @@ impl<T: 'static> GossipRegistry<T> {
                 Some(peer_info.current_session_epoch)
             } else {
                 None
+            };
+            if clear_pending_outbound {
+                gossip_state.reset_peer_outbound_sync(sender_addr);
             }
+            epoch
         };
 
         let mut new_actors = 0;
@@ -10993,8 +11839,14 @@ impl<T: 'static> GossipRegistry<T> {
         // critical section below so stale pre-lock snapshots cannot
         // overwrite newer gossip.
         // Process remote local actors
+        let self_node_id = self.peer_id.to_node_id();
+        let mut self_clocks_to_reassert: Vec<(String, crate::VectorClock)> = Vec::new();
         for (name, location) in remote_local {
             if location.peer_id == self.peer_id {
+                self.observe_remote_self_clock(location.vector_clock.get(&self_node_id));
+                if self.actor_state.local_actors.contains_sync(name.as_str()) {
+                    self_clocks_to_reassert.push((name.clone(), location.vector_clock.clone()));
+                }
                 debug!(
                     actor_name = %name,
                     "skipping full-sync actor update - change references this node as the host"
@@ -11035,6 +11887,10 @@ impl<T: 'static> GossipRegistry<T> {
         // Process remote known actors
         for (name, location) in remote_known {
             if location.peer_id == self.peer_id {
+                self.observe_remote_self_clock(location.vector_clock.get(&self_node_id));
+                if self.actor_state.local_actors.contains_sync(name.as_str()) {
+                    self_clocks_to_reassert.push((name.clone(), location.vector_clock.clone()));
+                }
                 debug!(
                     actor_name = %name,
                     "skipping full-sync known actor update - change references this node as the host"
@@ -11071,6 +11927,7 @@ impl<T: 'static> GossipRegistry<T> {
         // `test_apply_delta_and_cleanup_dead_peers_preserve_invariant`.
         let mut routes_to_configure: Vec<(String, crate::PeerId, SocketAddr)> = Vec::new();
         let mut pubsub_actors_changed = false;
+        let mut should_trigger_immediate_self_heal = false;
         crate::lifecycle::record_transport_event(
             crate::lifecycle::TransportLifecycleEvent::FullSyncApplyPendingMutation {
                 peer: sender_peer_id.clone(),
@@ -11143,6 +12000,7 @@ impl<T: 'static> GossipRegistry<T> {
                     location,
                     &sender_peer_id,
                     owner_restart_authenticated,
+                    captured_epoch,
                 );
                 if upsert_plan.is_none() {
                     // An exact duplicate is still an admitted advertisement
@@ -11185,6 +12043,17 @@ impl<T: 'static> GossipRegistry<T> {
                     .known_actors
                     .upsert_sync(name.clone(), location.clone());
                 gossip_state.record_actor_admission(&sender_peer_id, name);
+                if location.peer_id == sender_peer_id
+                    && let Some(epoch) = captured_epoch.filter(|epoch| *epoch != 0)
+                {
+                    gossip_state
+                        .known_actor_owner_session_epoch
+                        .insert(name.clone(), epoch);
+                } else {
+                    gossip_state
+                        .known_actor_owner_session_epoch
+                        .remove(name.as_str());
+                }
                 if is_update {
                     updated_actors += 1;
                 } else {
@@ -11307,8 +12176,24 @@ impl<T: 'static> GossipRegistry<T> {
                     "Recorded learned direct route for actor's host"
                 );
             }
+            for (self_actor_name, incoming_clock) in &self_clocks_to_reassert {
+                if self.reassert_local_actor_against_clock(
+                    &mut gossip_state,
+                    self_actor_name.as_str(),
+                    incoming_clock,
+                    SelfHealKind::ReflectedActor,
+                ) {
+                    should_trigger_immediate_self_heal = true;
+                }
+            }
             // _gossip_state guard drops here.
             let _ = gossip_state;
+        }
+
+        if should_trigger_immediate_self_heal {
+            if let Err(err) = self.trigger_immediate_gossip().await {
+                warn!(error = %err, "failed to trigger immediate gossip for full-sync local actor self-heal");
+            }
         }
 
         if new_actors + updated_actors > 0 || pubsub_actors_changed {
@@ -11364,6 +12249,8 @@ impl<T: 'static> GossipRegistry<T> {
             });
 
             let mut gossip_state = self.gossip_state.lock().await;
+            let mut removed_any = false;
+            let mut pubsub_changed = false;
             for (name, stale_location) in &to_remove {
                 let removed =
                     self.actor_state
@@ -11381,7 +12268,13 @@ impl<T: 'static> GossipRegistry<T> {
                         });
                 if removed.is_some() {
                     gossip_state.release_actor_admission(name);
+                    removed_any = true;
+                    pubsub_changed |= crate::pubsub::is_interest_actor_name(name);
                 }
+            }
+            if removed_any {
+                self.actor_state
+                    .mark_routing_changed_with_pubsub(pubsub_changed);
             }
 
             let removed = before_count.saturating_sub(self.actor_state.known_actors.len());
@@ -11629,9 +12522,11 @@ impl<T: 'static> GossipRegistry<T> {
             gossip_state
                 .peers
                 .iter()
-                .filter(|(_, info)| {
-                    // Check if peer has been disconnected for too long
-                    info.failures >= self.config.max_peer_failures
+                .filter(|(addr, info)| {
+                    // Never select an address that currently has a live pooled connection.
+                    !self.addr_has_live_connection(**addr, info)
+                        // Check if peer has been disconnected for too long
+                        && info.failures >= self.config.max_peer_failures
                         && info.last_failure_instant.is_some_and(|failure_instant| {
                             now_instant.saturating_duration_since(failure_instant)
                                 > dead_peer_timeout
@@ -11645,6 +12540,21 @@ impl<T: 'static> GossipRegistry<T> {
                     let ownership = self.registry_owner.ownership_token(addr);
                     let pin_owner = self.registry_owner.pin_owner(addr);
                     let node_id = info.node_id.map(|node_id| node_id.to_peer_id());
+
+                    // P1 #6: a pinned/required address whose peer identity is
+                    // currently alive on another alias must not be repeatedly
+                    // selected, reserved, and side-table-wiped every sweep.
+                    if let Some(ref candidate_peer_id) = node_id
+                        && self.is_pinned_or_required_addr(*addr, candidate_peer_id)
+                        && self.peer_alive_on_other_alias(&gossip_state, *addr, candidate_peer_id)
+                    {
+                        debug!(
+                            addr = %addr,
+                            peer_id = %candidate_peer_id,
+                            "cleanup_dead_peers: selection skipped -- pinned/required alias has a live sibling"
+                        );
+                        return None;
+                    }
 
                     let owner_identity = ownership
                         .as_ref()
@@ -12020,6 +12930,16 @@ impl<T: 'static> GossipRegistry<T> {
                 continue;
             };
 
+            // Never destroy an address that currently has a live pooled connection.
+            if self.connection_pool.has_connection(&peer_addr) {
+                debug!(
+                    peer = %peer_addr,
+                    "cleanup_dead_peers: address currently has a live pooled connection -- skipping reap"
+                );
+                reservation.release().await;
+                continue;
+            }
+
             // The verdict: a PURE READ, no side effects at all -- see
             // `PeerRegistryOwner::has_newer_liveness_evidence`'s own doc
             // comment for why obtaining this must not itself perform any
@@ -12091,36 +13011,13 @@ impl<T: 'static> GossipRegistry<T> {
             // IMPORTANT: We do NOT remove the peer itself - it stays in the peer list
             // This allows us to reconnect when the peer comes back online
 
-            // Side tables FIRST -- the least harmful to get wrong (see
-            // this function's own doc comment): silently self-repopulated
-            // by the next capability handshake or clock probe, never
-            // gossiped to another node. Address ownership itself -- and
-            // any lingering connection-scoped receipts a missed teardown
-            // left behind -- is handled LAST, at the end of this
-            // candidate's own block.
-            //
-            // No per-step re-check of `try_consume`/`is_still_valid` here:
-            // `try_consume` above remains this candidate's single,
-            // irrevocable authorization for the reservation-gated sequence
-            // itself (round 5's own, deliberate simplification -- see this
-            // function's own doc comment). See below, immediately before
-            // actor destruction, for a SEPARATE, ADDITIONAL check this
-            // round adds, reading the owner's own liveness fence rather
-            // than the reservation's flag.
-            self.clear_peer_capabilities(&peer_addr);
-            self.remove_clock_state_for_addr(&peer_addr);
-
-            // Actors, and their ActorRemoved tombstones, SECOND. Re-check
-            // current ownership first because peer_to_actors is a side table and
-            // may still contain a stale entry after the actor moved to another peer.
-            //
-            // No per-actor validity re-check, and no partial-abandon path,
-            // anymore: `try_consume` above is this candidate's one
-            // irrevocable authorization, covering every actor in this
-            // batch and the tombstone each removal produces. What used to
-            // be a possible partial pass (some actors removed locally, the
-            // remainder left for a later sweep to reconcile) is now
-            // strictly all-or-nothing.
+            // Actors, and their ActorRemoved tombstones, under `gossip_state`.
+            // Re-check whether this peer identity is alive on another alias
+            // BEFORE clearing side tables, removing actors, or releasing
+            // ownership — in particular, a pinned/required alias whose peer is
+            // alive elsewhere skips ALL destructive work (no capability/clock
+            // wipe, no peer_to_actors wipe, no ownership release).
+            let mut skip_destructive_cleanup = false;
             {
                 let mut gossip_state = self.gossip_state.lock().await;
 
@@ -12240,13 +13137,66 @@ impl<T: 'static> GossipRegistry<T> {
                 // not "authorized" or "safe": a `false` result means no
                 // activity was observed AS OF THIS READ, not that none can
                 // land before the mutation runs.
-                if let Some(actor_names) = gossip_state.peer_to_actors.get(&peer_addr).cloned() {
+                let peer_addr_is_live_now = self.connection_pool.has_connection(&peer_addr)
+                    || gossip_state
+                        .peers
+                        .get(&peer_addr)
+                        .is_some_and(|peer_info| self.addr_has_live_connection(peer_addr, peer_info));
+                let surviving_alias = (!peer_addr_is_live_now)
+                    .then(|| self.select_surviving_alias(&gossip_state, peer_addr, peer_id))
+                    .flatten();
+                let is_pinned_or_required = self.is_pinned_or_required_addr(peer_addr, peer_id);
+
+                if peer_addr_is_live_now || (surviving_alias.is_some() && is_pinned_or_required) {
+                    skip_destructive_cleanup = true;
+                    debug!(
+                        peer = %peer_addr,
+                        peer_id = %peer_id,
+                        peer_addr_is_live_now,
+                        is_pinned_or_required,
+                        "cleanup_dead_peers: address reconnected or pinned/required alias has live sibling -- skipping all destructive cleanup"
+                    );
+                } else if let Some(target_alias) = surviving_alias {
+                    // The peer identity is STILL ALIVE on another socket/alias
+                    // (e.g. a canonical bind address or a newer inbound
+                    // ephemeral port). Never remove its live actors or emit
+                    // ActorRemoved tombstones — migrate any still-owned actors
+                    // in `peer_to_actors[peer_addr]` to the guaranteed
+                    // surviving alias so they remain trackable if the peer
+                    // later dies, and clean up this stale dead alias's own
+                    // bookkeeping entries.
+                    self.clear_peer_capabilities(&peer_addr);
+                    self.remove_clock_state_for_addr(&peer_addr);
+                    let migrated = self.migrate_or_drop_peer_actors(
+                        &mut gossip_state,
+                        peer_addr,
+                        Some(target_alias),
+                        peer_id,
+                    );
+                    gossip_state.peers.remove(&peer_addr);
+                    gossip_state.known_peers.pop(&peer_addr);
+                    gossip_state.remove_peer_outbound_tracking(&peer_addr);
+                    if let Some(ref mut discovery) = gossip_state.peer_discovery {
+                        discovery.on_peer_disconnected(peer_addr);
+                    }
+                    info!(
+                        peer = %peer_addr,
+                        peer_id = %peer_id,
+                        surviving_alias = %target_alias,
+                        migrated_actor_refs = migrated,
+                        "cleaned up stale dead peer alias while preserving and migrating live peer actors"
+                    );
+                } else {
+                    self.clear_peer_capabilities(&peer_addr);
+                    self.remove_clock_state_for_addr(&peer_addr);
+                    if let Some(actor_names) = gossip_state.peer_to_actors.get(&peer_addr).cloned() {
                     // Deliberately a FRESH read, not the reservation-validated
                     // `node_id` -- see `actor_location_belongs_to_peer`'s own
                     // doc comment for why this one, unlike a naive reading of
                     // "outside the validated set" would suggest, is not a gap.
                     let peer_info = gossip_state.peers.get(&peer_addr).cloned();
                     let mut actors_removed = 0usize;
+                    let mut pubsub_changed = false;
                     for actor_name in &actor_names {
                         // Capture the current location (not just a bool) so a
                         // confirmed removal can be tombstoned and gossiped with
@@ -12256,7 +13206,8 @@ impl<T: 'static> GossipRegistry<T> {
                             .actor_state
                             .known_actors
                             .read_sync(actor_name.as_str(), |_, location| {
-                                actor_location_belongs_to_peer(
+                                self.actor_location_belongs_to_dead_peer(
+                                    &gossip_state,
                                     location,
                                     peer_addr,
                                     peer_info.as_ref(),
@@ -12274,6 +13225,8 @@ impl<T: 'static> GossipRegistry<T> {
                             {
                                 gossip_state.release_actor_admission(actor_name);
                                 actors_removed += 1;
+                                pubsub_changed |=
+                                    crate::pubsub::is_interest_actor_name(actor_name);
 
                                 // Record a peer-death tombstone causally after the
                                 // reaped location, and propagate the removal via
@@ -12312,6 +13265,10 @@ impl<T: 'static> GossipRegistry<T> {
                             }
                         }
                     }
+                    if actors_removed > 0 {
+                        self.actor_state
+                            .mark_routing_changed_with_pubsub(pubsub_changed);
+                    }
                     // Always cleared now: this candidate's destructive
                     // sequence is authorized-and-complete or never started
                     // at all -- never partial, now that `try_consume`
@@ -12325,7 +13282,13 @@ impl<T: 'static> GossipRegistry<T> {
                         timeout_minutes = dead_peer_timeout.as_secs() / 60,
                         "cleaned up actors from long-disconnected peer (peer retained for reconnection)"
                     );
+                    }
                 }
+            }
+
+            if skip_destructive_cleanup {
+                reservation.release().await;
+                continue;
             }
 
             // Address ownership itself -- and any lingering
@@ -12408,7 +13371,7 @@ impl<T: 'static> GossipRegistry<T> {
 
     /// Run vector clock garbage collection to prevent unbounded growth
     pub async fn run_vector_clock_gc(&self) {
-        let (active_nodes, dead_nodes_with_timeout) = {
+        let (mut active_nodes, mut dead_nodes_with_timeout) = {
             // Collect all active node IDs and dead nodes with timeout info
             let gossip_state = self.gossip_state.lock().await;
             let mut active = HashSet::new();
@@ -12430,7 +13393,7 @@ impl<T: 'static> GossipRegistry<T> {
                         let retention_secs = self.config.vector_clock_retention_period.as_secs();
 
                         if time_since_failure > retention_secs {
-                            // Dead for longer than retention period - can be GC'd
+                            // Dead for longer than retention period - candidate for GC
                             dead.insert(*node_id, time_since_failure);
                         } else {
                             // Dead but within retention period - keep their entries
@@ -12446,12 +13409,46 @@ impl<T: 'static> GossipRegistry<T> {
             (active, dead)
         };
 
-        // Run GC on all actor vector clocks
+        // Never prune any node ID that owns a live local/known actor or is
+        // referenced by a non-expired tombstone (nor any multi-hop peer not
+        // positively known to be dead beyond `vector_clock_retention_period`).
+        self.actor_state.local_actors.iter_sync(|_, location| {
+            active_nodes.insert(location.node_id);
+            true
+        });
+        self.actor_state.known_actors.iter_sync(|_, location| {
+            active_nodes.insert(location.node_id);
+            true
+        });
+        let now = current_timestamp();
+        let tombstone_ttl_secs = self.config.vector_clock_retention_period.as_secs();
+        self.actor_state.removed_actors.iter_sync(|_, tombstone| {
+            if now.saturating_sub(tombstone.removed_at) < tombstone_ttl_secs {
+                if let Some(owner) = tombstone.owner_node_id {
+                    active_nodes.insert(owner);
+                }
+                for node_id in tombstone.vector_clock.get_nodes() {
+                    active_nodes.insert(node_id);
+                }
+            }
+            true
+        });
+
+        // A node with any active/protected alias or live actor/tombstone reference
+        // must never be pruned.
+        dead_nodes_with_timeout.retain(|node_id, _| !active_nodes.contains(node_id));
+        let dead_nodes: HashSet<crate::GossipNodeId> =
+            dead_nodes_with_timeout.keys().copied().collect();
+
+        // Run GC on all actor vector clocks: only prune positively dead nodes
+        // beyond retention, and never strip an actor's own owner `location.node_id`.
         let mut gc_count = 0;
         let mut largest_clock_size = 0;
         self.actor_state.local_actors.iter_sync(|_, location| {
             let before_size = location.vector_clock.len();
-            location.vector_clock.gc_old_nodes(&active_nodes);
+            location
+                .vector_clock
+                .prune_dead_nodes(&dead_nodes, location.node_id);
             let after_size = location.vector_clock.len();
             if before_size > after_size {
                 gc_count += before_size - after_size;
@@ -12462,7 +13459,9 @@ impl<T: 'static> GossipRegistry<T> {
 
         self.actor_state.known_actors.iter_sync(|_, location| {
             let before_size = location.vector_clock.len();
-            location.vector_clock.gc_old_nodes(&active_nodes);
+            location
+                .vector_clock
+                .prune_dead_nodes(&dead_nodes, location.node_id);
             let after_size = location.vector_clock.len();
             if before_size > after_size {
                 gc_count += before_size - after_size;
@@ -12547,6 +13546,11 @@ impl<T: 'static> GossipRegistry<T> {
             gossip_state.urgent_changes.clear();
             gossip_state.delta_history.clear();
             gossip_state.peers.clear();
+            gossip_state.peer_to_actors.clear();
+            gossip_state.known_actor_owner_session_epoch.clear();
+            gossip_state.pending_outbound_gossip.clear();
+            gossip_state.peer_outbound_sync_generation.clear();
+            gossip_state.peer_last_boot_id.clear();
         }
 
         debug!("gossip registry shutdown complete");
@@ -13637,24 +14641,31 @@ impl<T: 'static> GossipRegistry<T> {
             }
         }
 
-        // IMMEDIATELY mark peer as failed in our local state
+        // IMMEDIATELY mark peer (and all aliases sharing its node_id) as failed
+        // in our local state, matching `handle_peer_connection_failure`.
         let mut crossed_threshold = false;
         {
             let mut gossip_state = self.gossip_state.lock().await;
-            if let Some(peer_info) = gossip_state.peers.get_mut(&failed_peer_addr) {
+            let failed_node_id = failed_peer_id.to_node_id();
+            let failed_instant = std::time::Instant::now();
+            for (alias_addr, peer_info) in gossip_state.peers.iter_mut() {
+                if *alias_addr != failed_peer_addr && peer_info.node_id != Some(failed_node_id) {
+                    continue;
+                }
                 let was_below = peer_info.failures < self.config.max_peer_failures;
                 peer_info.failures = self.config.max_peer_failures;
                 peer_info.last_failure_time = Some(current_time);
                 // Captured HERE, at the write -- see
                 // `handle_peer_connection_failure`'s matching comment.
-                peer_info.last_failure_instant = Some(std::time::Instant::now());
+                peer_info.last_failure_instant = Some(failed_instant);
                 peer_info.last_attempt = current_time; // Update last_attempt so retry happens after interval
-                crossed_threshold = was_below;
+                crossed_threshold |= was_below;
                 info!(
-                    peer = %failed_peer_addr,
+                    peer = %alias_addr,
+                    failed_peer = %failed_peer_addr,
                     node_id = %failed_peer_id,
                     retry_after_secs = self.config.peer_retry_interval.as_secs(),
-                    "marked peer as disconnected in local state, will retry after interval"
+                    "marked peer alias as disconnected in local state, will retry after interval"
                 );
             }
         }
@@ -13960,6 +14971,7 @@ impl<T: 'static> GossipRegistry<T> {
                 // retract the ownership this eviction actually invalidated.
                 let evicted_generation = gossip_state.ownership_watermark(addr);
                 let evicted = gossip_state.peers.remove(addr);
+                gossip_state.remove_peer_outbound_tracking(addr);
                 let evicted_peer_id = evicted
                     .and_then(|peer| peer.node_id)
                     .map(|node_id| node_id.to_peer_id());
@@ -13967,22 +14979,56 @@ impl<T: 'static> GossipRegistry<T> {
                     evicted_owners.push((*addr, peer_id.clone(), generation));
                 }
                 // Without `peer_to_actors`, `cleanup_dead_peers` can never
-                // reap this peer's actors, so release them here.
-                let evicted_actors = gossip_state.peer_to_actors.remove(addr);
-                for actor_name in evicted_actors.into_iter().flatten() {
-                    let removed = evicted_peer_id.as_ref().is_some_and(|peer_id| {
+                // reap this peer's actors, so release them here — unless the
+                // same peer identity has a concrete surviving alias to migrate
+                // still-owned actor attributions to.
+                let surviving_alias = evicted_peer_id.as_ref().and_then(|peer_id| {
+                    self.select_surviving_alias(&gossip_state, *addr, peer_id)
+                });
+                if let (Some(peer_id), Some(target_alias)) =
+                    (evicted_peer_id.as_ref(), surviving_alias)
+                {
+                    let _ = self.migrate_or_drop_peer_actors(
+                        &mut gossip_state,
+                        *addr,
+                        Some(target_alias),
+                        peer_id,
+                    );
+                } else {
+                    let evicted_actors = gossip_state.peer_to_actors.remove(addr);
+                    let mut evicted_any_actor = false;
+                    let mut evicted_pubsub_actor = false;
+                    for actor_name in evicted_actors.into_iter().flatten() {
+                        let removed = evicted_peer_id.as_ref().is_some_and(|peer_id| {
+                            self.actor_state
+                                .known_actors
+                                .remove_if_sync(actor_name.as_str(), |current| {
+                                    current.peer_id == *peer_id
+                                        && !self
+                                            .connection_pool
+                                            .has_connection_by_peer_id(&current.peer_id)
+                                })
+                                .is_some()
+                        });
+                        if removed {
+                            evicted_any_actor = true;
+                            evicted_pubsub_actor |=
+                                crate::pubsub::is_interest_actor_name(&actor_name);
+                        }
+                        let admitted_by_evicted = evicted_peer_id.as_ref().is_some_and(|peer_id| {
+                            gossip_state.actor_admission_peer_by_name.get(&actor_name)
+                                == Some(peer_id)
+                        });
+                        if removed
+                            || (admitted_by_evicted
+                                && !self.actor_state.known_actors.contains_sync(actor_name.as_str()))
+                        {
+                            gossip_state.release_actor_admission(&actor_name);
+                        }
+                    }
+                    if evicted_any_actor {
                         self.actor_state
-                            .known_actors
-                            .remove_if_sync(actor_name.as_str(), |current| {
-                                current.peer_id == *peer_id
-                            })
-                            .is_some()
-                    });
-                    let admitted_by_evicted = evicted_peer_id.as_ref().is_some_and(|peer_id| {
-                        gossip_state.actor_admission_peer_by_name.get(&actor_name) == Some(peer_id)
-                    });
-                    if removed || admitted_by_evicted {
-                        gossip_state.release_actor_admission(&actor_name);
+                            .mark_routing_changed_with_pubsub(evicted_pubsub_actor);
                     }
                 }
 
@@ -13996,6 +15042,24 @@ impl<T: 'static> GossipRegistry<T> {
                     "Trimmed stale peers and associated data"
                 );
             }
+        }
+        {
+            let state = &mut *gossip_state;
+            state
+                .last_self_heal_at
+                .retain(|name, _| self.actor_state.local_actors.contains_sync(name.as_str()));
+            state
+                .known_actor_owner_session_epoch
+                .retain(|name, _| self.actor_state.known_actors.contains_sync(name.as_str()));
+            state
+                .pending_outbound_gossip
+                .retain(|addr, _| state.peers.contains_key(addr));
+            state
+                .peer_last_boot_id
+                .retain(|addr, _| state.peers.contains_key(addr));
+            state
+                .peer_outbound_sync_generation
+                .retain(|addr, _| state.peers.contains_key(addr));
         }
         drop(gossip_state);
 
@@ -15802,6 +16866,169 @@ impl<T: 'static> GossipRegistry<T> {
                     .is_some_and(|candidate| &candidate == peer_id)
             })
             .count()
+    }
+
+    #[inline]
+    fn is_pinned_or_required_addr(&self, addr: SocketAddr, peer_id: &crate::PeerId) -> bool {
+        self.registry_owner.pin_is_current(&addr, peer_id)
+            || (self.connection_pool.is_required_peer(peer_id)
+                && self.connection_pool.get_required_peer_addr(peer_id) == Some(addr))
+    }
+
+    /// Whether a sibling `PeerInfo` entry represents an actually live or
+    /// healthy dialable outbound alias. A disconnected `inbound_observed` /
+    /// `transport_source_keyed` ephemeral alias is NEVER treated as alive
+    /// without a live pooled connection.
+    #[inline]
+    fn is_other_alias_alive(&self, other_addr: SocketAddr, other_info: &PeerInfo) -> bool {
+        if self.addr_has_live_connection(other_addr, other_info) {
+            return true;
+        }
+        !other_info.transport_source_keyed
+            && other_info.outbound_dial_success
+            && other_info.failures < self.config.max_peer_failures
+    }
+
+    /// Returns `true` when `peer_id` has a concrete surviving alias different
+    /// from `dead_addr` (single source of truth via `select_surviving_alias`).
+    #[inline]
+    fn peer_alive_on_other_alias(
+        &self,
+        gossip_state: &GossipState,
+        dead_addr: SocketAddr,
+        peer_id: &crate::PeerId,
+    ) -> bool {
+        self.select_surviving_alias(gossip_state, dead_addr, peer_id)
+            .is_some()
+    }
+
+    /// Choose the best surviving alias for `peer_id` (strictly excluding
+    /// `dead_addr`), preferring an alias with a live pooled connection, then a
+    /// canonical non-`transport_source_keyed` address, then lowest failure
+    /// count. Connection-pool fallbacks require a usable live connection
+    /// (`has_connection`) at an address strictly distinct from `dead_addr`.
+    fn select_surviving_alias(
+        &self,
+        gossip_state: &GossipState,
+        dead_addr: SocketAddr,
+        peer_id: &crate::PeerId,
+    ) -> Option<SocketAddr> {
+        let node_id = peer_id.to_node_id();
+        let best_in_peers = gossip_state
+            .peers
+            .iter()
+            .filter(|(other_addr, other_info)| {
+                **other_addr != dead_addr
+                    && other_info.node_id == Some(node_id)
+                    && self.is_other_alias_alive(**other_addr, other_info)
+            })
+            .min_by_key(|(other_addr, other_info)| {
+                let has_live = self.addr_has_live_connection(**other_addr, other_info);
+                (
+                    !has_live,
+                    other_info.transport_source_keyed,
+                    other_info.failures,
+                    **other_addr,
+                )
+            })
+            .map(|(other_addr, _)| *other_addr);
+
+        if best_in_peers.is_some() {
+            return best_in_peers;
+        }
+
+        if let Some(conn) = self
+            .connection_pool
+            .peer_current_connection_snapshot(peer_id)
+            && conn.addr != dead_addr
+            && self.connection_pool.has_connection(&conn.addr)
+        {
+            return Some(conn.addr);
+        }
+
+        let mut pool_fallback: Option<SocketAddr> = None;
+        self.connection_pool
+            .addr_to_peer_id
+            .iter_sync(|addr, mapped_peer_id| {
+                if *addr != dead_addr
+                    && mapped_peer_id == peer_id
+                    && self.connection_pool.has_connection(addr)
+                {
+                    pool_fallback = Some(pool_fallback.map_or(*addr, |prev| prev.min(*addr)));
+                }
+                true
+            });
+        pool_fallback
+    }
+
+    /// Remove `peer_to_actors[dead_addr]` and migrate every actor still owned
+    /// by `peer_id` in `known_actors` to `surviving_alias` so future dead-peer
+    /// reaps can still reclaim those actors if the peer later dies.
+    fn migrate_or_drop_peer_actors(
+        &self,
+        gossip_state: &mut GossipState,
+        dead_addr: SocketAddr,
+        surviving_alias: Option<SocketAddr>,
+        peer_id: &crate::PeerId,
+    ) -> usize {
+        let Some(actor_names) = gossip_state.peer_to_actors.remove(&dead_addr) else {
+            return 0;
+        };
+        let Some(target_addr) = surviving_alias else {
+            return 0;
+        };
+        let mut migrated = 0usize;
+        let target_set = gossip_state.peer_to_actors.entry(target_addr).or_default();
+        for actor_name in actor_names {
+            let still_owned = self
+                .actor_state
+                .known_actors
+                .read_sync(actor_name.as_str(), |_, loc| loc.peer_id == *peer_id)
+                .unwrap_or(false);
+            if still_owned && target_set.insert(actor_name) {
+                migrated += 1;
+            }
+        }
+        migrated
+    }
+
+    /// Guarded wrapper around `actor_location_belongs_to_peer` that also
+    /// refuses to attribute a live actor to `dead_addr` when its owner still
+    /// holds a live connection or when `location.address` points to a
+    /// *different* live/healthy address.
+    fn actor_location_belongs_to_dead_peer(
+        &self,
+        gossip_state: &GossipState,
+        location: &RemoteActorLocation,
+        dead_addr: SocketAddr,
+        peer_info: Option<&PeerInfo>,
+    ) -> bool {
+        if !actor_location_belongs_to_peer(location, dead_addr, peer_info) {
+            return false;
+        }
+        if self
+            .connection_pool
+            .has_connection_by_peer_id(&location.peer_id)
+        {
+            return false;
+        }
+        let dead_conn_addr = peer_info.and_then(|info| info.peer_address);
+        if let Ok(loc_addr) = location.address.parse::<SocketAddr>()
+            && loc_addr != dead_addr
+            && Some(loc_addr) != dead_conn_addr
+        {
+            if self.connection_pool.has_connection(&loc_addr) {
+                return false;
+            }
+            if gossip_state
+                .peers
+                .get(&loc_addr)
+                .is_some_and(|other| self.is_other_alias_alive(loc_addr, other))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Check if we already have a connection to a peer by peer ID
@@ -25284,6 +26511,7 @@ mod tests {
                 removed_at: current_timestamp().saturating_sub(11),
                 kind: TombstoneKind::PeerDeath,
                 owner_node_id: None,
+                owner_session_epoch: None,
             },
         );
         let _ = registry.actor_state.removed_actors.upsert_sync(
@@ -28355,11 +29583,12 @@ mod tests {
         );
     }
 
-    /// An intentional `unregister_actor` removal must NEVER be undone by a
-    /// restart, even with the exact same genuine-restart evidence
-    /// (`session_restart_confirmed`) that legitimately recovers a
-    /// peer-death tombstone in the test above. Only
-    /// `TombstoneKind::PeerDeath` may be bypassed by the restart exemption.
+    /// An intentional `unregister_actor` recorded DURING the current session
+    /// must NEVER be undone by a lower-clock replay in that same session, even
+    /// when `session_restart_confirmed` is set for that session. By contrast,
+    /// a clean-shutdown `unregister_actor` from a PRIOR session (before the
+    /// owner restarted under the same `PeerId`) MUST allow the restarted
+    /// owner's new registration to succeed on the new session epoch.
     #[tokio::test]
     async fn apply_delta_restarted_owner_does_not_recover_through_explicit_unregister_tombstone() {
         let reg =
@@ -28370,19 +29599,7 @@ mod tests {
         let peer_addr = test_addr(9919);
         let session_source = test_addr(55111);
 
-        // The owner itself explicitly removed this actor before crashing --
-        // NOT an observer's peer-death inference.
-        let removal_clock = crate::VectorClock::new();
-        for _ in 0..5 {
-            removal_clock.increment(owner_node);
-        }
-        let _ = reg.actor_state.removed_actors.upsert_sync(
-            actor.to_string(),
-            RemovedActorTombstone::new_explicit_unregister(removal_clock),
-        );
-
-        // The owner restarts and this is confirmed as a genuine restart --
-        // the exact same evidence that recovers a peer-death tombstone.
+        // The owner restarts and this is confirmed as a genuine restart.
         reg.add_peer_with_node_id(
             peer_addr,
             Some(owner_node),
@@ -28428,6 +29645,22 @@ mod tests {
             peer_info.current_session_epoch
         };
 
+        // The owner itself explicitly unregisters this actor DURING the
+        // current restarted session.
+        let removal_clock = crate::VectorClock::new();
+        for _ in 0..5 {
+            removal_clock.increment(owner_node);
+        }
+        let _ = reg.actor_state.removed_actors.upsert_sync(
+            actor.to_string(),
+            RemovedActorTombstone::with_kind_owner_and_epoch(
+                removal_clock,
+                TombstoneKind::ExplicitUnregister,
+                Some(owner_node),
+                Some(captured_epoch),
+            ),
+        );
+
         let loc = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
         loc.vector_clock.increment(owner_node);
 
@@ -28452,13 +29685,12 @@ mod tests {
 
         assert!(
             read_known_actor(&reg, actor).is_none(),
-            "an intentional unregister must never be undone by a restart, no matter how \
-             genuine the restart evidence"
+            "an in-session intentional unregister must never be undone by a lower-clock replay \
+             within that same session"
         );
         assert!(
             reg.actor_state.removed_actors.contains_sync(actor),
-            "the explicit-unregister tombstone itself must survive the restarted owner's \
-             re-registration attempt"
+            "the in-session explicit-unregister tombstone itself must survive the lower-clock replay"
         );
     }
 
@@ -29108,11 +30340,30 @@ mod tests {
         assert_eq!(tombstone.kind, TombstoneKind::ExplicitUnregister);
         assert_eq!(tombstone.owner_node_id, Some(owner_node));
 
+        let equal_location = RemoteActorLocation::new_with_peer(test_addr(9926), owner.clone());
+        equal_location.vector_clock.merge(&tombstone.vector_clock);
+        assert!(
+            !owner_recovery_wins_tombstone(&equal_location, &owner, &tombstone, false, None),
+            "equal-clock non-restart data must not bypass the upgraded explicit-removal tombstone"
+        );
+
+        let same_session_tombstone = RemovedActorTombstone::with_kind_owner_and_epoch(
+            tombstone.vector_clock.clone(),
+            tombstone.kind,
+            tombstone.owner_node_id,
+            Some(77),
+        );
         let reset_location = RemoteActorLocation::new_with_peer(test_addr(9926), owner.clone());
         reset_location.vector_clock.increment(owner_node);
         assert!(
-            !owner_recovery_wins_tombstone(&reset_location, &owner, &tombstone, true),
-            "restart evidence must not bypass the upgraded explicit-removal tombstone"
+            !owner_recovery_wins_tombstone(
+                &reset_location,
+                &owner,
+                &same_session_tombstone,
+                true,
+                Some(77),
+            ),
+            "in-session lower-clock replay must not bypass the upgraded explicit-removal tombstone"
         );
     }
 
@@ -29127,13 +30378,13 @@ mod tests {
 
         let explicit = RemovedActorTombstone::new_explicit_unregister(equal_clock.clone());
         assert!(
-            !owner_recovery_wins_tombstone(&location, &owner, &explicit, false),
+            !owner_recovery_wins_tombstone(&location, &owner, &explicit, false, None),
             "equal owner-clock data must not clear an explicit-unregister tombstone"
         );
 
         let peer_death = RemovedActorTombstone::new(equal_clock);
         assert!(
-            owner_recovery_wins_tombstone(&location, &owner, &peer_death, false),
+            owner_recovery_wins_tombstone(&location, &owner, &peer_death, false, None),
             "peer-death equality recovery retains the established compatibility behavior"
         );
     }
@@ -29157,7 +30408,7 @@ mod tests {
             .upsert_sync(actor.to_string(), tombstone);
 
         assert_eq!(
-            registry.current_actor_upsert_plan(actor, &location, &owner, false),
+            registry.current_actor_upsert_plan(actor, &location, &owner, false, None),
             Some((true, false)),
             "equal-clock peer-death recovery must clear the tombstone and admit the actor"
         );
@@ -29512,8 +30763,8 @@ mod tests {
                     failures: 0,
                     last_attempt: 0,
                     last_success: 0,
-                    last_sequence: 1, // too far behind oldest_available=8
-                    last_sent_sequence: 0,
+                    last_sequence: 1,
+                    last_sent_sequence: 1, // too far behind oldest_available=8
                     consecutive_deltas: 0,
                     last_failure_time: None,
                     last_failure_instant: None,
@@ -38294,6 +39545,2781 @@ mod tests {
         assert_eq!(different.known_actor_locations.len(), 1);
         assert!(different.peer_to_actors.is_some());
         assert_eq!(different.actor_admission_peer_by_name.len(), 1);
+    }
+
+    // =========================================================================
+    // RED-First TDD tests for Bug 1 (dead ephemeral alias reap destroys live
+    // actors of a still-connected node_id) and Bug 2 (clean shutdown explicit
+    // unregister tombstone blocks same-PeerId restart re-registration for 2h).
+    // =========================================================================
+
+    #[tokio::test]
+    async fn bug1_cleanup_dead_peers_preserves_actors_when_peer_has_live_connection_on_another_alias()
+    {
+        let mut config = test_config_with_seed("bug1-live-conn-observer");
+        config.dead_peer_timeout = Duration::from_millis(50);
+        config.max_peer_failures = 3;
+        let registry = Arc::new(GossipRegistry::<()>::new(test_addr(21_100), config));
+        let actor_name = "icemining/public-finder-names/v1";
+        let peer_id = test_peer_id("bug1-live-conn-auth");
+        let node_id = peer_id.to_node_id();
+        let dead_ephem = test_addr(51_101);
+        let live_ephem = test_addr(51_102);
+
+        // Live connection for the SAME peer_id on a new socket alias.
+        let _live_conn = publish_connected_instance(&registry, &peer_id, live_ephem).await;
+
+        let live_location = RemoteActorLocation::new_with_peer(live_ephem, peer_id.clone());
+        let _ = registry
+            .actor_state
+            .known_actors
+            .upsert_sync(actor_name.to_string(), live_location.clone());
+
+        {
+            let mut state = registry.gossip_state.lock().await;
+            let mut dead_peer = PeerInfo::local(dead_ephem);
+            dead_peer.node_id = Some(node_id);
+            dead_peer.inbound_observed = true;
+            dead_peer.transport_source_keyed = true;
+            dead_peer.failures = 3;
+            dead_peer.last_failure_time = Some(current_timestamp().saturating_sub(10));
+            dead_peer.last_failure_instant = Some(std::time::Instant::now() - Duration::from_secs(10));
+            state.peers.insert(dead_ephem, dead_peer);
+
+            let mut live_peer = PeerInfo::local(live_ephem);
+            live_peer.node_id = Some(node_id);
+            live_peer.inbound_observed = true;
+            live_peer.transport_source_keyed = true;
+            live_peer.failures = 0;
+            state.peers.insert(live_ephem, live_peer);
+
+            state
+                .peer_to_actors
+                .entry(dead_ephem)
+                .or_default()
+                .insert(actor_name.to_string());
+            state
+                .peer_to_actors
+                .entry(live_ephem)
+                .or_default()
+                .insert(actor_name.to_string());
+        }
+
+        registry.cleanup_dead_peers().await;
+
+        assert_eq!(
+            read_known_actor(&registry, actor_name).map(|l| l.address),
+            Some(live_ephem.to_string()),
+            "reaping a dead ephemeral alias MUST NOT remove a live peer's actor"
+        );
+        assert!(
+            !registry.actor_state.removed_actors.contains_sync(actor_name),
+            "reaping a dead ephemeral alias MUST NOT record a tombstone for a still-connected peer"
+        );
+        let state = registry.gossip_state.lock().await;
+        let queued_removal = state
+            .pending_changes
+            .iter()
+            .chain(state.urgent_changes.iter())
+            .any(|c| matches!(c, RegistryChange::ActorRemoved { name, .. } if name == actor_name));
+        assert!(
+            !queued_removal,
+            "reaping a dead ephemeral alias MUST NOT enqueue ActorRemoved for a still-connected peer"
+        );
+        assert!(
+            !state.peer_to_actors.contains_key(&dead_ephem),
+            "stale dead alias peer_to_actors entry must be cleaned up"
+        );
+        assert!(
+            !state.peers.contains_key(&dead_ephem),
+            "stale dead ephemeral alias must be removed from peers/failed_peers"
+        );
+        assert!(
+            state.peers.contains_key(&live_ephem),
+            "live alias entry must remain intact in peers"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug1_cleanup_dead_peers_preserves_actors_when_peer_has_other_healthy_alias_entry() {
+        let mut config = test_config_with_seed("bug1-healthy-alias-observer");
+        config.dead_peer_timeout = Duration::from_millis(50);
+        config.max_peer_failures = 3;
+        let registry = Arc::new(GossipRegistry::<()>::new(test_addr(21_110), config));
+        let actor_name = "icemining/worker-addr-id-registry/v1";
+        let peer_id = test_peer_id("bug1-healthy-alias-stratum");
+        let node_id = peer_id.to_node_id();
+        let dead_ephem = test_addr(51_111);
+        let healthy_bind = test_addr(51_112);
+
+        let live_location = RemoteActorLocation::new_with_peer(healthy_bind, peer_id.clone());
+        let _ = registry
+            .actor_state
+            .known_actors
+            .upsert_sync(actor_name.to_string(), live_location);
+
+        {
+            let mut state = registry.gossip_state.lock().await;
+            let mut dead_peer = PeerInfo::local(dead_ephem);
+            dead_peer.node_id = Some(node_id);
+            dead_peer.inbound_observed = true;
+            dead_peer.transport_source_keyed = true;
+            dead_peer.failures = 3;
+            dead_peer.last_failure_time = Some(current_timestamp().saturating_sub(10));
+            dead_peer.last_failure_instant = Some(std::time::Instant::now() - Duration::from_secs(10));
+            state.peers.insert(dead_ephem, dead_peer);
+
+            let mut healthy_peer = PeerInfo::local(healthy_bind);
+            healthy_peer.node_id = Some(node_id);
+            healthy_peer.outbound_dial_success = true;
+            healthy_peer.failures = 0;
+            state.peers.insert(healthy_bind, healthy_peer);
+
+            state
+                .peer_to_actors
+                .entry(dead_ephem)
+                .or_default()
+                .insert(actor_name.to_string());
+        }
+
+        registry.cleanup_dead_peers().await;
+
+        assert!(
+            read_known_actor(&registry, actor_name).is_some(),
+            "reaping a dead alias MUST NOT prune an actor when another healthy peer entry exists for the same node_id"
+        );
+        assert!(
+            !registry.actor_state.removed_actors.contains_sync(actor_name),
+            "reaping a dead alias MUST NOT tombstone an actor when another healthy peer entry exists for the same node_id"
+        );
+        let state = registry.gossip_state.lock().await;
+        assert!(!state.peers.contains_key(&dead_ephem));
+        assert!(state.peers.contains_key(&healthy_bind));
+    }
+
+    #[tokio::test]
+    async fn bug1_cleanup_dead_peers_still_reaps_genuinely_dead_peer_with_zero_live_aliases() {
+        let mut config = test_config_with_seed("bug1-truly-dead-observer");
+        config.dead_peer_timeout = Duration::from_millis(50);
+        config.max_peer_failures = 3;
+        let registry = Arc::new(GossipRegistry::<()>::new(test_addr(21_120), config));
+        let actor_name = "icemining/truly-dead-service/v1";
+        let peer_id = test_peer_id("bug1-truly-dead-peer");
+        let node_id = peer_id.to_node_id();
+        let dead_addr = test_addr(51_121);
+
+        let dead_location = RemoteActorLocation::new_with_peer(dead_addr, peer_id.clone());
+        let _ = registry
+            .actor_state
+            .known_actors
+            .upsert_sync(actor_name.to_string(), dead_location);
+
+        {
+            let mut state = registry.gossip_state.lock().await;
+            let mut dead_peer = PeerInfo::local(dead_addr);
+            dead_peer.node_id = Some(node_id);
+            dead_peer.failures = 3;
+            dead_peer.last_failure_time = Some(current_timestamp().saturating_sub(10));
+            dead_peer.last_failure_instant = Some(std::time::Instant::now() - Duration::from_secs(10));
+            state.peers.insert(dead_addr, dead_peer);
+            state
+                .peer_to_actors
+                .entry(dead_addr)
+                .or_default()
+                .insert(actor_name.to_string());
+        }
+
+        registry.cleanup_dead_peers().await;
+
+        assert!(
+            read_known_actor(&registry, actor_name).is_none(),
+            "genuinely dead peer with zero live connections/aliases MUST still have its actors reaped"
+        );
+        assert!(
+            registry.actor_state.removed_actors.contains_sync(actor_name),
+            "genuinely dead peer reap MUST still record a PeerDeath tombstone"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug2_clean_shutdown_unregister_and_same_peer_id_restart_recovers_via_delta_and_full_sync()
+    {
+        let actor = "icemining/worker-addr-id-registry/v1";
+        let owner_addr = test_addr(21_201);
+        let peer_b_addr = test_addr(21_202);
+        let peer_c_addr = test_addr(21_203);
+
+        // Node A incarnation #1: register actor after several ops, then cleanly unregister it.
+        let node_a_1 = GossipRegistry::<()>::new(owner_addr, test_config_with_seed("bug2-node-a"));
+        let peer_b = GossipRegistry::<()>::new(peer_b_addr, test_config_with_seed("bug2-peer-b"));
+        let peer_c = GossipRegistry::<()>::new(peer_c_addr, test_config_with_seed("bug2-peer-c"));
+
+        // Exercise multiple register/unregister cycles so Node A #1 has a high local clock.
+        for i in 0..5 {
+            let loc = RemoteActorLocation::new_with_peer(owner_addr, node_a_1.peer_id.clone());
+            node_a_1
+                .register_actor(format!("warmup-{i}"), loc)
+                .await
+                .unwrap();
+            node_a_1.unregister_actor(&format!("warmup-{i}")).await.unwrap();
+        }
+        let loc_1 = RemoteActorLocation::new_with_peer(owner_addr, node_a_1.peer_id.clone());
+        node_a_1
+            .register_actor(actor.to_string(), loc_1)
+            .await
+            .unwrap();
+        let added_1 = node_a_1
+            .actor_state
+            .local_actors
+            .read_sync(actor, |_, l| l.clone())
+            .unwrap();
+
+        // Propagate initial registration to Peer B (delta) and Peer C (full sync).
+        peer_b
+            .apply_delta(RegistryDelta {
+                since_sequence: 0,
+                current_sequence: 1,
+                changes: vec![RegistryChange::ActorAdded {
+                    name: actor.to_string(),
+                    location: added_1.clone(),
+                    priority: RegistrationPriority::Normal,
+                }],
+                sender_peer_id: node_a_1.peer_id.clone(),
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            })
+            .await
+            .unwrap();
+        peer_c
+            .merge_full_sync(
+                HashMap::from([(actor.to_string(), added_1.clone())]),
+                HashMap::new(),
+                node_a_1.peer_id.clone(),
+                owner_addr,
+                1,
+                current_timestamp(),
+            )
+            .await;
+        assert!(read_known_actor(&peer_b, actor).is_some());
+        assert!(read_known_actor(&peer_c, actor).is_some());
+
+        // Clean shutdown: Node A #1 unregisters actor and gossips ActorRemoved to B and C.
+        node_a_1.unregister_actor(actor).await.unwrap();
+        let remove_change = {
+            let state = node_a_1.gossip_state.lock().await;
+            state
+                .pending_changes
+                .iter()
+                .rev()
+                .find(|c| matches!(c, RegistryChange::ActorRemoved { name, .. } if name == actor))
+                .cloned()
+                .expect("unregister_actor must enqueue ActorRemoved")
+        };
+        for target in [&peer_b, &peer_c] {
+            target
+                .apply_delta(RegistryDelta {
+                    since_sequence: 1,
+                    current_sequence: 2,
+                    changes: vec![remove_change.clone()],
+                    sender_peer_id: node_a_1.peer_id.clone(),
+                    wall_clock_time: current_timestamp(),
+                    precise_timing_nanos: 0,
+                })
+                .await
+                .unwrap();
+            assert!(read_known_actor(target, actor).is_none());
+            assert!(target.actor_state.removed_actors.contains_sync(actor));
+        }
+
+        // Brief pause simulating restart elapsed time, then Node A #2 boots with the SAME PeerId.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let node_a_2 = GossipRegistry::<()>::new(owner_addr, test_config_with_seed("bug2-node-a"));
+        assert_eq!(node_a_1.peer_id, node_a_2.peer_id);
+        let loc_2 = RemoteActorLocation::new_with_peer(owner_addr, node_a_2.peer_id.clone());
+        node_a_2
+            .register_actor(actor.to_string(), loc_2)
+            .await
+            .unwrap();
+        let added_2 = node_a_2
+            .actor_state
+            .local_actors
+            .read_sync(actor, |_, l| l.clone())
+            .unwrap();
+
+        // 1) Peer B receives restarted Node A #2's ActorAdded via DeltaGossip.
+        peer_b
+            .apply_delta(RegistryDelta {
+                since_sequence: 0,
+                current_sequence: 1,
+                changes: vec![RegistryChange::ActorAdded {
+                    name: actor.to_string(),
+                    location: added_2.clone(),
+                    priority: RegistrationPriority::Normal,
+                }],
+                sender_peer_id: node_a_2.peer_id.clone(),
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            })
+            .await
+            .unwrap();
+        assert!(
+            read_known_actor(&peer_b, actor).is_some(),
+            "Peer B must immediately accept actor re-registered by cleanly restarted same-PeerId node via Delta"
+        );
+        assert!(
+            !peer_b.actor_state.removed_actors.contains_sync(actor),
+            "Peer B must clear the pre-restart tombstone after accepting re-registration"
+        );
+
+        // 2) Peer C receives restarted Node A #2's actor via FullSync (including 3-hop relay from B!).
+        peer_c
+            .merge_full_sync(
+                HashMap::new(),
+                HashMap::from([(actor.to_string(), added_2.clone())]),
+                peer_b.peer_id.clone(),
+                peer_b_addr,
+                2,
+                current_timestamp(),
+            )
+            .await;
+        assert!(
+            read_known_actor(&peer_c, actor).is_some(),
+            "Peer C must immediately accept restarted actor even via 3-hop relay FullSync"
+        );
+        assert!(!peer_c.actor_state.removed_actors.contains_sync(actor));
+
+        // 3) Subsequent unregister from restarted Node A #2 MUST still work cleanly!
+        node_a_2.unregister_actor(actor).await.unwrap();
+        let remove_change_2 = {
+            let state = node_a_2.gossip_state.lock().await;
+            state
+                .pending_changes
+                .iter()
+                .rev()
+                .find(|c| matches!(c, RegistryChange::ActorRemoved { name, .. } if name == actor))
+                .cloned()
+                .expect("second unregister must enqueue ActorRemoved")
+        };
+        peer_b
+            .apply_delta(RegistryDelta {
+                since_sequence: 1,
+                current_sequence: 2,
+                changes: vec![remove_change_2],
+                sender_peer_id: node_a_2.peer_id.clone(),
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            })
+            .await
+            .unwrap();
+        assert!(
+            read_known_actor(&peer_b, actor).is_none(),
+            "subsequent unregister from restarted Node A #2 must cleanly remove actor on Peer B"
+        );
+
+        // 4) Regression guard: lagging third-party replay of OLD pre-removal added_1 MUST stay rejected!
+        let lagging_peer = test_peer_id("bug2-lagging-relay");
+        peer_b
+            .apply_delta(RegistryDelta {
+                since_sequence: 0,
+                current_sequence: 1,
+                changes: vec![RegistryChange::ActorAdded {
+                    name: actor.to_string(),
+                    location: added_1,
+                    priority: RegistrationPriority::Normal,
+                }],
+                sender_peer_id: lagging_peer,
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            })
+            .await
+            .unwrap();
+        assert!(
+            read_known_actor(&peer_b, actor).is_none(),
+            "stale pre-removal ActorAdded replayed by a lagging peer MUST remain rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug2_backward_clock_clean_restart_recovers_prior_explicit_tombstone_but_blocks_in_session_replay()
+    {
+        let reg = GossipRegistry::<()>::new(
+            test_addr(21_210),
+            test_config_with_seed("bug2-backward-clock-receiver"),
+        );
+        let actor = "icemining/worker-addr-id-registry/v1";
+        let owner = test_peer_id("bug2-backward-clock-owner");
+        let owner_node = owner.to_node_id();
+        let peer_addr = test_addr(21_211);
+        let session_source = test_addr(55_211);
+
+        // Pre-restart ExplicitUnregister tombstone from an earlier incarnation with high clock { owner: 5 }.
+        let pre_restart_clock = crate::VectorClock::new();
+        for _ in 0..5 {
+            pre_restart_clock.increment(owner_node);
+        }
+        let _ = reg.actor_state.removed_actors.upsert_sync(
+            actor.to_string(),
+            RemovedActorTombstone::new_explicit_unregister_by_owner(pre_restart_clock, owner_node),
+        );
+
+        // Pre-restart session had high sequence 40.
+        reg.add_peer_with_node_id(
+            peer_addr,
+            Some(owner_node),
+            crate::addr_ownership::ClaimKind::Verified,
+        )
+        .await;
+        reg.merge_full_sync(
+            HashMap::new(),
+            HashMap::new(),
+            owner.clone(),
+            peer_addr,
+            40,
+            current_timestamp(),
+        )
+        .await;
+
+        // Owner restarts cleanly and opens a fresh TLS-authenticated session with sequence reset 1 < 40.
+        reg.arm_sequence_reset_for_new_session(
+            peer_addr,
+            owner_node,
+            session_source,
+            &owner,
+            &qa_r11_dummy_connection_instance(session_source),
+        )
+        .await;
+        reg.merge_full_sync_from(
+            HashMap::new(),
+            HashMap::new(),
+            owner.clone(),
+            peer_addr,
+            Some(session_source),
+            None,
+            1,
+            current_timestamp(),
+        )
+        .await;
+        let captured_epoch = {
+            let state = reg.gossip_state.lock().await;
+            let info = state.peers.get(&peer_addr).unwrap();
+            assert!(info.session_restart_confirmed);
+            info.current_session_epoch
+        };
+
+        // Even if the restarted owner's wall clock stepped backward (emitting low clock { owner: 1 }),
+        // its confirmed-restart re-registration MUST clear the prior-session ExplicitUnregister tombstone.
+        let loc_low = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
+        loc_low.vector_clock.increment(owner_node);
+        reg.apply_delta_from(
+            RegistryDelta {
+                since_sequence: 0,
+                current_sequence: 1,
+                changes: vec![RegistryChange::ActorAdded {
+                    name: actor.to_string(),
+                    location: loc_low.clone(),
+                    priority: RegistrationPriority::Normal,
+                }],
+                sender_peer_id: owner.clone(),
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            },
+            Some(session_source),
+            Some((peer_addr, captured_epoch)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            read_known_actor(&reg, actor).is_some(),
+            "confirmed restarted owner must recover through a PRIOR-session clean-shutdown ExplicitUnregister tombstone even with reset clock"
+        );
+
+        // Now the owner explicitly unregisters the actor IN THIS SAME SESSION (clock { owner: 2 }).
+        let in_session_remove_clock = loc_low.vector_clock.clone();
+        in_session_remove_clock.increment(owner_node);
+        reg.apply_delta_from(
+            RegistryDelta {
+                since_sequence: 1,
+                current_sequence: 2,
+                changes: vec![RegistryChange::ActorRemoved {
+                    name: actor.to_string(),
+                    vector_clock: in_session_remove_clock,
+                    removing_node_id: owner_node,
+                    priority: RegistrationPriority::Normal,
+                }],
+                sender_peer_id: owner.clone(),
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            },
+            Some(session_source),
+            Some((peer_addr, captured_epoch)),
+        )
+        .await
+        .unwrap();
+        assert!(read_known_actor(&reg, actor).is_none());
+
+        // A delayed lower-clock replay in the SAME session MUST NOT undo this session's explicit unregister!
+        reg.apply_delta_from(
+            RegistryDelta {
+                since_sequence: 0,
+                current_sequence: 1,
+                changes: vec![RegistryChange::ActorAdded {
+                    name: actor.to_string(),
+                    location: loc_low,
+                    priority: RegistrationPriority::Normal,
+                }],
+                sender_peer_id: owner,
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            },
+            Some(session_source),
+            Some((peer_addr, captured_epoch)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            read_known_actor(&reg, actor).is_none(),
+            "an in-session explicit unregister MUST NOT be undone by a lower-clock replay in the same session"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug2_restarted_owner_recovers_through_peer_death_tombstone_across_multi_hop_relay() {
+        let actor = "icemining/multi-hop-recovery/v1";
+        let owner_addr = test_addr(21_221);
+        let peer_b_addr = test_addr(21_222);
+        let peer_c_addr = test_addr(21_223);
+
+        let node_a_1 = GossipRegistry::<()>::new(owner_addr, test_config_with_seed("bug2-mh-a"));
+        let peer_b = GossipRegistry::<()>::new(peer_b_addr, test_config_with_seed("bug2-mh-b"));
+        let peer_c = GossipRegistry::<()>::new(peer_c_addr, test_config_with_seed("bug2-mh-c"));
+        let observer = test_peer_id("bug2-mh-observer");
+
+        let loc_1 = RemoteActorLocation::new_with_peer(owner_addr, node_a_1.peer_id.clone());
+        node_a_1
+            .register_actor(actor.to_string(), loc_1)
+            .await
+            .unwrap();
+        let added_1 = node_a_1
+            .actor_state
+            .local_actors
+            .read_sync(actor, |_, l| l.clone())
+            .unwrap();
+
+        // Observer reaps A #1, creating a PeerDeath tombstone carrying an orthogonal observer component.
+        let peer_death_clock = added_1.vector_clock.clone();
+        peer_death_clock.increment(observer.to_node_id());
+        for target in [&peer_b, &peer_c] {
+            let _ = target.actor_state.removed_actors.upsert_sync(
+                actor.to_string(),
+                RemovedActorTombstone::new_with_owner(
+                    peer_death_clock.clone(),
+                    node_a_1.peer_id.to_node_id(),
+                ),
+            );
+        }
+
+        // Node A #2 restarts with same PeerId and re-registers actor.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let node_a_2 = GossipRegistry::<()>::new(owner_addr, test_config_with_seed("bug2-mh-a"));
+        let loc_2 = RemoteActorLocation::new_with_peer(owner_addr, node_a_2.peer_id.clone());
+        node_a_2
+            .register_actor(actor.to_string(), loc_2)
+            .await
+            .unwrap();
+        let added_2 = node_a_2
+            .actor_state
+            .local_actors
+            .read_sync(actor, |_, l| l.clone())
+            .unwrap();
+
+        // Direct Peer B accepts A #2.
+        peer_b
+            .apply_delta(RegistryDelta {
+                since_sequence: 0,
+                current_sequence: 1,
+                changes: vec![RegistryChange::ActorAdded {
+                    name: actor.to_string(),
+                    location: added_2.clone(),
+                    priority: RegistrationPriority::Normal,
+                }],
+                sender_peer_id: node_a_2.peer_id.clone(),
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            })
+            .await
+            .unwrap();
+        assert!(read_known_actor(&peer_b, actor).is_some());
+
+        // 3-hop Peer C receives A #2's registration relayed via Peer B!
+        peer_c
+            .apply_delta(RegistryDelta {
+                since_sequence: 0,
+                current_sequence: 1,
+                changes: vec![RegistryChange::ActorAdded {
+                    name: actor.to_string(),
+                    location: added_2,
+                    priority: RegistrationPriority::Normal,
+                }],
+                sender_peer_id: peer_b.peer_id.clone(),
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            })
+            .await
+            .unwrap();
+        assert!(
+            read_known_actor(&peer_c, actor).is_some(),
+            "3-hop Peer C must accept restarted owner's strictly newer clock even through an observer PeerDeath tombstone"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug2_local_actor_reasserts_against_dominating_actor_removed_and_ignores_overflow_dos()
+    {
+        let owner_addr = test_addr(21_231);
+        let peer_b = test_peer_id("bug2-reassert-peer-b");
+        let node_a = GossipRegistry::<()>::new(owner_addr, test_config_with_seed("bug2-reassert-a"));
+        let actor = "icemining/reassert-live/v1";
+
+        let loc = RemoteActorLocation::new_with_peer(owner_addr, node_a.peer_id.clone());
+        node_a.register_actor(actor.to_string(), loc).await.unwrap();
+        let initial_clock = node_a
+            .actor_state
+            .local_actors
+            .read_sync(actor, |_, l| l.vector_clock.get(&node_a.peer_id.to_node_id()))
+            .unwrap();
+
+        // Build a removal clock higher than initial_clock (simulating a stale
+        // future tombstone after an NTP backward step or observer reap).
+        let higher_clock = node_a
+            .actor_state
+            .local_actors
+            .read_sync(actor, |_, l| l.vector_clock.clone())
+            .unwrap();
+        higher_clock.increment(node_a.peer_id.to_node_id());
+        higher_clock.increment(peer_b.to_node_id());
+        let expected_beat = higher_clock.get(&node_a.peer_id.to_node_id());
+
+        // Drain initial registration pending changes first.
+        {
+            let mut state = node_a.gossip_state.lock().await;
+            state.pending_changes.clear();
+            state.urgent_changes.clear();
+        }
+
+        node_a
+            .apply_delta_from(
+                RegistryDelta {
+                    since_sequence: 0,
+                    current_sequence: 1,
+                    changes: vec![RegistryChange::ActorRemoved {
+                        name: actor.to_string(),
+                        vector_clock: higher_clock.clone(),
+                        removing_node_id: peer_b.to_node_id(),
+                        priority: RegistrationPriority::Normal,
+                    }],
+                    sender_peer_id: peer_b.clone(),
+                    wall_clock_time: current_timestamp(),
+                    precise_timing_nanos: 0,
+                },
+                Some(test_addr(21_232)),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let healed = node_a
+            .actor_state
+            .local_actors
+            .read_sync(actor, |_, l| l.clone())
+            .expect("live local actor must remain registered");
+        assert!(
+            healed.vector_clock.get(&node_a.peer_id.to_node_id()) > expected_beat,
+            "live owner must advance its local actor clock strictly above incoming dominating removal clock"
+        );
+        assert_eq!(
+            healed.vector_clock.compare(&higher_clock),
+            crate::ClockOrdering::After,
+            "re-asserted local actor clock must causally happen-after the stale removal clock"
+        );
+        assert!(initial_clock < healed.vector_clock.get(&node_a.peer_id.to_node_id()));
+        let reasserted_in_pending = {
+            let state = node_a.gossip_state.lock().await;
+            state.pending_changes.iter().any(|c| {
+                matches!(c, RegistryChange::ActorAdded { name, location, .. }
+                    if name == actor && location.vector_clock.compare(&higher_clock) == crate::ClockOrdering::After)
+            })
+        };
+        assert!(
+            reasserted_in_pending,
+            "live owner must enqueue a causally dominating ActorAdded to heal peers"
+        );
+
+        // Adversarial DoS check: an untrusted u64::MAX removal clock must NOT
+        // saturate local_clock_floor or the live local actor's clock near u64::MAX.
+        let floor_before_dos = node_a.local_clock_floor.load(Ordering::Acquire);
+        let dos_clock = crate::VectorClock::new();
+        dos_clock.advance_to(node_a.peer_id.to_node_id(), u64::MAX);
+        node_a
+            .apply_delta_from(
+                RegistryDelta {
+                    since_sequence: 1,
+                    current_sequence: 2,
+                    changes: vec![RegistryChange::ActorRemoved {
+                        name: actor.to_string(),
+                        vector_clock: dos_clock,
+                        removing_node_id: peer_b.to_node_id(),
+                        priority: RegistrationPriority::Normal,
+                    }],
+                    sender_peer_id: peer_b,
+                    wall_clock_time: current_timestamp(),
+                    precise_timing_nanos: 0,
+                },
+                Some(test_addr(21_232)),
+                None,
+            )
+            .await
+            .unwrap();
+        let floor_after_dos = node_a.local_clock_floor.load(Ordering::Acquire);
+        assert!(
+            floor_after_dos < MAX_SAFE_VECTOR_CLOCK_VALUE,
+            "u64::MAX removal clock must never saturate local_clock_floor"
+        );
+        assert!(
+            floor_after_dos <= floor_before_dos.saturating_add(MAX_SELF_CLOCK_HEAL_JUMP_NS),
+            "self-clock heal jump must stay strictly bounded"
+        );
+    }
+
+    // =========================================================================
+    // QA Round 1 RED-First TDD tests (P0 #1, P1 #2-#7, P2 #8)
+    // =========================================================================
+
+    #[tokio::test]
+    async fn qa1_p0_remote_u64_max_tombstone_cannot_brick_local_actor_unregister() {
+        let local_addr = test_addr(21_301);
+        let peer_b_addr = test_addr(21_302);
+        let local = GossipRegistry::<()>::new(local_addr, test_config_with_seed("qa1-p0-local"));
+        let peer_b = GossipRegistry::<()>::new(peer_b_addr, test_config_with_seed("qa1-p0-peer-b"));
+        let attacker = test_peer_id("qa1-p0-attacker");
+        let self_node = local.peer_id.to_node_id();
+
+        // Attacker sends a single ActorRemoved carrying u64::MAX for our own node_id.
+        let poisoned = crate::VectorClock::new();
+        poisoned.advance_to(self_node, u64::MAX);
+        local
+            .apply_delta(RegistryDelta {
+                since_sequence: 0,
+                current_sequence: 1,
+                changes: vec![RegistryChange::ActorRemoved {
+                    name: "victim-actor".to_string(),
+                    vector_clock: poisoned,
+                    removing_node_id: attacker.to_node_id(),
+                    priority: RegistrationPriority::Normal,
+                }],
+                sender_peer_id: attacker,
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            })
+            .await
+            .unwrap();
+
+        // Register victim-actor (which merges removed_actors["victim-actor"]) and an unrelated actor.
+        let loc_victim = RemoteActorLocation::new_with_peer(local_addr, local.peer_id.clone());
+        local
+            .register_actor("victim-actor".to_string(), loc_victim)
+            .await
+            .unwrap();
+        let loc_other = RemoteActorLocation::new_with_peer(local_addr, local.peer_id.clone());
+        local
+            .register_actor("unrelated-actor".to_string(), loc_other)
+            .await
+            .unwrap();
+
+        assert!(
+            local.local_clock_floor.load(Ordering::Acquire) < MAX_SAFE_VECTOR_CLOCK_VALUE,
+            "P0 #1: remote u64::MAX tombstone MUST NOT pin local_clock_floor to u64::MAX"
+        );
+
+        let registered_other = local
+            .actor_state
+            .local_actors
+            .read_sync("unrelated-actor", |_, l| l.clone())
+            .unwrap();
+        peer_b
+            .apply_delta(RegistryDelta {
+                since_sequence: 0,
+                current_sequence: 1,
+                changes: vec![RegistryChange::ActorAdded {
+                    name: "unrelated-actor".to_string(),
+                    location: registered_other.clone(),
+                    priority: RegistrationPriority::Normal,
+                }],
+                sender_peer_id: local.peer_id.clone(),
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            })
+            .await
+            .unwrap();
+        assert!(read_known_actor(&peer_b, "unrelated-actor").is_some());
+
+        // Unregistering unrelated-actor MUST still produce a strictly advancing removal clock!
+        local.unregister_actor("unrelated-actor").await.unwrap();
+        let remove_change = {
+            let state = local.gossip_state.lock().await;
+            state
+                .pending_changes
+                .iter()
+                .rev()
+                .find(|c| matches!(c, RegistryChange::ActorRemoved { name, .. } if name == "unrelated-actor"))
+                .cloned()
+                .expect("unregister must enqueue ActorRemoved")
+        };
+        let RegistryChange::ActorRemoved {
+            vector_clock: ref remove_vc,
+            ..
+        } = remove_change
+        else {
+            unreachable!();
+        };
+        assert_eq!(
+            remove_vc.compare(&registered_other.vector_clock),
+            crate::ClockOrdering::After,
+            "P0 #1: unregister removal clock must strictly advance after registration clock"
+        );
+        peer_b
+            .apply_delta(RegistryDelta {
+                since_sequence: 1,
+                current_sequence: 2,
+                changes: vec![remove_change],
+                sender_peer_id: local.peer_id.clone(),
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            })
+            .await
+            .unwrap();
+        assert!(
+            read_known_actor(&peer_b, "unrelated-actor").is_none(),
+            "P0 #1: Peer B must apply unregister of unrelated-actor (not bricked at u64::MAX)"
+        );
+    }
+
+    #[tokio::test]
+    async fn qa1_p1_2_observe_remote_self_clock_bounded_by_wall_clock_against_repeated_jumps() {
+        let local = GossipRegistry::<()>::new(
+            test_addr(21_311),
+            test_config_with_seed("qa1-p1-2-wall-cap"),
+        );
+        let step_ns = 20 * 3_600 * 1_000_000_000u64; // 20h per packet (< 24h)
+        for _ in 0..20 {
+            let cur = local.local_clock_floor.load(Ordering::Acquire);
+            local.observe_remote_self_clock(cur.saturating_add(step_ns));
+        }
+        let after = local.local_clock_floor.load(Ordering::Acquire);
+        let max_allowed = crate::current_timestamp_nanos()
+            .saturating_add(MAX_SELF_CLOCK_HEAL_JUMP_NS)
+            .saturating_add(1_000_000_000);
+        assert!(
+            after <= max_allowed,
+            "P1 #2: repeated remote self-clock observations must stay anchored to wall_clock + 24h (got {after}, max_allowed {max_allowed})"
+        );
+    }
+
+    #[tokio::test]
+    async fn qa1_p1_3_saturated_actor_removed_does_not_amplify_into_storm_or_exceed_frame_size() {
+        let mut cfg = test_config_with_seed("qa1-p1-3-storm");
+        cfg.max_message_size = 2048;
+        let local_addr = test_addr(21_321);
+        let local = GossipRegistry::<()>::new(local_addr, cfg);
+        let attacker = test_peer_id("qa1-p1-3-attacker");
+        let self_node = local.peer_id.to_node_id();
+        let actor = "svc.storm-guard";
+
+        let loc = RemoteActorLocation::new_with_peer(local_addr, local.peer_id.clone());
+        local
+            .register_actor_with_priority(actor.to_string(), loc, RegistrationPriority::Immediate)
+            .await
+            .unwrap();
+        {
+            let mut state = local.gossip_state.lock().await;
+            state.pending_changes.clear();
+            state.urgent_changes.clear();
+        }
+
+        // 1) Repeated saturated u64::MAX ActorRemoved frames MUST NOT amplify into ActorAdded storms.
+        let saturated = crate::VectorClock::new();
+        saturated.advance_to(self_node, u64::MAX);
+        saturated.advance_to(attacker.to_node_id(), u64::MAX);
+        for seq in 1..=10u64 {
+            local
+                .apply_delta_from(
+                    RegistryDelta {
+                        since_sequence: seq - 1,
+                        current_sequence: seq,
+                        changes: vec![RegistryChange::ActorRemoved {
+                            name: actor.to_string(),
+                            vector_clock: saturated.clone(),
+                            removing_node_id: attacker.to_node_id(),
+                            priority: RegistrationPriority::Normal,
+                        }],
+                        sender_peer_id: attacker.clone(),
+                        wall_clock_time: current_timestamp(),
+                        precise_timing_nanos: 0,
+                    },
+                    Some(test_addr(21_322)),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        {
+            let state = local.gossip_state.lock().await;
+            assert_eq!(
+                state.pending_changes.len() + state.urgent_changes.len(),
+                0,
+                "P1 #3: saturated u64::MAX ActorRemoved must not amplify into ActorAdded storm"
+            );
+        }
+
+        // 2) Oversized multi-node vector clock in ActorRemoved must not violate ensure_solo_change_fits
+        //    and repeated legitimate removals must deduplicate queued ActorAdded entries.
+        let huge_clock = crate::VectorClock::new();
+        for i in 0..80u32 {
+            let foreign = test_peer_id(&format!("qa1-p1-3-foreign-{i}")).to_node_id();
+            huge_clock.increment(foreign);
+        }
+        for seq in 11..=15u64 {
+            local
+                .apply_delta_from(
+                    RegistryDelta {
+                        since_sequence: seq - 1,
+                        current_sequence: seq,
+                        changes: vec![RegistryChange::ActorRemoved {
+                            name: actor.to_string(),
+                            vector_clock: huge_clock.clone(),
+                            removing_node_id: attacker.to_node_id(),
+                            priority: RegistrationPriority::Normal,
+                        }],
+                        sender_peer_id: attacker.clone(),
+                        wall_clock_time: current_timestamp(),
+                        precise_timing_nanos: 0,
+                    },
+                    Some(test_addr(21_322)),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let stored = local
+            .actor_state
+            .local_actors
+            .read_sync(actor, |_, l| l.clone())
+            .unwrap();
+        assert!(
+            local.ensure_solo_change_fits(actor, &stored).is_ok(),
+            "P1 #3: self-healed local actor must never exceed max_message_size frame budget"
+        );
+        {
+            let state = local.gossip_state.lock().await;
+            let queued_for_actor = state
+                .pending_changes
+                .iter()
+                .chain(state.urgent_changes.iter())
+                .filter(|c| matches!(c, RegistryChange::ActorAdded { name, .. } if name == actor))
+                .count();
+            assert!(
+                queued_for_actor <= 1,
+                "P1 #3: self-heal must deduplicate queued ActorAdded entries (got {queued_for_actor})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn qa1_p1_4_dead_alias_reap_migrates_peer_to_actors_to_surviving_alias() {
+        let mut config = test_config_with_seed("qa1-p1-4-migrate");
+        config.dead_peer_timeout = Duration::from_millis(50);
+        config.max_peer_failures = 3;
+        let registry = Arc::new(GossipRegistry::<()>::new(test_addr(21_330), config));
+        let actor_name = "icemining/migrated-service/v1";
+        let peer_id = test_peer_id("qa1-p1-4-peer");
+        let node_id = peer_id.to_node_id();
+        let dead_ephem = test_addr(51_331);
+        let live_ephem = test_addr(51_332);
+
+        let _live_conn = publish_connected_instance(&registry, &peer_id, live_ephem).await;
+
+        let loc = RemoteActorLocation::new_with_peer(live_ephem, peer_id.clone());
+        let _ = registry
+            .actor_state
+            .known_actors
+            .upsert_sync(actor_name.to_string(), loc);
+
+        {
+            let mut state = registry.gossip_state.lock().await;
+            let mut dead_peer = PeerInfo::local(dead_ephem);
+            dead_peer.node_id = Some(node_id);
+            dead_peer.inbound_observed = true;
+            dead_peer.transport_source_keyed = true;
+            dead_peer.failures = 3;
+            dead_peer.last_failure_time = Some(current_timestamp().saturating_sub(10));
+            dead_peer.last_failure_instant = Some(std::time::Instant::now() - Duration::from_secs(10));
+            state.peers.insert(dead_ephem, dead_peer);
+
+            let mut live_peer = PeerInfo::local(live_ephem);
+            live_peer.node_id = Some(node_id);
+            live_peer.inbound_observed = true;
+            live_peer.transport_source_keyed = true;
+            live_peer.failures = 0;
+            state.peers.insert(live_ephem, live_peer);
+
+            // Only dead_ephem holds the peer_to_actors attribution; live_ephem has not received FullSync yet!
+            state
+                .peer_to_actors
+                .entry(dead_ephem)
+                .or_default()
+                .insert(actor_name.to_string());
+        }
+
+        // First reap cleans up dead_ephem while migrating actor_name to live_ephem.
+        registry.cleanup_dead_peers().await;
+        assert!(read_known_actor(&registry, actor_name).is_some());
+        {
+            let state = registry.gossip_state.lock().await;
+            assert!(
+                state
+                    .peer_to_actors
+                    .get(&live_ephem)
+                    .is_some_and(|set| set.contains(actor_name)),
+                "P1 #4: dead alias reap MUST migrate surviving peer_to_actors entries to surviving alias"
+            );
+        }
+
+        // Now live_ephem also dies -> second reap MUST cleanly remove actor_name (not orphaned!).
+        registry.connection_pool.disconnect_connection_by_peer_id(&peer_id);
+        {
+            let mut state = registry.gossip_state.lock().await;
+            let live_peer = state.peers.get_mut(&live_ephem).unwrap();
+            live_peer.failures = 3;
+            live_peer.last_failure_time = Some(current_timestamp().saturating_sub(10));
+            live_peer.last_failure_instant = Some(std::time::Instant::now() - Duration::from_secs(10));
+        }
+        registry.cleanup_dead_peers().await;
+        assert!(
+            read_known_actor(&registry, actor_name).is_none(),
+            "P1 #4: once surviving alias also dies, migrated actor MUST be reaped"
+        );
+    }
+
+    #[tokio::test]
+    async fn qa1_p1_5_disconnected_inbound_alias_does_not_block_reap_and_failure_by_peer_id_marks_all_aliases()
+    {
+        let mut config = test_config_with_seed("qa1-p1-5-stale-inbound");
+        config.dead_peer_timeout = Duration::from_millis(50);
+        config.max_peer_failures = 3;
+        let registry = Arc::new(GossipRegistry::<()>::new(test_addr(21_340), config));
+        let actor_name = "icemining/stale-inbound-dead/v1";
+        let peer_id = test_peer_id("qa1-p1-5-peer");
+        let node_id = peer_id.to_node_id();
+        let dead_addr = test_addr(51_341);
+        let stale_inbound_ephem = test_addr(51_342);
+
+        let loc = RemoteActorLocation::new_with_peer(dead_addr, peer_id.clone());
+        let _ = registry
+            .actor_state
+            .known_actors
+            .upsert_sync(actor_name.to_string(), loc);
+
+        {
+            let mut state = registry.gossip_state.lock().await;
+            let mut dead_peer = PeerInfo::local(dead_addr);
+            dead_peer.node_id = Some(node_id);
+            dead_peer.failures = 3;
+            dead_peer.last_failure_time = Some(current_timestamp().saturating_sub(10));
+            dead_peer.last_failure_instant = Some(std::time::Instant::now() - Duration::from_secs(10));
+            state.peers.insert(dead_addr, dead_peer);
+
+            // Stale disconnected inbound ephemeral alias at failures = 0 with NO live connection!
+            let mut stale_ephem = PeerInfo::local(stale_inbound_ephem);
+            stale_ephem.node_id = Some(node_id);
+            stale_ephem.inbound_observed = true;
+            stale_ephem.transport_source_keyed = true;
+            stale_ephem.failures = 0;
+            state.peers.insert(stale_inbound_ephem, stale_ephem);
+
+            state
+                .peer_to_actors
+                .entry(dead_addr)
+                .or_default()
+                .insert(actor_name.to_string());
+        }
+
+        registry.cleanup_dead_peers().await;
+        assert!(
+            read_known_actor(&registry, actor_name).is_none(),
+            "P1 #5: stale disconnected inbound_observed alias at failures=0 MUST NOT block reaping genuinely dead peer"
+        );
+
+        // Part B: handle_peer_connection_failure_by_peer_id must mark ALL aliases of peer_id failed.
+        let peer_b = test_peer_id("qa1-p1-5-peer-b");
+        let node_b = peer_b.to_node_id();
+        let addr_b1 = test_addr(51_343);
+        let addr_b2 = test_addr(51_344);
+        {
+            let mut state = registry.gossip_state.lock().await;
+            let mut p1 = PeerInfo::local(addr_b1);
+            p1.node_id = Some(node_b);
+            p1.outbound_dial_success = true;
+            p1.failures = 0;
+            state.peers.insert(addr_b1, p1);
+
+            let mut p2 = PeerInfo::local(addr_b2);
+            p2.node_id = Some(node_b);
+            p2.inbound_observed = true;
+            p2.transport_source_keyed = true;
+            p2.failures = 0;
+            state.peers.insert(addr_b2, p2);
+        }
+        registry.connection_pool.set_discovered_peer_addr(&peer_b, addr_b1);
+        registry
+            .handle_peer_connection_failure_by_peer_id(&peer_b)
+            .await
+            .unwrap();
+        let state = registry.gossip_state.lock().await;
+        assert!(
+            state.peers.get(&addr_b1).unwrap().failures >= 3
+                && state.peers.get(&addr_b2).unwrap().failures >= 3,
+            "P1 #5: handle_peer_connection_failure_by_peer_id must mark ALL aliases of failed peer_id as failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn qa1_p1_6_pinned_dead_alias_with_live_sibling_preserves_side_tables_and_actors() {
+        let mut config = test_config_with_seed("qa1-p1-6-pinned");
+        config.dead_peer_timeout = Duration::from_millis(50);
+        config.max_peer_failures = 3;
+        let registry = Arc::new(GossipRegistry::<()>::new(test_addr(21_350), config));
+        let actor_name = "icemining/pinned-live-elsewhere/v1";
+        let peer_id = test_peer_id("qa1-p1-6-peer");
+        let node_id = peer_id.to_node_id();
+        let pinned_addr = test_addr(51_351);
+        let live_ephem = test_addr(51_352);
+
+        registry.configure_peer(peer_id.clone(), pinned_addr).await;
+        registry.set_peer_capabilities(pinned_addr, clock_caps());
+        let _live_conn = publish_connected_instance(&registry, &peer_id, live_ephem).await;
+
+        let loc = RemoteActorLocation::new_with_peer(pinned_addr, peer_id.clone());
+        let _ = registry
+            .actor_state
+            .known_actors
+            .upsert_sync(actor_name.to_string(), loc);
+
+        {
+            let mut state = registry.gossip_state.lock().await;
+            let mut pinned_peer = PeerInfo::local(pinned_addr);
+            pinned_peer.node_id = Some(node_id);
+            pinned_peer.failures = 3;
+            pinned_peer.last_failure_time = Some(current_timestamp().saturating_sub(10));
+            pinned_peer.last_failure_instant = Some(std::time::Instant::now() - Duration::from_secs(10));
+            state.peers.insert(pinned_addr, pinned_peer);
+
+            let mut live_peer = PeerInfo::local(live_ephem);
+            live_peer.node_id = Some(node_id);
+            live_peer.inbound_observed = true;
+            live_peer.transport_source_keyed = true;
+            live_peer.failures = 0;
+            state.peers.insert(live_ephem, live_peer);
+
+            state
+                .peer_to_actors
+                .entry(pinned_addr)
+                .or_default()
+                .insert(actor_name.to_string());
+        }
+
+        registry.cleanup_dead_peers().await;
+
+        assert!(
+            registry.peer_capabilities.contains_sync(&pinned_addr),
+            "P1 #6: pinned dead alias with live sibling must not have capabilities wiped on sweep"
+        );
+        assert!(
+            read_known_actor(&registry, actor_name).is_some(),
+            "P1 #6: actor must survive"
+        );
+        assert_eq!(
+            registry.registry_owner.routes_to(&pinned_addr),
+            Some(peer_id),
+            "P1 #6: pinned ownership must remain intact"
+        );
+        let state = registry.gossip_state.lock().await;
+        assert!(
+            state
+                .peer_to_actors
+                .get(&pinned_addr)
+                .is_some_and(|set| set.contains(actor_name)),
+            "P1 #6: pinned dead alias with live sibling must preserve peer_to_actors"
+        );
+    }
+
+    #[tokio::test]
+    async fn qa1_p1_7_relayed_in_session_explicit_unregister_blocks_same_session_delayed_resurrection()
+    {
+        let reg = GossipRegistry::<()>::new(
+            test_addr(21_360),
+            test_config_with_seed("qa1-p1-7-relayed-unreg"),
+        );
+        let actor = "icemining/relayed-in-session-unreg/v1";
+        let owner = test_peer_id("qa1-p1-7-owner");
+        let owner_node = owner.to_node_id();
+        let relay = test_peer_id("qa1-p1-7-relay");
+        let peer_addr = test_addr(21_361);
+        let session_source = test_addr(55_361);
+
+        // Establish confirmed restart session (epoch E2) for owner.
+        reg.add_peer_with_node_id(
+            peer_addr,
+            Some(owner_node),
+            crate::addr_ownership::ClaimKind::Verified,
+        )
+        .await;
+        reg.merge_full_sync(
+            HashMap::new(),
+            HashMap::new(),
+            owner.clone(),
+            peer_addr,
+            40,
+            current_timestamp(),
+        )
+        .await;
+        reg.arm_sequence_reset_for_new_session(
+            peer_addr,
+            owner_node,
+            session_source,
+            &owner,
+            &qa_r11_dummy_connection_instance(session_source),
+        )
+        .await;
+        reg.merge_full_sync_from(
+            HashMap::new(),
+            HashMap::new(),
+            owner.clone(),
+            peer_addr,
+            Some(session_source),
+            None,
+            1,
+            current_timestamp(),
+        )
+        .await;
+        let captured_epoch = {
+            let state = reg.gossip_state.lock().await;
+            let info = state.peers.get(&peer_addr).unwrap();
+            assert!(info.session_restart_confirmed);
+            info.current_session_epoch
+        };
+
+        // Owner registers actor in this restarted session (clock { owner: 1 }).
+        let loc_v1 = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
+        loc_v1.vector_clock.increment(owner_node);
+        reg.apply_delta_from(
+            RegistryDelta {
+                since_sequence: 0,
+                current_sequence: 1,
+                changes: vec![RegistryChange::ActorAdded {
+                    name: actor.to_string(),
+                    location: loc_v1.clone(),
+                    priority: RegistrationPriority::Normal,
+                }],
+                sender_peer_id: owner.clone(),
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            },
+            Some(session_source),
+            Some((peer_addr, captured_epoch)),
+        )
+        .await
+        .unwrap();
+        assert!(read_known_actor(&reg, actor).is_some());
+
+        // Owner explicitly unregisters actor in this session, delivered FIRST via RELAY peer!
+        let remove_vc = loc_v1.vector_clock.clone();
+        remove_vc.increment(owner_node);
+        reg.apply_delta(RegistryDelta {
+            since_sequence: 0,
+            current_sequence: 1,
+            changes: vec![RegistryChange::ActorRemoved {
+                name: actor.to_string(),
+                vector_clock: remove_vc,
+                removing_node_id: owner_node,
+                priority: RegistrationPriority::Normal,
+            }],
+            sender_peer_id: relay,
+            wall_clock_time: current_timestamp(),
+            precise_timing_nanos: 0,
+        })
+        .await
+        .unwrap();
+        assert!(read_known_actor(&reg, actor).is_none());
+
+        // Delayed same-session ActorAdded from owner MUST NOT resurrect the explicitly unregistered actor!
+        reg.apply_delta_from(
+            RegistryDelta {
+                since_sequence: 0,
+                current_sequence: 1,
+                changes: vec![RegistryChange::ActorAdded {
+                    name: actor.to_string(),
+                    location: loc_v1,
+                    priority: RegistrationPriority::Normal,
+                }],
+                sender_peer_id: owner,
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            },
+            Some(session_source),
+            Some((peer_addr, captured_epoch)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            read_known_actor(&reg, actor).is_none(),
+            "P1 #7: relayed in-session ExplicitUnregister MUST block delayed same-session ActorAdded resurrection"
+        );
+    }
+
+    #[tokio::test]
+    async fn qa1_p2_8_full_sync_self_actor_heal_advances_live_local_actor() {
+        let local_addr = test_addr(21_371);
+        let peer_b_addr = test_addr(21_372);
+        let local = GossipRegistry::<()>::new(local_addr, test_config_with_seed("qa1-p2-8-local"));
+        let peer_b = test_peer_id("qa1-p2-8-peer-b");
+        let self_node = local.peer_id.to_node_id();
+        let actor = "icemining/ntp-self-heal/v1";
+
+        let loc = RemoteActorLocation::new_with_peer(local_addr, local.peer_id.clone());
+        local.register_actor(actor.to_string(), loc).await.unwrap();
+        let initial_loc = local
+            .actor_state
+            .local_actors
+            .read_sync(actor, |_, l| l.clone())
+            .unwrap();
+        let future_self_clock = initial_loc
+            .vector_clock
+            .get(&self_node)
+            .saturating_add(5_000_000_000);
+        let reflected = RemoteActorLocation::new_with_peer(local_addr, local.peer_id.clone());
+        reflected
+            .vector_clock
+            .advance_to(self_node, future_self_clock);
+
+        {
+            let mut state = local.gossip_state.lock().await;
+            state.pending_changes.clear();
+            state.urgent_changes.clear();
+        }
+
+        local
+            .merge_full_sync(
+                HashMap::new(),
+                HashMap::from([(actor.to_string(), reflected)]),
+                peer_b,
+                peer_b_addr,
+                1,
+                current_timestamp(),
+            )
+            .await;
+
+        let healed = local
+            .actor_state
+            .local_actors
+            .read_sync(actor, |_, l| l.clone())
+            .unwrap();
+        assert!(
+            healed.vector_clock.get(&self_node) > future_self_clock,
+            "P2 #8: FullSync carrying higher pre-restart self clock must advance already-registered local_actors[name]"
+        );
+    }
+
+    // =========================================================================
+    // QA Round 2 RED-First TDD tests (R2-P1-1 through R2-P1-4)
+    // =========================================================================
+
+    #[tokio::test]
+    async fn qa2_p1_1_reflected_equal_clock_full_sync_and_delta_do_not_trigger_self_heal_feedback_loop()
+    {
+        let local_addr = test_addr(21_401);
+        let peer_b_addr = test_addr(21_402);
+        let local = GossipRegistry::<()>::new(local_addr, test_config_with_seed("qa2-p1-1-local"));
+        let peer_b = test_peer_id("qa2-p1-1-peer-b");
+        let actor = "icemining/steady-state-actor/v1";
+
+        let loc = RemoteActorLocation::new_with_peer(local_addr, local.peer_id.clone());
+        local
+            .register_actor_with_priority(actor.to_string(), loc, RegistrationPriority::Immediate)
+            .await
+            .unwrap();
+        let initial_loc = local
+            .actor_state
+            .local_actors
+            .read_sync(actor, |_, l| l.clone())
+            .unwrap();
+        let initial_clock = initial_loc.vector_clock.clone();
+
+        {
+            let mut state = local.gossip_state.lock().await;
+            state.pending_changes.clear();
+            state.urgent_changes.clear();
+        }
+
+        // 1) Reflected FullSync carrying our exact current clock (ClockOrdering::Equal).
+        local
+            .merge_full_sync(
+                HashMap::new(),
+                HashMap::from([(actor.to_string(), initial_loc.clone())]),
+                peer_b.clone(),
+                peer_b_addr,
+                1,
+                current_timestamp(),
+            )
+            .await;
+
+        let after_full_sync = local
+            .actor_state
+            .local_actors
+            .read_sync(actor, |_, l| l.vector_clock.clone())
+            .unwrap();
+        assert_eq!(
+            after_full_sync.compare(&initial_clock),
+            crate::ClockOrdering::Equal,
+            "R2-P1-1: reflected equal-clock FullSync must NOT bump local actor clock"
+        );
+        {
+            let state = local.gossip_state.lock().await;
+            assert!(
+                state.pending_changes.is_empty() && state.urgent_changes.is_empty(),
+                "R2-P1-1: reflected equal-clock FullSync must NOT re-enqueue ActorAdded"
+            );
+        }
+
+        // 2) Reflected DeltaGossip ActorAdded carrying our exact current clock (ClockOrdering::Equal).
+        local
+            .apply_delta(RegistryDelta {
+                since_sequence: 0,
+                current_sequence: 1,
+                changes: vec![RegistryChange::ActorAdded {
+                    name: actor.to_string(),
+                    location: initial_loc,
+                    priority: RegistrationPriority::Immediate,
+                }],
+                sender_peer_id: peer_b,
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            })
+            .await
+            .unwrap();
+
+        let after_delta = local
+            .actor_state
+            .local_actors
+            .read_sync(actor, |_, l| l.vector_clock.clone())
+            .unwrap();
+        assert_eq!(
+            after_delta.compare(&initial_clock),
+            crate::ClockOrdering::Equal,
+            "R2-P1-1: reflected equal-clock ActorAdded must NOT bump local actor clock"
+        );
+        {
+            let state = local.gossip_state.lock().await;
+            assert!(
+                state.pending_changes.is_empty() && state.urgent_changes.is_empty(),
+                "R2-P1-1: reflected equal-clock ActorAdded must NOT re-enqueue ActorAdded"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn qa2_p1_2_self_heal_respects_compact_budget_and_cooldown_against_storm() {
+        // Part A: compact_admission_bytes budget must NOT be exceeded by merging untrusted foreign keys.
+        let mut cfg = test_config_with_seed("qa2-p1-2-budget");
+        cfg.max_message_size = 1536;
+        let local_addr = test_addr(21_411);
+        let local = GossipRegistry::<()>::new(local_addr, cfg.clone());
+        let attacker = test_peer_id("qa2-p1-2-attacker");
+
+        // Fill compact admission near max_message_size with legitimate local actors.
+        let mut registered_names = Vec::new();
+        for i in 0..30 {
+            let name = format!("svc/budget-fill-{i:02}");
+            let loc = RemoteActorLocation::new_with_peer(local_addr, local.peer_id.clone());
+            if local.register_actor(name.clone(), loc).await.is_ok() {
+                registered_names.push(name);
+            } else {
+                break;
+            }
+        }
+        assert!(!registered_names.is_empty());
+        let target_actor = registered_names[0].clone();
+
+        // Build an ActorRemoved with 15 foreign keys (fits solo frame, but adding 15*48=720 bytes
+        // to compact_admission_bytes would blow past max_message_size = 1536!).
+        let foreign_bloat = crate::VectorClock::new();
+        for i in 0..15u32 {
+            let foreign = test_peer_id(&format!("qa2-p1-2-foreign-{i}")).to_node_id();
+            foreign_bloat.increment(foreign);
+        }
+        local
+            .apply_delta(RegistryDelta {
+                since_sequence: 0,
+                current_sequence: 1,
+                changes: vec![RegistryChange::ActorRemoved {
+                    name: target_actor.clone(),
+                    vector_clock: foreign_bloat,
+                    removing_node_id: attacker.to_node_id(),
+                    priority: RegistrationPriority::Normal,
+                }],
+                sender_peer_id: attacker.clone(),
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            })
+            .await
+            .unwrap();
+
+        {
+            let state = local.gossip_state.lock().await;
+            assert!(
+                crate::framing::reject_oversize_for_inline_send(
+                    crate::framing::GOSSIP_HEADER_LEN,
+                    state.compact_admission_bytes,
+                    cfg.max_message_size,
+                )
+                .is_ok(),
+                "R2-P1-2: self-heal foreign-key merge must NOT bloat compact_admission_bytes ({}) past max_message_size ({})",
+                state.compact_admission_bytes,
+                cfg.max_message_size
+            );
+        }
+
+        // Part B: per-actor cooldown prevents per-packet broadcast storms.
+        let local2 = GossipRegistry::<()>::new(
+            test_addr(21_412),
+            test_config_with_seed("qa2-p1-2-cooldown"),
+        );
+        let actor2 = "svc/cooldown-actor";
+        let loc2 = RemoteActorLocation::new_with_peer(test_addr(21_412), local2.peer_id.clone());
+        local2
+            .register_actor(actor2.to_string(), loc2)
+            .await
+            .unwrap();
+        {
+            let mut state = local2.gossip_state.lock().await;
+            state.pending_changes.clear();
+            state.urgent_changes.clear();
+        }
+
+        let current_vc = local2
+            .actor_state
+            .local_actors
+            .read_sync(actor2, |_, l| l.vector_clock.clone())
+            .unwrap();
+        let rem1 = current_vc.clone();
+        rem1.increment(local2.peer_id.to_node_id());
+        local2
+            .apply_delta(RegistryDelta {
+                since_sequence: 0,
+                current_sequence: 1,
+                changes: vec![RegistryChange::ActorRemoved {
+                    name: actor2.to_string(),
+                    vector_clock: rem1,
+                    removing_node_id: attacker.to_node_id(),
+                    priority: RegistrationPriority::Normal,
+                }],
+                sender_peer_id: attacker.clone(),
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            })
+            .await
+            .unwrap();
+        {
+            let mut state = local2.gossip_state.lock().await;
+            assert_eq!(state.pending_changes.len(), 1, "first self-heal should enqueue");
+            state.pending_changes.clear();
+        }
+
+        // Immediate second dominating removal within cooldown window must be rate-limited.
+        let updated_vc = local2
+            .actor_state
+            .local_actors
+            .read_sync(actor2, |_, l| l.vector_clock.clone())
+            .unwrap();
+        let rem2 = updated_vc.clone();
+        rem2.increment(local2.peer_id.to_node_id());
+        local2
+            .apply_delta(RegistryDelta {
+                since_sequence: 1,
+                current_sequence: 2,
+                changes: vec![RegistryChange::ActorRemoved {
+                    name: actor2.to_string(),
+                    vector_clock: rem2,
+                    removing_node_id: attacker.to_node_id(),
+                    priority: RegistrationPriority::Normal,
+                }],
+                sender_peer_id: attacker,
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            })
+            .await
+            .unwrap();
+        {
+            let state = local2.gossip_state.lock().await;
+            assert!(
+                state.pending_changes.is_empty() && state.urgent_changes.is_empty(),
+                "R2-P1-2: second immediate self-heal within cooldown window must be rate-limited"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn qa2_p1_3_same_address_reconnect_in_reap_window_preserves_peer_and_actors() {
+        let mut config = test_config_with_seed("qa2-p1-3-same-addr");
+        config.dead_peer_timeout = Duration::from_millis(50);
+        config.max_peer_failures = 3;
+        let registry = Arc::new(GossipRegistry::<()>::new(test_addr(21_420), config.clone()));
+        let peer_addr = test_addr(51_421);
+        let peer_id = test_peer_id("qa2-p1-3-peer");
+        let node_id = peer_id.to_node_id();
+        let actor_name = "icemining/same-addr-reconnect/v1";
+
+        let _ = registry
+            .add_peer_with_node_id(
+                peer_addr,
+                Some(node_id),
+                crate::addr_ownership::ClaimKind::Verified,
+            )
+            .await;
+
+        let evidence_before = std::time::Instant::now() - Duration::from_secs(10);
+        let loc = RemoteActorLocation::new_with_peer(peer_addr, peer_id.clone());
+        let _ = registry
+            .actor_state
+            .known_actors
+            .upsert_sync(actor_name.to_string(), loc);
+        {
+            let mut state = registry.gossip_state.lock().await;
+            let peer = state.peers.get_mut(&peer_addr).unwrap();
+            peer.failures = 3;
+            peer.last_failure_time = Some(current_timestamp().saturating_sub(10));
+            peer.last_failure_instant = Some(evidence_before);
+            state
+                .peer_to_actors
+                .entry(peer_addr)
+                .or_default()
+                .insert(actor_name.to_string());
+        }
+
+        let ownership = registry.registry_owner.ownership_token(&peer_addr);
+        let pin_owner = registry.registry_owner.pin_owner(&peer_addr);
+        let reservation = registry
+            .registry_owner
+            .reserve_for_reap(
+                peer_addr,
+                evidence_before,
+                ownership,
+                pin_owner,
+                Some(peer_id.clone()),
+            )
+            .await
+            .expect("reservation must succeed");
+
+        // Hold gossip_state lock so reap_reserved_candidates passes its pre-lock
+        // has_connection check and try_consume(), then suspends on gossip_state.
+        let guard = registry.gossip_state.lock().await;
+        let reg_for_sweep = registry.clone();
+        let peer_id_for_sweep = peer_id.clone();
+        let dead_timeout = config.dead_peer_timeout;
+        let sweep_task = tokio::spawn(async move {
+            reg_for_sweep
+                .reap_reserved_candidates(
+                    vec![(peer_addr, Some(peer_id_for_sweep), evidence_before, reservation)],
+                    dead_timeout,
+                )
+                .await;
+        });
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+
+        // Same-address reconnect lands while sweep is blocked waiting on gossip_state!
+        let _live_conn = publish_connected_instance(&registry, &peer_id, peer_addr).await;
+        drop(guard);
+        sweep_task.await.expect("sweep task must not panic");
+
+        assert!(
+            read_known_actor(&registry, actor_name).is_some(),
+            "R2-P1-3: same-address reconnect during reap must preserve live actor"
+        );
+        assert_eq!(
+            registry.registry_owner.routes_to(&peer_addr),
+            Some(peer_id),
+            "R2-P1-3: same-address reconnect during reap must preserve address ownership"
+        );
+        let state = registry.gossip_state.lock().await;
+        assert!(
+            state.peers.contains_key(&peer_addr),
+            "R2-P1-3: same-address reconnect during reap must NOT delete peer_addr from peers"
+        );
+        assert!(
+            state
+                .peer_to_actors
+                .get(&peer_addr)
+                .is_some_and(|set| set.contains(actor_name)),
+            "R2-P1-3: same-address reconnect during reap must NOT orphan peer_to_actors"
+        );
+    }
+
+    #[tokio::test]
+    async fn qa2_p1_4_lagging_pre_restart_relayed_explicit_unregister_does_not_poison_new_session_epoch()
+    {
+        let reg = GossipRegistry::<()>::new(
+            test_addr(21_430),
+            test_config_with_seed("qa2-p1-4-receiver"),
+        );
+        let actor = "icemining/lagging-relay-unreg/v1";
+        let owner = test_peer_id("qa2-p1-4-owner");
+        let owner_node = owner.to_node_id();
+        let relay = test_peer_id("qa2-p1-4-relay");
+        let peer_addr = test_addr(21_431);
+        let session1_source = test_addr(55_431);
+        let session2_source = test_addr(55_432);
+
+        // Session 1 (epoch E1): owner connects and registers actor at clock { owner: 1 }.
+        reg.add_peer_with_node_id(
+            peer_addr,
+            Some(owner_node),
+            crate::addr_ownership::ClaimKind::Verified,
+        )
+        .await;
+        reg.arm_sequence_reset_for_new_session(
+            peer_addr,
+            owner_node,
+            session1_source,
+            &owner,
+            &qa_r11_dummy_connection_instance(session1_source),
+        )
+        .await;
+        let epoch_1 = {
+            let state = reg.gossip_state.lock().await;
+            state.peers.get(&peer_addr).unwrap().current_session_epoch
+        };
+        let loc_e1 = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
+        loc_e1.vector_clock.increment(owner_node);
+        reg.apply_delta_from(
+            RegistryDelta {
+                since_sequence: 0,
+                current_sequence: 40,
+                changes: vec![RegistryChange::ActorAdded {
+                    name: actor.to_string(),
+                    location: loc_e1.clone(),
+                    priority: RegistrationPriority::Normal,
+                }],
+                sender_peer_id: owner.clone(),
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            },
+            Some(session1_source),
+            Some((peer_addr, epoch_1)),
+        )
+        .await
+        .unwrap();
+        reg.merge_full_sync_from(
+            HashMap::from([(actor.to_string(), loc_e1.clone())]),
+            HashMap::new(),
+            owner.clone(),
+            peer_addr,
+            Some(session1_source),
+            None,
+            40,
+            current_timestamp(),
+        )
+        .await;
+        assert!(read_known_actor(&reg, actor).is_some());
+
+        // Session 1 shuts down cleanly, sending ActorRemoved({ owner: 2 }) to relay (delayed).
+        // Meanwhile owner restarts into Session 2 (epoch E2) with confirmed sequence reset 1 < 40!
+        reg.arm_sequence_reset_for_new_session(
+            peer_addr,
+            owner_node,
+            session2_source,
+            &owner,
+            &qa_r11_dummy_connection_instance(session2_source),
+        )
+        .await;
+        // Session 2 sends its initial FullSync (sequence 1 < 40) confirming restart, still
+        // before re-registering actor (or before actor arrives).
+        reg.merge_full_sync_from(
+            HashMap::from([(actor.to_string(), loc_e1.clone())]),
+            HashMap::new(),
+            owner.clone(),
+            peer_addr,
+            Some(session2_source),
+            None,
+            1,
+            current_timestamp(),
+        )
+        .await;
+        let epoch_2 = {
+            let state = reg.gossip_state.lock().await;
+            let info = state.peers.get(&peer_addr).unwrap();
+            assert!(info.session_restart_confirmed);
+            assert_ne!(info.current_session_epoch, epoch_1);
+            info.current_session_epoch
+        };
+
+        // Now the LAGGING pre-restart ActorRemoved({ owner: 2 }) from Session 1 arrives via relay!
+        let stale_e1_remove_vc = loc_e1.vector_clock.clone();
+        stale_e1_remove_vc.increment(owner_node);
+        reg.apply_delta(RegistryDelta {
+            since_sequence: 0,
+            current_sequence: 1,
+            changes: vec![RegistryChange::ActorRemoved {
+                name: actor.to_string(),
+                vector_clock: stale_e1_remove_vc,
+                removing_node_id: owner_node,
+                priority: RegistrationPriority::Normal,
+            }],
+            sender_peer_id: relay,
+            wall_clock_time: current_timestamp(),
+            precise_timing_nanos: 0,
+        })
+        .await
+        .unwrap();
+        assert!(read_known_actor(&reg, actor).is_none());
+
+        // Now restarted Session 2 re-registers actor (even with backward-stepped low clock { owner: 1 }).
+        // Because the actor removed by the lagging relay was installed in Session 1 (epoch_1),
+        // the tombstone MUST NOT have been misattributed to Session 2 (epoch_2)!
+        let loc_e2 = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
+        loc_e2.vector_clock.increment(owner_node);
+        reg.apply_delta_from(
+            RegistryDelta {
+                since_sequence: 0,
+                current_sequence: 2,
+                changes: vec![RegistryChange::ActorAdded {
+                    name: actor.to_string(),
+                    location: loc_e2,
+                    priority: RegistrationPriority::Normal,
+                }],
+                sender_peer_id: owner,
+                wall_clock_time: current_timestamp(),
+                precise_timing_nanos: 0,
+            },
+            Some(session2_source),
+            Some((peer_addr, epoch_2)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            read_known_actor(&reg, actor).is_some(),
+            "R2-P1-4: lagging pre-restart relayed ExplicitUnregister from epoch_1 must NOT poison epoch_2 recovery"
+        );
+    }
+
+    // =========================================================================
+    // Blast-Radius Adversarial QA Audit RED->GREEN Regression Tests
+    // =========================================================================
+
+    #[tokio::test]
+    async fn audit_red_p0_1_should_use_delta_and_prepare_round_use_last_sent_sequence() {
+        let mut config = test_config_with_seed("p0-1-last-sent-seq");
+        config.small_cluster_threshold = 2;
+        config.full_sync_interval = 3;
+        config.max_gossip_peers = 10;
+        let reg = GossipRegistry::<()>::new(test_addr(41_001), config);
+
+        // Add enough healthy peers so we are above small_cluster_threshold
+        let target_peer = test_peer_id("p0-1-target");
+        let target_addr = test_addr(41_002);
+        reg.add_peer_with_node_id(
+            target_addr,
+            Some(target_peer.to_node_id()),
+            crate::addr_ownership::ClaimKind::Verified,
+        )
+        .await;
+        // Add 2 extra healthy peers (total 3 peers = 4 healthy nodes > small_cluster_threshold = 2;
+        // adaptive_fanout >= 3 guarantees all 3 peers including target_addr are selected).
+        for i in 0..2 {
+            reg.add_peer(test_addr(41_010 + i)).await;
+        }
+
+        // Register a local actor so local gossip_sequence will become 1 on prepare_gossip_round
+        let local_loc = RemoteActorLocation::new_with_peer(test_addr(41_001), reg.peer_id.clone());
+        reg.register_actor("p0_1_local_actor".to_string(), local_loc)
+            .await
+            .unwrap();
+
+        // Simulate a peer that has sent us a HIGH inbound sequence (last_sequence = 500),
+        // while we have NEVER sent anything to it yet (last_sent_sequence = 0).
+        {
+            let mut state = reg.gossip_state.lock().await;
+            let info = state.peers.get_mut(&target_addr).unwrap();
+            info.last_sequence = 500;
+            info.last_sent_sequence = 0;
+            info.consecutive_deltas = 0;
+        }
+
+        // Prepare round: because last_sent_sequence == 0, we MUST deliver p0_1_local_actor!
+        // Buggy code uses last_sequence (500), computes since_sequence=500, and sends an empty
+        // delta (or skips actor maps) without p0_1_local_actor!
+        let tasks = reg.prepare_gossip_round().await.unwrap();
+        let target_task = tasks
+            .iter()
+            .find(|t| t.peer_addr == target_addr)
+            .expect("target peer must receive a gossip task");
+        let delivered_local_actor = match &target_task.message {
+            RegistryMessage::DeltaGossip { delta, .. } => {
+                assert_eq!(
+                    delta.since_sequence, 0,
+                    "P0-1: delta must use last_sent_sequence (0), not remote last_sequence (500)"
+                );
+                delta.changes.iter().any(|c| match c {
+                    RegistryChange::ActorAdded { name, .. } => name == "p0_1_local_actor",
+                    _ => false,
+                })
+            }
+            RegistryMessage::FullSync { local_actors, .. } => local_actors
+                .iter()
+                .any(|(name, _)| name == "p0_1_local_actor"),
+            _ => false,
+        };
+        assert!(
+            delivered_local_actor,
+            "P0-1: peer with last_sent_sequence == 0 must receive local actor even if remote last_sequence == 500"
+        );
+
+        // Apply successful send result -> last_sent_sequence updates, consecutive_deltas increments on DeltaGossip
+        let sent_seq = target_task.current_sequence;
+        let was_delta = matches!(target_task.message, RegistryMessage::DeltaGossip { .. });
+        reg.apply_gossip_results(vec![GossipResult {
+            peer_addr: target_addr,
+            sent_sequence: sent_seq,
+            outcome: Ok(None),
+        }])
+        .await;
+        {
+            let state = reg.gossip_state.lock().await;
+            let info = state.peers.get(&target_addr).unwrap();
+            assert_eq!(info.last_sent_sequence, sent_seq);
+            assert_eq!(
+                info.consecutive_deltas,
+                if was_delta { 1 } else { 0 },
+                "P0-1: outbound apply_gossip_results must track consecutive_deltas"
+            );
+        }
+
+        // Now simulate a peer restart (lower-sequence FullSync on armed connection):
+        // last_sent_sequence and consecutive_deltas MUST reset to 0 so the restarted peer
+        // gets a full bootstrap on the next outbound round.
+        let new_session_src = test_addr(41_099);
+        let live_conn = qa_r11_dummy_connection_instance(new_session_src);
+        reg.arm_sequence_reset_for_new_session(
+            target_addr,
+            target_peer.to_node_id(),
+            new_session_src,
+            &target_peer,
+            &live_conn,
+        )
+        .await;
+        assert!(
+            reg.merge_full_sync_from(
+                HashMap::new(),
+                HashMap::new(),
+                target_peer.clone(),
+                target_addr,
+                Some(new_session_src),
+                Some(new_session_src),
+                1, // lower than last_sequence (500) -> confirmed restart
+                current_timestamp(),
+            )
+            .await
+        );
+        {
+            let state = reg.gossip_state.lock().await;
+            let info = state.peers.get(&target_addr).unwrap();
+            assert!(info.session_restart_confirmed);
+            assert_eq!(info.last_sequence, 1);
+            assert_eq!(
+                info.last_sent_sequence, 0,
+                "P0-1: peer restart must reset last_sent_sequence to 0"
+            );
+            assert_eq!(
+                info.consecutive_deltas, 0,
+                "P0-1: peer restart must reset consecutive_deltas to 0"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_red_p1_2_migrate_peer_entry_preserves_restart_confirmed_and_epoch_sequence() {
+        let reg = GossipRegistry::<()>::new(test_addr(41_100), test_config());
+        let old_addr = test_addr(41_101);
+        let bind_addr = test_addr(41_102);
+        let node_id = test_peer_id("p1-2-migrate").to_node_id();
+
+        // Case A: existing at bind_addr has NEWER epoch with confirmed restart and low sequence,
+        // moved at old_addr has OLDER epoch with pre-restart high sequence.
+        {
+            let mut moved = peer_info_with_node_id(old_addr, node_id);
+            moved.current_session_epoch = 3;
+            moved.session_restart_confirmed = false;
+            moved.last_sequence = 50;
+            moved.last_sent_sequence = 40;
+
+            let mut existing = peer_info_with_node_id(bind_addr, node_id);
+            existing.current_session_epoch = 7;
+            existing.session_restart_confirmed = true;
+            existing.last_sequence = 1;
+            existing.last_sent_sequence = 0;
+
+            let mut state = reg.gossip_state.lock().await;
+            state.peers.insert(old_addr, moved);
+            state.peers.insert(bind_addr, existing);
+            state.migrate_peer_entry(old_addr, bind_addr);
+
+            let migrated = state.peers.get(&bind_addr).unwrap();
+            assert!(
+                migrated.session_restart_confirmed,
+                "P1-2: newer existing epoch's session_restart_confirmed must be preserved"
+            );
+            assert_eq!(
+                migrated.last_sequence, 1,
+                "P1-2: older moved epoch's last_sequence must not clobber newer existing epoch via max()"
+            );
+            assert_eq!(
+                migrated.last_sent_sequence, 0,
+                "P1-2: older moved epoch's last_sent_sequence must not clobber newer existing epoch via max()"
+            );
+        }
+
+        // Case B (symmetric): moved has NEWER epoch with confirmed restart and low sequence,
+        // existing has OLDER epoch with pre-restart high sequence.
+        {
+            let mut moved = peer_info_with_node_id(old_addr, node_id);
+            moved.current_session_epoch = 9;
+            moved.session_restart_confirmed = true;
+            moved.last_sequence = 2;
+            moved.last_sent_sequence = 0;
+
+            let mut existing = peer_info_with_node_id(bind_addr, node_id);
+            existing.current_session_epoch = 4;
+            existing.session_restart_confirmed = false;
+            existing.last_sequence = 80;
+            existing.last_sent_sequence = 70;
+
+            let mut state = reg.gossip_state.lock().await;
+            state.peers.clear();
+            state.peers.insert(old_addr, moved);
+            state.peers.insert(bind_addr, existing);
+            state.migrate_peer_entry(old_addr, bind_addr);
+
+            let migrated = state.peers.get(&bind_addr).unwrap();
+            assert!(
+                migrated.session_restart_confirmed,
+                "P1-2: newer moved epoch's session_restart_confirmed must be preserved"
+            );
+            assert_eq!(
+                migrated.last_sequence, 2,
+                "P1-2: older existing epoch's last_sequence must not clobber newer moved epoch via max()"
+            );
+            assert_eq!(
+                migrated.last_sent_sequence, 0,
+                "P1-2: older existing epoch's last_sent_sequence must not clobber newer moved epoch via max()"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_red_p1_3_unregister_actor_acquires_gossip_state_before_local_remove() {
+        let reg = Arc::new(GossipRegistry::<()>::new(test_addr(41_110), test_config()));
+        let loc = RemoteActorLocation::new_with_peer(test_addr(41_110), reg.peer_id.clone());
+        reg.register_actor("p1_3_actor".to_string(), loc)
+            .await
+            .unwrap();
+
+        // Hold gossip_state lock and spawn unregister_actor.
+        let guard = reg.gossip_state.lock().await;
+        let reg_clone = Arc::clone(&reg);
+        let unreg_task = tokio::spawn(async move { reg_clone.unregister_actor("p1_3_actor").await });
+
+        // Give the spawned task plenty of scheduler turns to run up to the lock.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(
+            reg.actor_state.local_actors.contains_sync("p1_3_actor"),
+            "P1-3: unregister_actor must NOT remove from local_actors before acquiring gossip_state lock"
+        );
+
+        drop(guard);
+        let removed = unreg_task.await.unwrap().unwrap();
+        assert!(removed.is_some());
+        assert!(!reg.actor_state.local_actors.contains_sync("p1_3_actor"));
+    }
+
+    #[tokio::test]
+    async fn audit_red_p1_4_vector_clock_gc_preserves_multihop_owners_and_tombstone_nodes() {
+        let mut config = test_config_with_seed("p1-4-vc-gc");
+        config.vector_clock_retention_period = Duration::from_secs(1);
+        config.max_peer_failures = 2;
+        let reg = GossipRegistry::<()>::new(test_addr(41_120), config);
+
+        // Multi-hop peer C (NOT in gossip_state.peers) owns a known actor.
+        let multihop_owner = test_peer_id("p1-4-multihop-owner");
+        let multihop_node = multihop_owner.to_node_id();
+        let multihop_loc =
+            RemoteActorLocation::new_with_peer(test_addr(41_125), multihop_owner.clone());
+        multihop_loc.vector_clock.advance_to(multihop_node, 5);
+        let _ = reg
+            .actor_state
+            .known_actors
+            .upsert_sync("p1_4_multihop_actor".to_string(), multihop_loc);
+
+        // Local actor has a multi-hop observer node ID in its vector clock.
+        let multihop_observer = test_peer_id("p1-4-multihop-observer").to_node_id();
+        let local_loc = RemoteActorLocation::new_with_peer(test_addr(41_120), reg.peer_id.clone());
+        local_loc.vector_clock.advance_to(multihop_observer, 3);
+        reg.register_actor("p1_4_local_actor".to_string(), local_loc)
+            .await
+            .unwrap();
+
+        // Add a positively dead direct peer beyond retention period (no live actors / tombstones).
+        let dead_peer = test_peer_id("p1-4-dead-direct");
+        let dead_node = dead_peer.to_node_id();
+        let dead_addr = test_addr(41_129);
+        {
+            let mut state = reg.gossip_state.lock().await;
+            let mut dead_info = peer_info_with_node_id(dead_addr, dead_node);
+            dead_info.failures = 5;
+            dead_info.last_failure_time = Some(current_timestamp().saturating_sub(3600));
+            state.peers.insert(dead_addr, dead_info);
+        }
+        // Attach the dead_node entry to local actor clock so we verify dead peers ARE pruned.
+        reg.actor_state
+            .local_actors
+            .read_sync("p1_4_local_actor", |_, loc| {
+                loc.vector_clock.advance_to(dead_node, 7);
+            });
+
+        reg.run_vector_clock_gc().await;
+
+        let multihop_clock_after = reg
+            .actor_state
+            .known_actors
+            .read_sync("p1_4_multihop_actor", |_, loc| {
+                loc.vector_clock.get(&multihop_node)
+            })
+            .unwrap();
+        assert_eq!(
+            multihop_clock_after, 5,
+            "P1-4: run_vector_clock_gc must NOT strip multi-hop owner's own node_id"
+        );
+
+        let (observer_after, dead_after) = reg
+            .actor_state
+            .local_actors
+            .read_sync("p1_4_local_actor", |_, loc| {
+                (
+                    loc.vector_clock.get(&multihop_observer),
+                    loc.vector_clock.get(&dead_node),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            observer_after, 3,
+            "P1-4: run_vector_clock_gc must NOT strip non-direct observer node_id from local_actors"
+        );
+        assert_eq!(
+            dead_after, 0,
+            "P1-4: positively dead peer beyond retention period should still be pruned"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_red_p1_5_all_four_known_actors_removal_paths_bump_pubsub_revision() {
+        // Path 1: cleanup_dead_peers / reap_reserved_candidates
+        {
+            let mut config = test_config_with_seed("p1-5-reap");
+            config.dead_peer_timeout = Duration::from_millis(1);
+            config.max_peer_failures = 1;
+            let reg = GossipRegistry::<()>::new(test_addr(41_130), config);
+            let peer = test_peer_id("p1-5-peer-1");
+            let addr = test_addr(41_131);
+            reg.add_peer_with_node_id(
+                addr,
+                Some(peer.to_node_id()),
+                crate::addr_ownership::ClaimKind::Verified,
+            )
+            .await;
+            let interest = crate::pubsub::interest_name(1001, &peer);
+            let loc = RemoteActorLocation::new_with_peer(addr, peer.clone());
+            let _ = reg.actor_state.known_actors.upsert_sync(interest.clone(), loc);
+            {
+                let mut state = reg.gossip_state.lock().await;
+                state.peer_to_actors.entry(addr).or_default().insert(interest);
+                let info = state.peers.get_mut(&addr).unwrap();
+                info.failures = 3;
+                info.last_failure_time = Some(current_timestamp().saturating_sub(60));
+                info.last_failure_instant =
+                    Some(std::time::Instant::now() - Duration::from_secs(60));
+            }
+            let rev_before = reg.actor_state.pubsub_routing_revision();
+            reg.cleanup_dead_peers().await;
+            assert!(
+                reg.actor_state.pubsub_routing_revision() > rev_before,
+                "P1-5 path 1: reap_reserved_candidates must bump pubsub_routing_revision"
+            );
+        }
+
+        // Path 2: cleanup_stale_actors
+        {
+            let mut config = test_config_with_seed("p1-5-stale");
+            config.actor_ttl = Duration::from_secs(1);
+            let reg = GossipRegistry::<()>::new(test_addr(41_132), config);
+            let peer = test_peer_id("p1-5-peer-2");
+            let addr = test_addr(41_133);
+            let interest = crate::pubsub::interest_name(1002, &peer);
+            let mut loc = RemoteActorLocation::new_with_peer(addr, peer.clone());
+            loc.wall_clock_time = current_timestamp().saturating_sub(3600);
+            let _ = reg.actor_state.known_actors.upsert_sync(interest, loc);
+            let rev_before = reg.actor_state.pubsub_routing_revision();
+            reg.cleanup_stale_actors().await;
+            assert!(
+                reg.actor_state.pubsub_routing_revision() > rev_before,
+                "P1-5 path 2: cleanup_stale_actors must bump pubsub_routing_revision"
+            );
+        }
+
+        // Path 3: enforce_bounds
+        {
+            let mut config = test_config_with_seed("p1-5-bounds");
+            config.max_peers = 1;
+            let reg = GossipRegistry::<()>::new(test_addr(41_134), config);
+            let peer1 = test_peer_id("p1-5-peer-3a");
+            let addr1 = test_addr(41_135);
+            let peer2 = test_peer_id("p1-5-peer-3b");
+            let addr2 = test_addr(41_136);
+            reg.add_peer_with_node_id(
+                addr1,
+                Some(peer1.to_node_id()),
+                crate::addr_ownership::ClaimKind::Verified,
+            )
+            .await;
+            reg.add_peer_with_node_id(
+                addr2,
+                Some(peer2.to_node_id()),
+                crate::addr_ownership::ClaimKind::Verified,
+            )
+            .await;
+            let interest = crate::pubsub::interest_name(1003, &peer1);
+            let loc = RemoteActorLocation::new_with_peer(addr1, peer1.clone());
+            let _ = reg.actor_state.known_actors.upsert_sync(interest.clone(), loc);
+            {
+                let mut state = reg.gossip_state.lock().await;
+                state.peer_to_actors.entry(addr1).or_default().insert(interest);
+                state.peers.get_mut(&addr1).unwrap().failures = 10;
+                state.peers.get_mut(&addr1).unwrap().last_success = 0;
+            }
+            let rev_before = reg.actor_state.pubsub_routing_revision();
+            reg.enforce_bounds().await;
+            assert!(
+                reg.actor_state.pubsub_routing_revision() > rev_before,
+                "P1-5 path 3: enforce_bounds must bump pubsub_routing_revision"
+            );
+        }
+
+        // Path 4: add_peer_with_node_id_generation (displaced owner)
+        {
+            let reg = GossipRegistry::<()>::new(
+                test_addr(41_137),
+                test_config_with_seed("p1-5-displaced"),
+            );
+            let old_peer = test_peer_id("p1-5-old-owner");
+            let new_peer = test_peer_id("p1-5-new-owner");
+            let shared_addr = test_addr(41_138);
+            reg.add_peer_with_node_id(
+                shared_addr,
+                Some(old_peer.to_node_id()),
+                crate::addr_ownership::ClaimKind::Verified,
+            )
+            .await;
+            let interest = crate::pubsub::interest_name(1004, &old_peer);
+            let loc = RemoteActorLocation::new_with_peer(shared_addr, old_peer.clone());
+            let _ = reg.actor_state.known_actors.upsert_sync(interest.clone(), loc);
+            {
+                let mut state = reg.gossip_state.lock().await;
+                state
+                    .peer_to_actors
+                    .entry(shared_addr)
+                    .or_default()
+                    .insert(interest);
+            }
+            let rev_before = reg.actor_state.pubsub_routing_revision();
+            // Displace old_peer at shared_addr with a new verified owner.
+            let owner_gen = reg
+                .registry_owner
+                .ownership_token(&shared_addr)
+                .expect("token")
+                .generation();
+            let _ = reg
+                .registry_owner
+                .release(shared_addr, old_peer.clone(), owner_gen)
+                .await;
+            reg.add_peer_with_node_id(
+                shared_addr,
+                Some(new_peer.to_node_id()),
+                crate::addr_ownership::ClaimKind::Verified,
+            )
+            .await;
+            assert!(
+                reg.actor_state.pubsub_routing_revision() > rev_before,
+                "P1-5 path 4: add_peer_with_node_id_generation displaced-owner cleanup must bump pubsub_routing_revision"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_red_p1_7_register_actor_falls_back_when_tombstone_foreign_keys_exceed_frame() {
+        let mut config = test_config_with_seed("p1-7-tombstone-fallback");
+        // Tight max_message_size: enough for a single actor with 1-key clock
+        // (1024-byte slack + ~137-byte record), too small for a bloated 120-key
+        // foreign tombstone clock (~5204 bytes).
+        config.max_message_size = 2048;
+        let reg = GossipRegistry::<()>::new(test_addr(41_140), config);
+        let self_node = reg.peer_id.to_node_id();
+
+        let bloated_clock = crate::VectorClock::new();
+        bloated_clock.advance_to(self_node, 10);
+        for i in 0..120 {
+            let foreign = test_peer_id(&format!("p1-7-foreign-{i}")).to_node_id();
+            bloated_clock.advance_to(foreign, i as u64 + 1);
+        }
+        let _ = reg.actor_state.removed_actors.upsert_sync(
+            "p1_7_actor".to_string(),
+            RemovedActorTombstone::new_with_owner(bloated_clock, self_node),
+        );
+
+        let loc = RemoteActorLocation::new_with_peer(test_addr(41_140), reg.peer_id.clone());
+        let res = reg
+            .register_actor_with_priority(
+                "p1_7_actor".to_string(),
+                loc,
+                RegistrationPriority::Normal,
+            )
+            .await;
+        assert!(
+            res.is_ok(),
+            "P1-7: register_actor_with_priority must fall back to advancing only self_node_id when foreign tombstone keys exceed frame size, got: {res:?}"
+        );
+        let registered_clock = reg
+            .actor_state
+            .local_actors
+            .read_sync("p1_7_actor", |_, loc| loc.vector_clock.get(&self_node))
+            .expect("actor must be registered");
+        assert!(
+            registered_clock > 10,
+            "P1-7: fallback clock must strictly advance above tombstone self_node_id"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_red_p1_8_release_client_only_session_reaps_actors_and_peer_to_actors() {
+        let reg = GossipRegistry::<()>::new(
+            test_addr(41_150),
+            test_config_with_seed("p1-8-client-only"),
+        );
+        let client_peer = test_peer_id("p1-8-client");
+        let client_addr = test_addr(41_151);
+
+        let session = reg
+            .note_remote_role(&client_peer, true)
+            .expect("client-only session");
+        reg.add_peer_with_node_id(
+            client_addr,
+            Some(client_peer.to_node_id()),
+            crate::addr_ownership::ClaimKind::Verified,
+        )
+        .await;
+
+        let interest = crate::pubsub::interest_name(2001, &client_peer);
+        let loc = RemoteActorLocation::new_with_peer(client_addr, client_peer.clone());
+        loc.vector_clock.increment(client_peer.to_node_id());
+        let _ = reg.actor_state.known_actors.upsert_sync(interest.clone(), loc);
+        {
+            let mut state = reg.gossip_state.lock().await;
+            state
+                .peer_to_actors
+                .entry(client_addr)
+                .or_default()
+                .insert(interest.clone());
+            state.record_actor_admission(&client_peer, &interest);
+        }
+
+        let rev_before = reg.actor_state.pubsub_routing_revision();
+        reg.release_client_only_session(&client_peer, session).await;
+
+        assert!(
+            read_known_actor(&reg, &interest).is_none(),
+            "P1-8: release_client_only_session must reap client-only peer's known_actors"
+        );
+        assert!(
+            reg.actor_state.removed_actors.contains_sync(interest.as_str()),
+            "P1-8: release_client_only_session must write a tombstone for reaped actors"
+        );
+        assert!(
+            reg.actor_state.pubsub_routing_revision() > rev_before,
+            "P1-8: release_client_only_session must bump pubsub_routing_revision when reaping interest actors"
+        );
+        let state = reg.gossip_state.lock().await;
+        assert!(
+            !state.peer_to_actors.contains_key(&client_addr),
+            "P1-8: release_client_only_session must remove peer_to_actors[addr]"
+        );
+        assert!(
+            !state.actor_admission_peer_by_name.contains_key(&interest),
+            "P1-8: release_client_only_session must release actor admission"
+        );
+        assert!(
+            state
+                .pending_changes
+                .iter()
+                .any(|c| matches!(c, RegistryChange::ActorRemoved { name, .. } if name == &interest)),
+            "P1-8: release_client_only_session must enqueue ActorRemoved"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_red_p2_2_displaced_owner_keeps_admission_for_relocated_actor() {
+        let reg = GossipRegistry::<()>::new(
+            test_addr(41_160),
+            test_config_with_seed("p2-2-displaced-admission"),
+        );
+        let peer_a = test_peer_id("p2-2-peer-a");
+        let peer_b = test_peer_id("p2-2-peer-b");
+        let peer_c = test_peer_id("p2-2-peer-c");
+        let addr_a = test_addr(41_161);
+        let addr_b = test_addr(41_162);
+
+        reg.add_peer_with_node_id(
+            addr_a,
+            Some(peer_a.to_node_id()),
+            crate::addr_ownership::ClaimKind::Verified,
+        )
+        .await;
+        reg.add_peer_with_node_id(
+            addr_b,
+            Some(peer_b.to_node_id()),
+            crate::addr_ownership::ClaimKind::Verified,
+        )
+        .await;
+
+        // Actor was originally in peer_to_actors[addr_a], then relocated to peer_b at addr_b.
+        let loc_b = RemoteActorLocation::new_with_peer(addr_b, peer_b.clone());
+        let _ = reg
+            .actor_state
+            .known_actors
+            .upsert_sync("p2_2_relocated".to_string(), loc_b);
+        {
+            let mut state = reg.gossip_state.lock().await;
+            state
+                .peer_to_actors
+                .entry(addr_a)
+                .or_default()
+                .insert("p2_2_relocated".to_string());
+            state
+                .peer_to_actors
+                .entry(addr_b)
+                .or_default()
+                .insert("p2_2_relocated".to_string());
+            state.record_actor_admission(&peer_b, "p2_2_relocated");
+        }
+
+        // Peer C displaces Peer A at addr_a.
+        let owner_gen = reg
+            .registry_owner
+            .ownership_token(&addr_a)
+            .expect("token")
+            .generation();
+        let _ = reg
+            .registry_owner
+            .release(addr_a, peer_a.clone(), owner_gen)
+            .await;
+        reg.add_peer_with_node_id(
+            addr_a,
+            Some(peer_c.to_node_id()),
+            crate::addr_ownership::ClaimKind::Verified,
+        )
+        .await;
+
+        assert!(
+            read_known_actor(&reg, "p2_2_relocated").is_some(),
+            "relocated actor owned by peer B must remain in known_actors"
+        );
+        let state = reg.gossip_state.lock().await;
+        assert_eq!(
+            state.actor_admission_peer_by_name.get("p2_2_relocated"),
+            Some(&peer_b),
+            "P2-2: displacing peer A at addr_a must NOT release peer B's admission for a relocated actor"
+        );
+    }
+
+    #[tokio::test]
+    async fn qa2_red_p0_a_in_flight_apply_gossip_results_does_not_clobber_restart_reset() {
+        let mut config = test_config_with_seed("qa2-p0-a-inflight-clobber");
+        config.small_cluster_threshold = 2;
+        config.max_gossip_peers = 10;
+        let reg = GossipRegistry::<()>::new(test_addr(41_201), config);
+
+        let target_peer = test_peer_id("qa2-p0-a-target");
+        let target_addr = test_addr(41_202);
+        reg.add_peer_with_node_id(
+            target_addr,
+            Some(target_peer.to_node_id()),
+            crate::addr_ownership::ClaimKind::Verified,
+        )
+        .await;
+        for i in 0..2 {
+            reg.add_peer(test_addr(41_210 + i)).await;
+        }
+        {
+            let mut state = reg.gossip_state.lock().await;
+            state.gossip_sequence = 4999;
+            let info = state.peers.get_mut(&target_addr).unwrap();
+            info.last_sequence = 100;
+            info.last_sent_sequence = 4999;
+        }
+        let loc = RemoteActorLocation::new_with_peer(test_addr(41_201), reg.peer_id.clone());
+        reg.register_actor("qa2_p0_a_actor".to_string(), loc)
+            .await
+            .unwrap();
+
+        // Prepare outbound gossip round -> sequence 5000 is now IN FLIGHT.
+        let tasks = reg.prepare_gossip_round().await.unwrap();
+        let in_flight = tasks
+            .iter()
+            .find(|t| t.peer_addr == target_addr)
+            .expect("target peer must be selected");
+        let in_flight_seq = in_flight.current_sequence;
+        assert_eq!(in_flight_seq, 5000);
+
+        // While sequence 5000 is in flight, the peer restarts and sends a lower-sequence FullSync.
+        let new_src = test_addr(41_299);
+        let new_conn = qa_r11_dummy_connection_instance(new_src);
+        reg.arm_sequence_reset_for_new_session(
+            target_addr,
+            target_peer.to_node_id(),
+            new_src,
+            &target_peer,
+            &new_conn,
+        )
+        .await;
+        assert!(
+            reg.merge_full_sync_from(
+                HashMap::new(),
+                HashMap::new(),
+                target_peer.clone(),
+                target_addr,
+                Some(new_src),
+                Some(new_src),
+                1,
+                current_timestamp(),
+            )
+            .await
+        );
+        {
+            let state = reg.gossip_state.lock().await;
+            let info = state.peers.get(&target_addr).unwrap();
+            assert_eq!(info.last_sent_sequence, 0);
+            assert_eq!(info.consecutive_deltas, 0);
+        }
+
+        // Now the pre-restart in-flight send finishes and reports Ok(None).
+        reg.apply_gossip_results(vec![GossipResult {
+            peer_addr: target_addr,
+            sent_sequence: in_flight_seq,
+            outcome: Ok(None),
+        }])
+        .await;
+
+        let state = reg.gossip_state.lock().await;
+        let info = state.peers.get(&target_addr).unwrap();
+        assert_eq!(
+            info.last_sent_sequence, 0,
+            "P0-A: stale in-flight apply_gossip_results must NOT clobber last_sent_sequence back to 5000 after restart reset"
+        );
+        assert_eq!(
+            info.consecutive_deltas, 0,
+            "P0-A: stale in-flight apply_gossip_results must NOT advance consecutive_deltas after restart reset"
+        );
+    }
+
+    #[tokio::test]
+    async fn qa2_red_p1_a_eviction_and_displacement_purge_outbound_tracking_maps() {
+        // Part 1: enforce_bounds must purge pending_outbound_gossip and peer_last_boot_id
+        {
+            let mut config = test_config_with_seed("qa2-p1-a-bounds");
+            config.max_peers = 1;
+            let reg = GossipRegistry::<()>::new(test_addr(41_220), config);
+            let p1 = test_peer_id("qa2-p1-a-1");
+            let a1 = test_addr(41_221);
+            let p2 = test_peer_id("qa2-p1-a-2");
+            let a2 = test_addr(41_222);
+            reg.add_peer_with_node_id(
+                a1,
+                Some(p1.to_node_id()),
+                crate::addr_ownership::ClaimKind::Verified,
+            )
+            .await;
+            reg.add_peer_with_node_id(
+                a2,
+                Some(p2.to_node_id()),
+                crate::addr_ownership::ClaimKind::Verified,
+            )
+            .await;
+            {
+                let mut state = reg.gossip_state.lock().await;
+                state.peers.get_mut(&a1).unwrap().failures = 10;
+                state.peers.get_mut(&a1).unwrap().last_success = 0;
+                state.peer_last_boot_id.insert(
+                    a1,
+                    crate::handshake::RemoteBootId::from_bytes([1; 16]),
+                );
+                state.pending_outbound_gossip.insert(
+                    a1,
+                    PendingOutboundGossip {
+                        sequence: 7,
+                        session_epoch: 1,
+                        outbound_sync_generation: 0,
+                        kind: OutboundGossipKind::Delta,
+                        invalidated: false,
+                    },
+                );
+            }
+            reg.enforce_bounds().await;
+            let state = reg.gossip_state.lock().await;
+            assert!(!state.peers.contains_key(&a1), "precondition: a1 evicted");
+            assert!(
+                !state.peer_last_boot_id.contains_key(&a1),
+                "P1-A: enforce_bounds must purge evicted peer from peer_last_boot_id"
+            );
+            assert!(
+                !state.pending_outbound_gossip.contains_key(&a1),
+                "P1-A: enforce_bounds must purge evicted peer from pending_outbound_gossip"
+            );
+        }
+
+        // Part 2: displaced owner in add_peer_with_node_id_generation must purge old boot_id
+        {
+            let reg = GossipRegistry::<()>::new(
+                test_addr(41_225),
+                test_config_with_seed("qa2-p1-a-displaced"),
+            );
+            let old_peer = test_peer_id("qa2-p1-a-old");
+            let new_peer = test_peer_id("qa2-p1-a-new");
+            let shared_addr = test_addr(41_226);
+            reg.add_peer_with_node_id(
+                shared_addr,
+                Some(old_peer.to_node_id()),
+                crate::addr_ownership::ClaimKind::Verified,
+            )
+            .await;
+            {
+                let mut state = reg.gossip_state.lock().await;
+                state.peer_last_boot_id.insert(
+                    shared_addr,
+                    crate::handshake::RemoteBootId::from_bytes([9; 16]),
+                );
+            }
+            let owner_gen = reg
+                .registry_owner
+                .ownership_token(&shared_addr)
+                .expect("token")
+                .generation();
+            let _ = reg
+                .registry_owner
+                .release(shared_addr, old_peer, owner_gen)
+                .await;
+            reg.add_peer_with_node_id(
+                shared_addr,
+                Some(new_peer.to_node_id()),
+                crate::addr_ownership::ClaimKind::Verified,
+            )
+            .await;
+            let state = reg.gossip_state.lock().await;
+            assert!(
+                !state.peer_last_boot_id.contains_key(&shared_addr),
+                "P1-A: displacing owner at shared_addr must purge displaced peer_last_boot_id"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn qa2_red_p1_b_arm_sequence_reset_respects_node_id_and_supersession_guards() {
+        let reg = GossipRegistry::<()>::new(
+            test_addr(41_230),
+            test_config_with_seed("qa2-p1-b-arm-guards"),
+        );
+        let peer_a = test_peer_id("qa2-p1-b-owner-a");
+        let peer_b = test_peer_id("qa2-p1-b-other-b");
+        let addr = test_addr(41_231);
+        let boot_a = crate::handshake::RemoteBootId::from_bytes([0xAA; 16]);
+        let boot_b = crate::handshake::RemoteBootId::from_bytes([0xBB; 16]);
+
+        reg.add_peer_with_node_id(
+            addr,
+            Some(peer_a.to_node_id()),
+            crate::addr_ownership::ClaimKind::Verified,
+        )
+        .await;
+        {
+            let mut state = reg.gossip_state.lock().await;
+            state.peers.get_mut(&addr).unwrap().last_sent_sequence = 42;
+            state.peer_last_boot_id.insert(addr, boot_a);
+            state.pending_outbound_gossip.insert(
+                addr,
+                PendingOutboundGossip {
+                    sequence: 43,
+                    session_epoch: 0,
+                    outbound_sync_generation: 0,
+                    kind: OutboundGossipKind::Delta,
+                    invalidated: false,
+                },
+            );
+        }
+
+        // Call arm_sequence_reset_for_new_session with a MISMATCHED node_id (peer_b) and boot_b.
+        let mut wrong_conn = crate::connection_pool::LockFreeConnection::new(
+            test_addr(41_232),
+            crate::connection_pool::ConnectionDirection::Inbound,
+        );
+        wrong_conn.remote_boot_id = Some(boot_b);
+        let wrong_conn = Arc::new(wrong_conn);
+        reg.arm_sequence_reset_for_new_session(
+            addr,
+            peer_b.to_node_id(),
+            test_addr(41_232),
+            &peer_b,
+            &wrong_conn,
+        )
+        .await;
+
+        let state = reg.gossip_state.lock().await;
+        assert_eq!(
+            state.peer_last_boot_id.get(&addr),
+            Some(&boot_a),
+            "P1-B: mismatched node_id must NOT overwrite peer_last_boot_id"
+        );
+        assert!(
+            state.pending_outbound_gossip.contains_key(&addr),
+            "P1-B: mismatched node_id must NOT remove pending_outbound_gossip"
+        );
     }
 }
 

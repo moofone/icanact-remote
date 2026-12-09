@@ -386,6 +386,22 @@ impl VectorClock {
         }
     }
 
+    /// Advance the clock for a specific node to at least `min_value` while
+    /// still guaranteeing strict monotonic progress (`>= prev + 1`).
+    pub fn advance_to(&self, node_id: GossipNodeId, min_value: u64) {
+        loop {
+            let current = self.clocks.load();
+            let mut next = (**current).clone();
+            let entry = next.entry(node_id).or_insert(0);
+            *entry = (*entry).saturating_add(1).max(min_value);
+
+            let swapped = self.clocks.compare_and_swap(&*current, Arc::new(next));
+            if Arc::ptr_eq(&swapped, &current) {
+                break;
+            }
+        }
+    }
+
     /// Merge with another vector clock.
     pub fn merge(&self, other: &VectorClock) {
         let other_snapshot = other.clocks.load();
@@ -396,6 +412,42 @@ impl VectorClock {
             for (other_node, other_clock) in other_snapshot.iter() {
                 let entry = next.entry(*other_node).or_insert(0);
                 *entry = (*entry).max(*other_clock);
+            }
+
+            let swapped = self.clocks.compare_and_swap(&*current, Arc::new(next));
+            if Arc::ptr_eq(&swapped, &current) {
+                break;
+            }
+        }
+    }
+
+    /// Merge with another vector clock while bounding entries to prevent
+    /// untrusted peers from saturating a node's clock near `u64::MAX`.
+    /// Entries for `bounded_node` are clamped to `max_bounded_node_value`;
+    /// all other entries above `max_safe_value` are ignored.
+    pub fn merge_bounded(
+        &self,
+        other: &VectorClock,
+        bounded_node: GossipNodeId,
+        max_bounded_node_value: u64,
+        max_safe_value: u64,
+    ) {
+        let other_snapshot = other.clocks.load();
+        loop {
+            let current = self.clocks.load();
+            let mut next = (**current).clone();
+
+            for (other_node, other_clock) in other_snapshot.iter() {
+                if *other_clock == 0 || *other_clock > max_safe_value {
+                    continue;
+                }
+                let effective = if *other_node == bounded_node {
+                    (*other_clock).min(max_bounded_node_value)
+                } else {
+                    *other_clock
+                };
+                let entry = next.entry(*other_node).or_insert(0);
+                *entry = (*entry).max(effective);
             }
 
             let swapped = self.clocks.compare_and_swap(&*current, Arc::new(next));
@@ -447,6 +499,38 @@ impl VectorClock {
 
             let mut next = (**current).clone();
             next.retain(|node_id, _| active_nodes.contains(node_id));
+
+            let swapped = self.clocks.compare_and_swap(&*current, Arc::new(next));
+            if Arc::ptr_eq(&swapped, &current) {
+                break;
+            }
+        }
+    }
+
+    /// Prune only node IDs positively known to be dead, while unconditionally
+    /// preserving `protected_owner` (and every non-dead / multi-hop node ID).
+    pub(crate) fn prune_dead_nodes(
+        &self,
+        dead_nodes: &std::collections::HashSet<GossipNodeId>,
+        protected_owner: GossipNodeId,
+    ) {
+        if dead_nodes.is_empty() {
+            return;
+        }
+        loop {
+            let current = self.clocks.load();
+            if current.is_empty() {
+                break;
+            }
+            if !current
+                .keys()
+                .any(|node_id| *node_id != protected_owner && dead_nodes.contains(node_id))
+            {
+                break;
+            }
+
+            let mut next = (**current).clone();
+            next.retain(|node_id, _| *node_id == protected_owner || !dead_nodes.contains(node_id));
 
             let swapped = self.clocks.compare_and_swap(&*current, Arc::new(next));
             if Arc::ptr_eq(&swapped, &current) {

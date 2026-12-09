@@ -229,6 +229,85 @@ pub(crate) fn has_conflicting_remote_boot(
         )
 }
 
+/// Bounded liveness probe timeout when resolving a `remote_boot_id` conflict
+/// between an incumbent connection and a newly authenticated connection for
+/// the same `PeerId`.
+pub(crate) const INCUMBENT_LIVENESS_PROBE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(500);
+
+/// Actively probe whether `existing` is still genuinely live and responsive on
+/// the wire when a different `remote_boot_id` connects with the same `PeerId`.
+///
+/// Sends an idempotent `FullSync` probe on `existing` (which every live
+/// `icanact-remote` peer immediately answers with `FullSyncResponse` on that
+/// same connection) and waits up to [`INCUMBENT_LIVENESS_PROBE_TIMEOUT`] for
+/// inbound wire activity or stream exit. Returns `false` if `existing` is
+/// closed, fails the write, or stays silent (e.g., half-open socket after a
+/// peer crash/restart), allowing the restarted peer to supersede it cleanly.
+pub(crate) async fn probe_incumbent_connection_liveness(
+    registry: &Arc<GossipRegistry>,
+    existing: &Arc<LockFreeConnection>,
+) -> bool {
+    if !existing.has_live_stream() {
+        return false;
+    }
+    let Some(stream_handle) = existing.stream_handle.as_ref() else {
+        return false;
+    };
+    let before_activity = stream_handle.inbound_activity_counter();
+
+    let (local_actors, known_actors, sequence) = {
+        let (local_actors, known_actors) = registry.snapshot_actor_pairs();
+        let gossip_state = registry.gossip_state.lock().await;
+        (local_actors, known_actors, gossip_state.gossip_sequence)
+    };
+    let probe_msg = crate::registry::RegistryMessage::FullSync {
+        local_actors,
+        known_actors,
+        sender_peer_id: registry.peer_id.clone(),
+        sender_bind_addr: registry.advertised_bind_addr_for_wire(),
+        sequence,
+        wall_clock_time: crate::current_timestamp(),
+        extensions: None,
+    };
+    let payloads = match registry.encode_outbound_gossip_for_inline_limit(&probe_msg) {
+        Ok(payloads) => payloads,
+        Err(err) => {
+            debug!(
+                addr = %existing.addr,
+                error = %err,
+                "failed to encode incumbent liveness probe; preserving incumbent"
+            );
+            return true;
+        }
+    };
+
+    let deadline = tokio::time::Instant::now() + INCUMBENT_LIVENESS_PROBE_TIMEOUT;
+    for payload in payloads {
+        let Ok(header) = crate::framing::try_write_gossip_frame_prefix(payload.len()) else {
+            return true;
+        };
+        let write_res = tokio::time::timeout_at(
+            deadline,
+            stream_handle.write_header_and_payload_control_inline(
+                header,
+                crate::framing::GOSSIP_FRAME_HEADER_LEN as u8,
+                payload,
+            ),
+        )
+        .await;
+        match write_res {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => return false,
+        }
+    }
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    stream_handle
+        .wait_for_inbound_activity_since(before_activity, remaining)
+        .await
+}
+
 /// Compare the local authenticated-session epochs of two physical
 /// connections. `LockFreeStreamHandle::instance_id` is process-global,
 /// monotonic, and allocated once for each completed transport stream.
@@ -2297,6 +2376,36 @@ impl<T> ConnectionPool<T> {
 
         let old_addr = connection.addr;
 
+        // Short-circuit before `publish_address_index` (`begin_disconnect_publication`)
+        // and INFO logging when `new_addr` already points to this exact connection
+        // and `peer_id_to_addr` already maps `peer_id -> new_addr`.
+        let already_indexed_new = self
+            .connections_by_addr
+            .read_sync(&new_addr, |_, existing| Arc::ptr_eq(existing, &connection))
+            .unwrap_or(false);
+        let already_mapped_peer = self
+            .peer_id_to_addr
+            .read_sync(peer_id, |_, addr| *addr == new_addr)
+            .unwrap_or(false);
+        let old_addr_needs_preserve = old_addr != new_addr
+            && self
+                .addr_to_peer_id
+                .read_sync(&old_addr, |_, owner| owner == peer_id)
+                .unwrap_or(false)
+            && !self
+                .connections_by_addr
+                .read_sync(&old_addr, |_, existing| Arc::ptr_eq(existing, &connection))
+                .unwrap_or(false);
+        if already_indexed_new && already_mapped_peer && !old_addr_needs_preserve {
+            tracing::trace!(
+                old_addr = %old_addr,
+                new_addr = %new_addr,
+                peer_id = %peer_id,
+                "Connection already indexed at target address"
+            );
+            return;
+        }
+
         // Double-check peer still exists (guard against concurrent disconnect)
         if !self.has_connection_by_peer_id(peer_id) {
             return;
@@ -2329,14 +2438,20 @@ impl<T> ConnectionPool<T> {
                     "📍 Preserved authenticated transport address mapping"
                 );
             }
+            info!(
+                old_addr = %old_addr,
+                new_addr = %new_addr,
+                peer_id = %peer_id,
+                "📍 Reindexed connection from ephemeral port to bind address"
+            );
+        } else {
+            tracing::trace!(
+                old_addr = %old_addr,
+                new_addr = %new_addr,
+                peer_id = %peer_id,
+                "Refreshed same-address connection index"
+            );
         }
-
-        info!(
-            old_addr = %old_addr,
-            new_addr = %new_addr,
-            peer_id = %peer_id,
-            "📍 Reindexed connection from ephemeral port to bind address"
-        );
     }
 
     /// Get a connection by peer ID
@@ -4294,6 +4409,33 @@ impl<T> ConnectionPool<T> {
             );
         }
 
+        // P1-C: When a conflicting remote_boot_id incumbent exists, probe its
+        // liveness BEFORE publishing this unaccepted candidate into
+        // `connections_by_addr[addr]`. If the incumbent actively responds, we
+        // reject this candidate without ever exposing it to address-keyed sends
+        // or perturbing `connections_by_addr`.
+        let boot_conflict_incumbent_alive: Option<bool> =
+            match (peer_id_opt.as_ref(), existing_before.as_ref()) {
+                (Some(_), Some(existing)) if has_conflicting_remote_boot(existing, &connection_arc) => {
+                    match registry_weak.upgrade() {
+                        Some(registry) => {
+                            Some(probe_incumbent_connection_liveness(&registry, existing).await)
+                        }
+                        None => None,
+                    }
+                }
+                _ => None,
+            };
+        if boot_conflict_incumbent_alive == Some(true) {
+            debug!(
+                peer = %addr,
+                peer_id = ?peer_id_opt,
+                "outbound finalize rejected duplicate-boot candidate before address publication; live incumbent responded"
+            );
+            connection_arc.abort_tasks();
+            return Err(crate::GossipError::ConnectionExists);
+        }
+
         // Insert into the lock-free address index before spawning.  The
         // optional identity row and address index are one publication event;
         // in particular, an unresolved candidate must fence address-only
@@ -4322,23 +4464,34 @@ impl<T> ConnectionPool<T> {
             // preferred session.
             let decision = match existing_before.as_ref() {
                 None => ConnectionConflictDecision::AcceptIncoming,
-                Some(existing) => registry_weak
-                    .upgrade()
-                    .map(|registry| {
-                        let keep_existing = registry.should_keep_connection(
-                            peer_id,
-                            existing.direction == ConnectionDirection::Outbound,
-                        );
-                        let keep_incoming = registry.should_keep_connection(peer_id, true);
-                        resolve_authenticated_connection_conflict(
-                            existing,
-                            &connection_arc,
-                            keep_existing,
-                            keep_incoming,
-                            incoming_session_is_newer(&connection_arc, existing),
-                        )
-                    })
-                    .unwrap_or(ConnectionConflictDecision::AcceptIncoming),
+                Some(existing) => match registry_weak.upgrade() {
+                    Some(registry) => {
+                        if boot_conflict_incumbent_alive == Some(false) {
+                            info!(
+                                target: "icanact_remote_lifecycle",
+                                peer_id = %peer_id,
+                                old_addr = %existing.addr,
+                                new_addr = %addr,
+                                "outbound_evict_half_open_incumbent_for_restarted_peer"
+                            );
+                            ConnectionConflictDecision::ReplaceExisting
+                        } else {
+                            let keep_existing = registry.should_keep_connection(
+                                peer_id,
+                                existing.direction == ConnectionDirection::Outbound,
+                            );
+                            let keep_incoming = registry.should_keep_connection(peer_id, true);
+                            resolve_authenticated_connection_conflict(
+                                existing,
+                                &connection_arc,
+                                keep_existing,
+                                keep_incoming,
+                                incoming_session_is_newer(&connection_arc, existing),
+                            )
+                        }
+                    }
+                    None => ConnectionConflictDecision::AcceptIncoming,
+                },
             };
             match decision {
                 ConnectionConflictDecision::AcceptIncoming => {
@@ -5085,33 +5238,43 @@ async fn claim_authenticated_gossip_addr(
     connection_instance_id: Option<u64>,
 ) -> Option<(SocketAddr, crate::registry_owner::CommitSeq)> {
     if let Some(advertised_addr) = advertised_addr {
-        let claim_kind = if advertised_addr == observed_addr {
-            crate::addr_ownership::ClaimKind::Verified
-        } else {
-            crate::addr_ownership::ClaimKind::Provisional
-        };
-        let commit = registry
-            .add_connection_scoped_peer_claim_with_instance(
-                advertised_addr,
-                peer_id.to_node_id(),
-                claim_kind,
-                session_source,
-                connection_instance_id,
-            )
-            .await;
-        if let Some(receipt) = commit.1 {
-            return Some((advertised_addr, receipt.generation()));
-        }
-        if advertised_addr == observed_addr {
-            return None;
-        }
+        let should_claim_advertised = advertised_addr == observed_addr
+            || registry.registry_owner.routes_to(&advertised_addr).as_ref() == Some(peer_id)
+            || !{
+                let state = registry.gossip_state.lock().await;
+                state.peers.get(&observed_addr).is_some_and(|peer| {
+                    peer.transport_source_keyed && peer.node_id == Some(peer_id.to_node_id())
+                })
+            };
+        if should_claim_advertised {
+            let claim_kind = if advertised_addr == observed_addr {
+                crate::addr_ownership::ClaimKind::Verified
+            } else {
+                crate::addr_ownership::ClaimKind::Provisional
+            };
+            let commit = registry
+                .add_connection_scoped_peer_claim_with_instance(
+                    advertised_addr,
+                    peer_id.to_node_id(),
+                    claim_kind,
+                    session_source,
+                    connection_instance_id,
+                )
+                .await;
+            if let Some(receipt) = commit.1 {
+                return Some((advertised_addr, receipt.generation()));
+            }
+            if advertised_addr == observed_addr {
+                return None;
+            }
 
-        debug!(
-            peer = %peer_id,
-            advertised_addr = %advertised_addr,
-            observed_addr = %observed_addr,
-            "provisional gossip address was not admitted; binding frame to authenticated transport source"
-        );
+            debug!(
+                peer = %peer_id,
+                advertised_addr = %advertised_addr,
+                observed_addr = %observed_addr,
+                "provisional gossip address was not admitted; binding frame to authenticated transport source"
+            );
+        }
     }
 
     let (_, receipt) = registry
@@ -5283,6 +5446,7 @@ pub(crate) fn handle_incoming_message_with_instance(
                     // this gate): none of it may be attributable to a
                     // connection that isn't the peer's current session.
                     let mut from_current_session = true;
+                    let mut clear_pending_outbound = false;
                     if let Some(peer_info) = gossip_state.peers.get_mut(&sender_socket_addr) {
                         from_current_session = registry.peer_info_is_from_current_session(
                             &delta.sender_peer_id,
@@ -5319,10 +5483,25 @@ pub(crate) fn handle_incoming_message_with_instance(
                             // from it; SWIM owns application-level liveness.
                             peer_info.last_response_received_ms = crate::current_timestamp_millis();
 
-                            peer_info.last_sequence =
-                                std::cmp::max(peer_info.last_sequence, delta.current_sequence);
-                            peer_info.consecutive_deltas += 1;
+                            let armed_for_this_connection = peer_info
+                                .accept_lower_sequence_from
+                                .is_some_and(|armed| armed == session_source);
+                            if armed_for_this_connection
+                                && delta.current_sequence > 0
+                                && delta.current_sequence < peer_info.last_sequence
+                            {
+                                if !peer_info.session_restart_confirmed {
+                                    peer_info.session_restart_confirmed = true;
+                                    clear_pending_outbound = true;
+                                }
+                            } else {
+                                peer_info.last_sequence =
+                                    std::cmp::max(peer_info.last_sequence, delta.current_sequence);
+                            }
                         }
+                    }
+                    if clear_pending_outbound {
+                        gossip_state.reset_peer_outbound_sync(sender_socket_addr);
                     }
 
                     if !from_current_session {
@@ -5606,9 +5785,6 @@ pub(crate) fn handle_incoming_message_with_instance(
                         let _ = pool
                             .peer_id_to_addr
                             .upsert_sync(sender_peer_id.clone(), sender_socket_addr);
-                        if sender_socket_addr != _peer_addr {
-                            pool.reindex_connection_addr(&sender_peer_id, sender_socket_addr);
-                        }
                         debug!(
                             "BIDIRECTIONAL: Registered incoming connection - peer_id={} addr={}",
                             sender_peer_id, sender_socket_addr
@@ -5633,7 +5809,6 @@ pub(crate) fn handle_incoming_message_with_instance(
                         // See `handle_incoming_message::DeltaGossip` for the
                         // full rationale.
                         peer_info.last_response_received_ms = crate::current_timestamp_millis();
-                        peer_info.consecutive_deltas = 0;
                     }
                     if admitted {
                         gossip_state.full_sync_exchanges += 1;
@@ -5793,8 +5968,9 @@ pub(crate) fn handle_incoming_message_with_instance(
                                         gossip_state.peers.get_mut(&sender_socket_addr)
                                     {
                                         // Force a full sync on the next gossip round
-                                        peer_info.consecutive_deltas =
-                                            registry.config.max_delta_history as u64;
+                                        peer_info.consecutive_deltas = peer_info
+                                            .consecutive_deltas
+                                            .max(registry.config.full_sync_interval);
                                         info!(peer = %sender_socket_addr,
                                           "Marked peer for full sync in next gossip round");
                                     }
@@ -5827,6 +6003,23 @@ pub(crate) fn handle_incoming_message_with_instance(
             }
             // Handle response messages (these can arrive on incoming connections too)
             RegistryMessage::DeltaGossipResponse { delta, extensions } => {
+                let Some(authenticated_sender_peer_id) = authenticated_peer_id.as_ref() else {
+                    warn!(
+                        tcp_source = %_peer_addr,
+                        claimed_sender = %delta.sender_peer_id,
+                        "Ignoring DeltaGossipResponse without an authenticated transport identity"
+                    );
+                    return Ok(());
+                };
+                if authenticated_sender_peer_id != &delta.sender_peer_id {
+                    warn!(
+                        tcp_source = %_peer_addr,
+                        authenticated_sender = %authenticated_sender_peer_id,
+                        claimed_sender = %delta.sender_peer_id,
+                        "Ignoring DeltaGossipResponse whose claimed sender does not match the authenticated transport"
+                    );
+                    return Ok(());
+                }
                 debug!(
                     sender = %delta.sender_peer_id,
                     changes = delta.changes.len(),
@@ -6019,9 +6212,6 @@ pub(crate) fn handle_incoming_message_with_instance(
                     let _ = pool
                         .peer_id_to_addr
                         .upsert_sync(sender_peer_id.clone(), sender_socket_addr);
-                    if sender_socket_addr != _peer_addr {
-                        pool.reindex_connection_addr(&sender_peer_id, sender_socket_addr);
-                    }
                     debug!(
                         "BIDIRECTIONAL: Updated connection mapping from FullSyncResponse - peer_id={} addr={}",
                         sender_peer_id, sender_socket_addr

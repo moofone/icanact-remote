@@ -14674,6 +14674,346 @@ async fn full_sync_response_claim_displaced_during_merge_records_no_stale_projec
     run_full_sync_displaced_during_merge_is_dropped(true).await;
 }
 
+#[tokio::test]
+async fn audit_red_p0_2_delta_gossip_response_verifies_authenticated_peer_id() {
+    use crate::{
+        GossipConfig, RegistrationPriority, RemoteActorLocation,
+        registry::{GossipRegistry, RegistryChange, RegistryDelta, RegistryMessage},
+    };
+
+    let (local_kp, victim_kp) = hi_lo_keypairs("p0-2-local", "p0-2-victim");
+    let attacker_kp = crate::KeyPair::new_for_testing("p0-2-attacker");
+    let victim_peer = victim_kp.peer_id();
+    let attacker_peer = attacker_kp.peer_id();
+
+    let registry = Arc::new(GossipRegistry::<()>::new(
+        "127.0.0.1:0".parse().unwrap(),
+        GossipConfig {
+            key_pair: Some(local_kp),
+            ..Default::default()
+        },
+    ));
+    let attacker_addr: SocketAddr = "127.0.0.1:41201".parse().unwrap();
+
+    // 1) Unauthenticated (authenticated_peer_id == None) DeltaGossipResponse must be rejected.
+    let loc_unauth = RemoteActorLocation::new_with_peer(attacker_addr, victim_peer.clone());
+    loc_unauth.vector_clock.increment(victim_peer.to_node_id());
+    let unauth_msg = RegistryMessage::DeltaGossipResponse {
+        delta: RegistryDelta {
+            since_sequence: 0,
+            current_sequence: 1,
+            changes: vec![RegistryChange::ActorAdded {
+                name: "p0_2_unauth_spoof".to_string(),
+                location: loc_unauth,
+                priority: RegistrationPriority::Normal,
+            }],
+            sender_peer_id: victim_peer.clone(),
+            wall_clock_time: crate::current_timestamp(),
+            precise_timing_nanos: 0,
+        },
+        extensions: None,
+    };
+    super::handle_incoming_message(
+        registry.clone(),
+        attacker_addr,
+        attacker_addr,
+        None,
+        unauth_msg,
+    )
+    .await
+    .unwrap();
+    assert!(
+        registry.lookup_actor("p0_2_unauth_spoof").await.is_none(),
+        "P0-2: DeltaGossipResponse with None authenticated_peer_id must be rejected"
+    );
+
+    // 2) Mismatched authenticated_peer_id (attacker claiming victim_peer) must be rejected.
+    let loc_mismatch = RemoteActorLocation::new_with_peer(attacker_addr, victim_peer.clone());
+    loc_mismatch.vector_clock.increment(victim_peer.to_node_id());
+    let mismatch_msg = RegistryMessage::DeltaGossipResponse {
+        delta: RegistryDelta {
+            since_sequence: 0,
+            current_sequence: 2,
+            changes: vec![RegistryChange::ActorAdded {
+                name: "p0_2_mismatch_spoof".to_string(),
+                location: loc_mismatch,
+                priority: RegistrationPriority::Normal,
+            }],
+            sender_peer_id: victim_peer.clone(),
+            wall_clock_time: crate::current_timestamp(),
+            precise_timing_nanos: 0,
+        },
+        extensions: None,
+    };
+    super::handle_incoming_message(
+        registry.clone(),
+        attacker_addr,
+        attacker_addr,
+        Some(attacker_peer),
+        mismatch_msg,
+    )
+    .await
+    .unwrap();
+    assert!(
+        registry.lookup_actor("p0_2_mismatch_spoof").await.is_none(),
+        "P0-2: DeltaGossipResponse whose sender_peer_id != authenticated_peer_id must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn audit_red_p2_1_reindex_connection_addr_short_circuits_when_already_indexed() {
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+    #[derive(Clone)]
+    struct VecWriter(StdArc<StdMutex<Vec<String>>>);
+    impl std::io::Write for VecWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(buf).into_owned());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for VecWriter {
+        type Writer = VecWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let pool = ConnectionPool::<()>::new(8, Duration::from_secs(5));
+    let peer_id = crate::KeyPair::new_for_testing("p2-1-reindex").peer_id();
+    let addr: SocketAddr = "127.0.0.1:41210".parse().unwrap();
+    let conn = qa_r11_generation_race_connection(addr);
+    assert!(pool.add_connection_by_peer_id(peer_id.clone(), addr, conn));
+    let _ = pool.addr_to_peer_id.upsert_sync(addr, peer_id.clone());
+
+    let logs = StdArc::new(StdMutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(VecWriter(StdArc::clone(&logs)))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        pool.reindex_connection_addr(&peer_id, addr);
+        pool.reindex_connection_addr(&peer_id, addr);
+    });
+
+    let captured = logs.lock().unwrap().clone();
+    assert!(
+        !captured
+            .iter()
+            .any(|line| line.contains("Reindexed connection from ephemeral port to bind address")),
+        "P2-1: reindex_connection_addr must short-circuit and not emit INFO log storm when already indexed at same addr; got: {captured:?}"
+    );
+}
+
+#[tokio::test]
+async fn audit_red_p2_4_startup_delta_gossip_confirms_session_restart_and_preserves_one_shot() {
+    use crate::{
+        GossipConfig, RegistrationPriority, RemoteActorLocation,
+        registry::{
+            GossipRegistry, RegistryChange, RegistryDelta, RegistryMessage, RemovedActorTombstone,
+        },
+    };
+
+    let (local_kp, remote_kp) = hi_lo_keypairs("p2-4-local", "p2-4-remote");
+    let remote_peer = remote_kp.peer_id();
+    let remote_node = remote_peer.to_node_id();
+    let bind_addr: SocketAddr = "127.0.0.1:41220".parse().unwrap();
+    let new_session_src: SocketAddr = "127.0.0.1:41221".parse().unwrap();
+
+    let registry = Arc::new(GossipRegistry::<()>::new(
+        "127.0.0.1:0".parse().unwrap(),
+        GossipConfig {
+            key_pair: Some(local_kp),
+            ..Default::default()
+        },
+    ));
+    let pool = registry.connection_pool.clone();
+    pool.set_configured_peer_addr(&remote_peer, bind_addr);
+    registry
+        .add_peer_with_node_id(
+            bind_addr,
+            Some(remote_node),
+            crate::addr_ownership::ClaimKind::Verified,
+        )
+        .await;
+
+    // Prior session had high last_sequence/last_sent_sequence and left a PeerDeath tombstone
+    // with higher owner clock (simulating backward clock / low post-restart clock).
+    {
+        let mut state = registry.gossip_state.lock().await;
+        let info = state.peers.get_mut(&bind_addr).unwrap();
+        info.last_sequence = 50;
+        info.last_sent_sequence = 40;
+        info.consecutive_deltas = 5;
+    }
+    let tomb_clock = crate::VectorClock::new();
+    tomb_clock.advance_to(remote_node, 100);
+    let _ = registry.actor_state.removed_actors.upsert_sync(
+        "p2_4_restarted_actor".to_string(),
+        RemovedActorTombstone::new_with_owner(tomb_clock, remote_node),
+    );
+
+    // Peer restarts and establishes a fresh session, arming accept_lower_sequence_from.
+    let new_conn = qa_r11_generation_race_connection(new_session_src);
+    assert!(pool.add_connection_by_peer_id(remote_peer.clone(), bind_addr, new_conn.clone()));
+    registry
+        .arm_sequence_reset_for_new_session(
+            bind_addr,
+            remote_node,
+            new_session_src,
+            &remote_peer,
+            &new_conn,
+        )
+        .await;
+
+    // Peer immediately sends an urgent DeltaGossip (current_sequence = 1 < last_sequence = 50)
+    // BEFORE its FullSync arrives!
+    let fresh_loc = RemoteActorLocation::new_with_peer(bind_addr, remote_peer.clone());
+    fresh_loc.vector_clock.advance_to(remote_node, 1);
+    let delta_msg = RegistryMessage::DeltaGossip {
+        delta: RegistryDelta {
+            since_sequence: 0,
+            current_sequence: 1,
+            changes: vec![RegistryChange::ActorAdded {
+                name: "p2_4_restarted_actor".to_string(),
+                location: fresh_loc,
+                priority: RegistrationPriority::Immediate,
+            }],
+            sender_peer_id: remote_peer.clone(),
+            wall_clock_time: crate::current_timestamp(),
+            precise_timing_nanos: 0,
+        },
+        extensions: None,
+    };
+    super::handle_incoming_message(
+        registry.clone(),
+        new_session_src,
+        new_session_src,
+        Some(remote_peer.clone()),
+        delta_msg,
+    )
+    .await
+    .unwrap();
+
+    {
+        let state = registry.gossip_state.lock().await;
+        let info = state.peers.get(&bind_addr).unwrap();
+        assert!(
+            info.session_restart_confirmed,
+            "P2-4: lower-sequence startup DeltaGossip on armed session must set session_restart_confirmed"
+        );
+        assert_eq!(
+            info.accept_lower_sequence_from,
+            Some(new_session_src),
+            "P2-4: startup DeltaGossip must leave accept_lower_sequence_from intact for subsequent FullSync"
+        );
+        assert_eq!(
+            info.last_sent_sequence, 0,
+            "P0-1/P2-4: confirmed restart on startup DeltaGossip must reset last_sent_sequence to 0"
+        );
+        assert_eq!(
+            info.consecutive_deltas, 0,
+            "P0-1/P2-4: confirmed restart on startup DeltaGossip must reset consecutive_deltas to 0"
+        );
+    }
+    assert!(
+        registry.lookup_actor("p2_4_restarted_actor").await.is_some(),
+        "P2-4: actor from startup DeltaGossip must recover past prior-session tombstone"
+    );
+}
+
+#[tokio::test]
+async fn qa2_red_p1_c_probe_bounded_on_full_write_queue() {
+    use crate::{GossipConfig, registry::GossipRegistry};
+
+    let registry = Arc::new(GossipRegistry::<()>::new(
+        "127.0.0.1:0".parse().unwrap(),
+        GossipConfig {
+            key_pair: Some(crate::KeyPair::new_for_testing("qa2-p1-c-probe")),
+            ..Default::default()
+        },
+    ));
+    let addr: SocketAddr = "127.0.0.1:41250".parse().unwrap();
+
+    // Tiny 64-byte duplex whose peer end NEVER reads -> simulates a half-open
+    // socket with a saturated kernel send buffer.
+    let (io, _blackhole_peer) = tokio::io::duplex(64);
+    let mut small_buf_cfg = BufferConfig::default();
+    small_buf_cfg.write_queue_capacity = 4;
+    let (stream_handle, _writer_task, _reader_task) = LockFreeStreamHandle::new(
+        io,
+        addr,
+        ChannelId::Global,
+        small_buf_cfg,
+        None,
+        None,
+    );
+    let stream_handle = Arc::new(stream_handle);
+
+    // Fill the 64-byte duplex buffer AND saturate the 4-entry `write_queue`
+    // so the next control write blocks waiting for queue space.
+    let filler_payload = bytes::Bytes::from(vec![0u8; 256]);
+    let filler_header = crate::framing::try_write_gossip_frame_prefix(filler_payload.len())
+        .expect("valid gossip header");
+    let mut consecutive_timeouts = 0usize;
+    for _ in 0..512 {
+        match tokio::time::timeout(
+            Duration::from_millis(25),
+            stream_handle.write_header_and_payload_control_inline(
+                filler_header,
+                crate::framing::GOSSIP_FRAME_HEADER_LEN as u8,
+                filler_payload.clone(),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(())) => {
+                consecutive_timeouts = 0;
+            }
+            Err(_) => {
+                consecutive_timeouts += 1;
+                if consecutive_timeouts >= 2 {
+                    break;
+                }
+            }
+            Ok(Err(e)) => panic!("unexpected write error while saturating queue: {e}"),
+        }
+    }
+    assert!(
+        consecutive_timeouts >= 2,
+        "test precondition: write queue must be saturated before probing"
+    );
+
+    let mut conn = LockFreeConnection::new(addr, ConnectionDirection::Inbound);
+    conn.stream_handle = Some(stream_handle);
+    conn.remote_boot_id = Some(crate::handshake::RemoteBootId::from_bytes([1; 16]));
+    conn.set_state(ConnectionState::Connected);
+    let existing = Arc::new(conn);
+
+    // Probe MUST complete within ~INCUMBENT_LIVENESS_PROBE_TIMEOUT (500ms) even
+    // when the write queue is full — never stalling 30s!
+    let probe_res = tokio::time::timeout(
+        Duration::from_millis(1200),
+        super::probe_incumbent_connection_liveness(&registry, &existing),
+    )
+    .await;
+    assert!(
+        probe_res.is_ok(),
+        "P1-C: probe_incumbent_connection_liveness must be bounded by INCUMBENT_LIVENESS_PROBE_TIMEOUT even when the write queue is full"
+    );
+    assert!(
+        !probe_res.unwrap(),
+        "P1-C: wedged/full-queue half-open incumbent must probe as unresponsive (false)"
+    );
+}
+
 include!("qa_queue_close.rs");
 include!("qa_deadline.rs");
 include!("qa_response_budget.rs");
