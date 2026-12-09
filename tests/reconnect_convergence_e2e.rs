@@ -808,8 +808,8 @@ async fn repeated_symmetric_reconnects_do_not_churn_live_streams() -> icanact_re
     Ok(())
 }
 
-/// A short ask deadline expires during the preferred-inbound wait. When the
-/// peer does not dial back, the original repair must finish its fallback dial.
+/// Hold the fallback dial until the preferred socket is published. Even if
+/// its caller has timed out, the repair must adopt the winning session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn short_ask_deadline_does_not_restart_the_repair_dial() -> icanact_remote::Result<()> {
     use icanact_remote::{TransportLifecycleEvent, TransportLifecycleRecorderGuard};
@@ -848,11 +848,27 @@ async fn short_ask_deadline_does_not_restart_the_repair_dial() -> icanact_remote
     server.disconnect_peer_connection(&client.registry.peer_id);
     let waits = Arc::new(AtomicU64::new(0));
     let count = waits.clone();
-    let guard = TransportLifecycleRecorderGuard::install(Arc::new(move |event| {
-        if matches!(event, TransportLifecycleEvent::OutboundSuppressedWaitInbound { peer: id, .. } if id == peer)
-        {
+    let fallback = Arc::new(tokio::sync::Notify::new());
+    let parked = fallback.clone();
+    let (release, released) = std::sync::mpsc::channel();
+    let released = std::sync::Mutex::new(released);
+    let guard = TransportLifecycleRecorderGuard::install(Arc::new(move |event| match event {
+        TransportLifecycleEvent::OutboundSuppressedWaitInbound { peer: id, .. } if id == peer => {
             count.fetch_add(1, Ordering::Relaxed);
         }
+        TransportLifecycleEvent::OutboundSuppressedInboundTimeout { peer: id, .. }
+            if id == peer =>
+        {
+            parked.notify_one();
+            tokio::task::block_in_place(|| {
+                released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+            });
+        }
+        _ => {}
     }));
     assert!(
         remote
@@ -865,6 +881,26 @@ async fn short_ask_deadline_does_not_restart_the_repair_dial() -> icanact_remote
             .await
             .is_err()
     );
+    timeout(Duration::from_secs(2), fallback.notified())
+        .await
+        .expect("fallback dial started");
+    server
+        .add_peer(&client.registry.peer_id)
+        .await
+        .connect(&client.registry.bind_addr)
+        .await?;
+    timeout(Duration::from_secs(2), async {
+        while client
+            .client()
+            .lookup_connected_peer(&server.registry.peer_id)
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("preferred inbound session published");
+    release.send(()).unwrap();
     let reply = remote
         .ask_actor_frame(
             TEST_ACTOR_ID,

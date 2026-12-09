@@ -668,22 +668,24 @@ impl<T> RemoteActorRef<T> {
         peer_id: &crate::PeerId,
         deadline: Option<tokio::time::Instant>,
     ) -> crate::Result<crate::connection_pool::ConnectionHandle> {
-        match deadline {
+        let dial = registry.connection_pool.get_connection_to_peer(peer_id);
+        let result = match deadline {
             Some(deadline) => {
                 let remaining = Self::remaining_until(deadline)?;
-                tokio::time::timeout(
-                    remaining,
-                    registry.connection_pool.get_connection_to_peer(peer_id),
-                )
-                .await
-                .map_err(|_| crate::GossipError::Timeout)?
-            }
-            None => {
-                registry
-                    .connection_pool
-                    .get_connection_to_peer(peer_id)
+                tokio::time::timeout(remaining, dial)
                     .await
+                    .map_err(|_| crate::GossipError::Timeout)?
             }
+            None => dial.await,
+        };
+        match result {
+            // The pool rejected our candidate because another session won.
+            // Adopt the indexed peer connection, never the rejected candidate.
+            Err(crate::GossipError::ConnectionExists) => registry
+                .connection_pool
+                .get_connected_connection_to_peer(peer_id)
+                .ok_or(crate::GossipError::ConnectionExists),
+            result => result,
         }
     }
 
