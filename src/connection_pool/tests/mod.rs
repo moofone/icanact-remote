@@ -8,8 +8,8 @@ use tokio::runtime::Builder;
 use tokio::time::sleep;
 
 mod qa_connect_publication;
-mod qa_terminal_close;
 mod qa_nack_capacity;
+mod qa_terminal_close;
 
 struct TestActor;
 
@@ -14729,7 +14729,9 @@ async fn audit_red_p0_2_delta_gossip_response_verifies_authenticated_peer_id() {
 
     // 2) Mismatched authenticated_peer_id (attacker claiming victim_peer) must be rejected.
     let loc_mismatch = RemoteActorLocation::new_with_peer(attacker_addr, victim_peer.clone());
-    loc_mismatch.vector_clock.increment(victim_peer.to_node_id());
+    loc_mismatch
+        .vector_clock
+        .increment(victim_peer.to_node_id());
     let mismatch_msg = RegistryMessage::DeltaGossipResponse {
         delta: RegistryDelta {
             since_sequence: 0,
@@ -14924,7 +14926,10 @@ async fn audit_red_p2_4_startup_delta_gossip_confirms_session_restart_and_preser
         );
     }
     assert!(
-        registry.lookup_actor("p2_4_restarted_actor").await.is_some(),
+        registry
+            .lookup_actor("p2_4_restarted_actor")
+            .await
+            .is_some(),
         "P2-4: actor from startup DeltaGossip must recover past prior-session tombstone"
     );
 }
@@ -14947,14 +14952,8 @@ async fn qa2_red_p1_c_probe_bounded_on_full_write_queue() {
     let (io, _blackhole_peer) = tokio::io::duplex(64);
     let mut small_buf_cfg = BufferConfig::default();
     small_buf_cfg.write_queue_capacity = 4;
-    let (stream_handle, _writer_task, _reader_task) = LockFreeStreamHandle::new(
-        io,
-        addr,
-        ChannelId::Global,
-        small_buf_cfg,
-        None,
-        None,
-    );
+    let (stream_handle, _writer_task, _reader_task) =
+        LockFreeStreamHandle::new(io, addr, ChannelId::Global, small_buf_cfg, None, None);
     let stream_handle = Arc::new(stream_handle);
 
     // Fill the 64-byte duplex buffer AND saturate the 4-entry `write_queue`
