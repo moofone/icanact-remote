@@ -72,6 +72,54 @@ async fn tls_bootstrap_requires_the_configured_identity_to_match_the_secret_key(
     accepted.shutdown_and_wait().await;
 }
 
+#[tokio::test]
+async fn startup_rejects_zero_maintenance_periods() {
+    let key = KeyPair::new_for_testing("invalid-period");
+    let bind = "127.0.0.1:0".parse().unwrap();
+    for (field, config) in [
+        (
+            "peer_supervisor_interval",
+            GossipConfig {
+                peer_supervisor_interval: Duration::ZERO,
+                ..test_config()
+            },
+        ),
+        (
+            "cleanup_interval",
+            GossipConfig {
+                cleanup_interval: Duration::ZERO,
+                ..test_config()
+            },
+        ),
+        (
+            "gossip_interval",
+            GossipConfig {
+                gossip_interval: Duration::ZERO,
+                ..test_config()
+            },
+        ),
+        (
+            "vector_clock_gc_frequency",
+            GossipConfig {
+                vector_clock_gc_frequency: Duration::ZERO,
+                ..test_config()
+            },
+        ),
+        (
+            "peer_gossip_interval",
+            GossipConfig {
+                peer_gossip_interval: Some(Duration::ZERO),
+                ..test_config()
+            },
+        ),
+    ] {
+        assert!(
+            matches!(start_node(bind, &key, config).await, Err(icanact_remote::GossipError::InvalidConfig(message)) if message.contains(field)),
+            "{field}"
+        );
+    }
+}
+
 /// Returns `(dialer, listener)` keypairs ordered so the DIALER is the
 /// tie-break-preferred outbound side (`should_keep_connection` keeps the
 /// connection dialed by the lower node id), making the connect direction

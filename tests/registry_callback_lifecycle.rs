@@ -138,3 +138,81 @@ async fn concurrent_shutdown_still_joins_when_the_first_waiter_is_cancelled() {
         .await
         .unwrap();
 }
+
+#[test]
+fn routing_owner_survives_an_idle_then_closed_first_caller_runtime() {
+    let registry = registry();
+    let first = Builder::new_current_thread().enable_all().build().unwrap();
+    let second = Builder::new_current_thread().enable_all().build().unwrap();
+    let configure = |port| {
+        let registry = &registry;
+        async move {
+            let peer = KeyPair::new_for_testing(format!("owner-{port}")).peer_id();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                registry.configure_peer(peer.clone(), addr(port)),
+            )
+            .await
+            .expect("ownership mailbox must keep making progress");
+            assert_eq!(registry.registry_owner.routes_to(&addr(port)), Some(peer));
+        }
+    };
+    first.block_on(configure(8251));
+    second.block_on(configure(8252));
+    drop(first);
+    second.block_on(configure(8253));
+    second.block_on(registry.shutdown());
+}
+
+#[tokio::test]
+async fn a_yielding_disconnect_callback_cannot_delay_another_peer() {
+    struct Observer {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        seen: tokio::sync::mpsc::UnboundedSender<SocketAddr>,
+    }
+    impl PeerDisconnectHandler for Observer {
+        fn handle_peer_disconnect(&self, peer: SocketAddr, _: Option<PeerId>) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                if peer == addr(8261) {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                }
+                self.seen.send(peer).unwrap();
+            })
+        }
+    }
+    let registry = registry();
+    let (seen, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let handler = Arc::new(Observer {
+        started: Default::default(),
+        release: Default::default(),
+        seen,
+    });
+    registry.set_peer_disconnect_handler(handler.clone()).await;
+    registry
+        .handle_peer_connection_failure(addr(8261), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), handler.started.notified())
+        .await
+        .unwrap();
+    registry
+        .handle_peer_connection_failure(addr(8262), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap(),
+        Some(addr(8262))
+    );
+    handler.release.notify_one();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap(),
+        Some(addr(8261))
+    );
+    registry.shutdown().await;
+}

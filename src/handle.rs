@@ -372,7 +372,7 @@ impl<T> GossipRegistryHandle<T> {
         };
 
         // Create registry and let the selected transport stack configure it.
-        let mut registry = GossipRegistry::<()>::new(actual_bind_addr, config.clone());
+        let mut registry = GossipRegistry::<()>::try_new(actual_bind_addr, config.clone())?;
         transport_stack.configure_registry(&mut registry, secret_key)?;
         let registry = Arc::new(registry);
 
@@ -516,8 +516,8 @@ impl<T> GossipRegistryHandle<T> {
     /// };
     ///
     /// // Step 2: tell/ask use cached connection - ZERO lookups, just pointer deref
-    /// remote_actor.tell(Bytes::from_static(b"message")).await?;
-    /// let _response = remote_actor.ask(Bytes::from_static(b"request")).await?;
+    /// remote_actor.tell_actor_frame(42, 7, Bytes::from_static(b"message")).await?;
+    /// let _response = remote_actor.ask_actor_frame(42, 7, Bytes::from_static(b"request"), std::time::Duration::from_secs(2)).await?;
     /// # Ok(())
     /// # }
     /// ```

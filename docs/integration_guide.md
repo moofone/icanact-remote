@@ -31,62 +31,29 @@ async fn make_node() -> icanact_remote::Result<GossipRegistryHandle> {
 
 If you need deterministic identities in tests, use `KeyPair::new_for_testing(...)` and pass `keypair.to_secret_key()`.
 
+Stored 32-byte identity seeds and 64-byte wire signatures retain their encoding. Callers passing
+concrete Dalek key or signature types should compile against `ed25519-dalek` 3.
+
 ## 2. Connect peers and discover an actor
 
+The name resolves the hosting peer. The application supplies the actor ID and type hash
+that its receiver dispatches. The example registers an echo handler and checks its reply.
+
+On the receiving registry, install the handler before registering the service name. Once the
+name is visible on the sending registry, send the same actor ID and type hash the handler accepts.
+
 ```rust
-use bytes::Bytes;
-use icanact_remote::{BuilderTlsBootstrap, GossipConfig, GossipRegistryHandle, KeyPair, RegistrationPriority};
-use tokio::time::{sleep, Duration};
-
-async fn remote_actor_flow() -> icanact_remote::Result<()> {
-    let key_a = KeyPair::new_for_testing("node-a");
-    let key_b = KeyPair::new_for_testing("node-b");
-    let peer_b_id = key_b.peer_id();
-
-    let a = GossipRegistryHandle::new_with_transport_stack(
-        "127.0.0.1:0".parse().unwrap(),
-        key_a.to_secret_key(),
-        Some(GossipConfig::default()),
-        BuilderTlsBootstrap,
-    )
-    .await?;
-
-    let b = GossipRegistryHandle::new_with_transport_stack(
-        "127.0.0.1:0".parse().unwrap(),
-        key_b.to_secret_key(),
-        Some(GossipConfig::default()),
-        BuilderTlsBootstrap,
-    )
-    .await?;
-
-    let peer_b = a.add_peer(&peer_b_id).await;
-    peer_b.connect(&b.registry.bind_addr).await?;
-
-    b.register_urgent(
-        "echo_service".to_string(),
-        b.registry.bind_addr,
-        RegistrationPriority::Immediate,
-    )
-    .await?;
-
-    sleep(Duration::from_millis(200)).await;
-
-    let peer_ref = a.lookup_peer(&peer_b_id).await?;
-    peer_ref.tell(Bytes::from_static(b"ping")).await?;
-
-    let actor_ref = a
-        .lookup("echo_service")
-        .await
-        .ok_or_else(|| icanact_remote::GossipError::ActorNotFound("echo_service".into()))?;
-
-    actor_ref.tell(Bytes::from_static(b"hello")).await?;
-    let _response = actor_ref.ask(Bytes::from_static(b"request")).await?;
-
-    a.shutdown().await;
-    b.shutdown().await;
-    Ok(())
-}
+let actor_ref = a.lookup("echo_service").await
+    .ok_or_else(|| icanact_remote::GossipError::ActorNotFound("echo_service".into()))?;
+actor_ref.tell_actor_frame(ECHO_ACTOR, ECHO_TYPE, Bytes::from_static(b"hello")).await?;
+let response = actor_ref.ask_actor_frame(
+    ECHO_ACTOR, ECHO_TYPE, Bytes::from_static(b"request"), Duration::from_secs(2),
+).await?;
+assert_eq!(response.as_ref(), b"request");
 ```
+
+The [runnable example](../tests/named_actor_delivery.rs) starts both TLS peers, waits for service
+discovery, and verifies delivery at the receiver. Run it with `cargo test --test named_actor_delivery`.
 
 ## 3. Implementing a custom bootstrap
 

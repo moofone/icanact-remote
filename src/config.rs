@@ -441,6 +441,25 @@ impl GossipConfig {
             )));
         }
 
+        for (name, period) in [
+            ("gossip_interval", Some(self.gossip_interval)),
+            ("cleanup_interval", Some(self.cleanup_interval)),
+            (
+                "vector_clock_gc_frequency",
+                Some(self.vector_clock_gc_frequency),
+            ),
+            (
+                "peer_supervisor_interval",
+                Some(self.peer_supervisor_interval),
+            ),
+            ("peer_gossip_interval", self.peer_gossip_interval),
+        ] {
+            if period.is_some_and(|value| value.is_zero()) {
+                return Err(crate::GossipError::InvalidConfig(format!(
+                    "{name} must be nonzero"
+                )));
+            }
+        }
         self.normalize();
         Ok(())
     }

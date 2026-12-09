@@ -3062,7 +3062,7 @@ impl LockFreeStreamHandle {
         }
 
         let _exit_guard = ExitGuard {
-            flag: exit_flag,
+            flag: exit_flag.clone(),
             notify: exit_notify.clone(),
             write_queue: write_queue.clone(),
             immediate_write_queue: immediate_write_queue.clone(),
@@ -5415,14 +5415,12 @@ impl LockFreeStreamHandle {
             }
         }
 
-        // The loop only ends here when `shutdown_signal` was set (every fault
-        // path above `return`s, and forced teardown aborts the task before it
-        // gets here). Close the TLS session with `close_notify` so the peer sees
-        // an orderly close instead of truncation -- but only at a frame
-        // boundary: a started streaming frame or any parked ordinary write may
-        // be partially on the wire, and the stream is never reused or finished
-        // after that, so it is dropped abruptly and the peer's parser reports
-        // the truncated frame. Never wait for the peer's reciprocal alert.
+        // Forced retirement sets exit_flag before shutdown_signal. The IO
+        // task may reach this point before its JoinHandle observes abort.
+        if exit_flag.load(Ordering::Acquire) {
+            return;
+        }
+        // An orderly close is safe only at a frame boundary.
         let partial_frame_possible =
             partial_frame_possible(&pending_ordinary_write, &pending_stream_cmd);
         if !partial_frame_possible && close_stream_gracefully(&mut stream).await {

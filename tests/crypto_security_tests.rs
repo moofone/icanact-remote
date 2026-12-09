@@ -364,3 +364,24 @@ async fn test_invalid_key_edge_cases() {
 
     println!("   ✅ Invalid key edge cases handled correctly");
 }
+
+#[test]
+fn existing_seed_preserves_wire_identity_and_signature() {
+    // Recorded through the public API on the previous Ed25519 v2 build.
+    let keys = icanact_remote::SecretKey::from_bytes(&[17; 32])
+        .unwrap()
+        .to_keypair();
+    assert_eq!(
+        hex::encode(keys.peer_id().to_bytes()),
+        "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+    );
+    let message = b"icanact identity compatibility";
+    let signature = keys.sign(message);
+    assert_eq!(
+        hex::encode(signature.to_bytes()),
+        "7a405b784e5d1c55c2aedd14a3307e257ceeffdcb35949a09bc0a56f57801a72f7b030e5fd6b60898d0693f2c41abb420d5429f1331b3bfa7d53ce397bbeb402"
+    );
+    keys.peer_id()
+        .verify_signature(message, &signature)
+        .unwrap();
+}

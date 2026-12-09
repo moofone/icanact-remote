@@ -192,13 +192,12 @@ impl LockFreeConnection {
     }
 
     fn abort_tasks_inner(&self, cancel_correlation: bool) {
-        // NOTE: `JoinHandle::abort()` does not run destructors inside the task. Our IO task
-        // sets `exit_flag` and cancels all pending correlation slots via an `ExitGuard` in Drop.
-        // If we abort without also flipping these flags, callers can observe a "zombie handle"
-        // where `ConnectionHandle::is_closed()` remains false and asks hang until timeout.
+        // Close admission immediately, including when cancellation precedes the
+        // IO task's first poll. Publish forced exit before waking its shutdown
+        // path so an abort cannot accidentally send a TLS close_notify.
         if let Some(handle) = self.stream_handle.as_ref() {
-            handle.shutdown_signal.store(true, Ordering::Release);
             handle.exit_flag.store(true, Ordering::Release);
+            handle.shutdown_signal.store(true, Ordering::Release);
             handle.exit_notify.notify_waiters();
         }
         if cancel_correlation && let Some(correlation) = self.correlation.as_ref() {

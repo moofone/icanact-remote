@@ -37,7 +37,7 @@ const NOT_USABLE: &str = "is not usable";
 const FIRST_FRAME: &str = "Failed to read initial message";
 const PRE_HANDSHAKE: &str = "inbound_pre_handshake_eof";
 const WRITER_ORDERLY: &str = "background writer task exited after an orderly close";
-const HANDLER_ORDERLY: &str = "incoming TLS connection handler loop exited after an orderly close";
+const PEER_CLEAN_CLOSE: &str = "peer closed the connection cleanly between frames";
 const FIRST_FRAME_CLEAN: &str = "peer closed the TLS stream cleanly before its first frame";
 const FAILURE_WARNINGS: [&str; 6] = [
     READ_ERROR,
@@ -166,11 +166,11 @@ async fn assert_session_retired(survivor: &TlsHandle, gone: &icanact_remote::Pee
     );
 }
 
-/// Both IO tasks (one per side) and the inbound handler reached their terminal
-/// orderly-exit log lines.
+/// Observe the actual clean EOF on the surviving peer and both writer exits.
+/// The retiring server can cancel its inbound handler as soon as its IO task exits.
 async fn wait_for_orderly_teardown() {
     wait_for_log(Level::DEBUG, WRITER_ORDERLY, 2).await;
-    wait_for_log(Level::DEBUG, HANDLER_ORDERLY, 1).await;
+    wait_for_log(Level::DEBUG, PEER_CLEAN_CLOSE, 1).await;
 }
 
 /// Accepts every ask and never answers it (deferred forever), without blocking

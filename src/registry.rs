@@ -3512,8 +3512,8 @@ pub(crate) enum EnqueueOutcome {
 /// **Per-key coalescing, not drop-on-overflow.** Pending work is keyed by
 /// [`CallbackKey`] = (peer, kind) and each key holds only the LATEST callback;
 /// a newer one for the same key replaces the pending one (counted in
-/// `coalesced`). Delivery is FIFO in order of each key's FIRST enqueue (a
-/// replacement keeps its place). Consequences:
+/// `coalesced`). Eligible jobs start in enqueue order. An in-flight callback
+/// serializes later jobs for its own subject. Other subjects may finish independently:
 /// * The queue is bounded by the number of distinct (peer, kind) keys (at most
 ///   two per peer), never by the number of transitions, so a parked worker
 ///   cannot make it grow without bound and no transition is ever discarded
@@ -3650,28 +3650,60 @@ impl CallbackQueue {
         outcome
     }
 
-    /// Pop the oldest-enqueued key's latest callback.
-    fn pop_next(&self) -> Option<CallbackJob> {
+    /// Return the earliest eligible job. At most two pending keys can be
+    /// skipped per active subject (connectivity and liveness).
+    fn pop_ready(
+        &self,
+        active: &HashSet<CallbackSubject>,
+    ) -> Option<(CallbackSubject, CallbackJob)> {
         let mut state = self.lock();
-        let key = state.order.pop_front()?;
-        state.pending.remove(&key)
+        let index = state
+            .order
+            .iter()
+            .position(|key| !active.contains(&key.subject))?;
+        let key = state.order.remove(index)?;
+        state.pending.remove(&key).map(|job| (key.subject, job))
     }
 
     async fn run_worker(queue: Arc<Self>) {
+        use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+
+        const MAX_ACTIVE_SUBJECTS: usize = 32;
+        let mut active = HashSet::new();
+        let mut jobs = FuturesUnordered::new();
         loop {
-            let job = queue.pop_next();
-            match job {
-                Some(job) => {
-                    match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(job)).await
-                    {
-                        Ok(()) => {
-                            queue.delivered.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(_) => error!("peer callback panicked; callback worker continues"),
-                    }
+            let mut scanned = 0;
+            while active.len() < MAX_ACTIVE_SUBJECTS && scanned < MAX_ACTIVE_SUBJECTS {
+                scanned += 1;
+                let Some((subject, job)) = queue.pop_ready(&active) else {
+                    break;
+                };
+                let mut callback = std::panic::AssertUnwindSafe(job).catch_unwind();
+                // Start in FIFO order. Once a callback yields, keep polling it
+                // alongside callbacks for other subjects in this owned task.
+                if let std::task::Poll::Ready(result) = futures::poll!(&mut callback) {
+                    queue.record_delivery(result.is_ok());
+                } else {
+                    active.insert(subject.clone());
+                    jobs.push(async move { (subject, callback.await.is_ok()) });
                 }
-                None => queue.wake.notified().await,
             }
+            tokio::select! {
+                Some((subject, ok)) = jobs.next(), if !jobs.is_empty() => {
+                    active.remove(&subject);
+                    queue.record_delivery(ok);
+                }
+                _ = tokio::task::yield_now(), if scanned == MAX_ACTIVE_SUBJECTS => {}
+                _ = queue.wake.notified() => {}
+            }
+        }
+    }
+
+    fn record_delivery(&self, ok: bool) {
+        if ok {
+            self.delivered.fetch_add(1, Ordering::Relaxed);
+        } else {
+            error!("peer callback panicked; callback worker continues");
         }
     }
 
