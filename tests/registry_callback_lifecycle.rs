@@ -70,6 +70,30 @@ fn notifications_run_on_the_registry_runtime_after_the_caller_exits() {
     });
 }
 
+#[test]
+fn first_notification_survives_a_move_after_the_registry_runtime_exits() {
+    let owner = Builder::new_current_thread().enable_all().build().unwrap();
+    let registry = owner.block_on(async { registry() });
+    drop(owner);
+
+    let current = Builder::new_current_thread().enable_all().build().unwrap();
+    current.block_on(async {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        registry
+            .set_peer_disconnect_handler(Arc::new(Observer(tx)))
+            .await;
+        registry
+            .handle_peer_connection_failure(addr(8101), None)
+            .await
+            .unwrap();
+        let seen = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap();
+        assert_eq!(seen, Some((addr(8101), current.handle().id())));
+        registry.shutdown().await;
+    });
+}
+
 struct HeldCallback {
     entered: tokio::sync::Notify,
     release: Mutex<mpsc::Receiver<()>>,
