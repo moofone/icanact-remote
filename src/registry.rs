@@ -3621,18 +3621,24 @@ impl CallbackQueue {
                 .as_ref()
                 .is_none_or(|worker| worker.is_finished())
             {
-                // A standalone registry may be constructed outside Tokio.
-                match self
+                let spawn = |runtime: &tokio::runtime::Handle| {
+                    runtime.spawn(Self::run_worker(self.clone()))
+                };
+                // A handle outlives its runtime. Spawning on an already closed
+                // runtime returns a cancelled task without polling the worker.
+                state.worker = self
                     .runtime
-                    .clone()
-                    .or_else(|| tokio::runtime::Handle::try_current().ok())
-                {
-                    Some(runtime) => {
-                        state.worker = Some(runtime.spawn(Self::run_worker(self.clone())));
-                    }
-                    None => {
-                        warn!("callback queued outside a tokio runtime; delivery deferred");
-                    }
+                    .as_ref()
+                    .map(spawn)
+                    .filter(|task| !task.is_finished())
+                    .or_else(|| {
+                        tokio::runtime::Handle::try_current()
+                            .ok()
+                            .as_ref()
+                            .map(spawn)
+                    });
+                if state.worker.is_none() {
+                    warn!("callback queued outside a live tokio runtime; delivery deferred");
                 }
             }
         }
