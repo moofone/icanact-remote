@@ -7,9 +7,7 @@ static CRYPTO_INIT: Once = Once::new();
 
 fn init_crypto() {
     CRYPTO_INIT.call_once(|| {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
+        icanact_remote::tls::ensure_crypto_provider();
     });
 }
 

@@ -20,9 +20,7 @@ impl icanact_remote::registry::ActorAskImmediateHandlerSync for ReplyLarge {
 }
 
 async fn run_burst(default_maintenance: bool) {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    icanact_remote::tls::ensure_crypto_provider();
     let mut config = icanact_remote::GossipConfig {
         gossip_interval: Duration::from_secs(3600),
         cleanup_interval: Duration::from_secs(3600),

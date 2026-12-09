@@ -33,9 +33,7 @@ impl ActorMessageHandlerSync for CountTells {
 
 #[tokio::test(flavor = "current_thread")]
 async fn bidirectional_inline_burst_must_resume_delivery() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    icanact_remote::tls::ensure_crypto_provider();
 
     let config = GossipConfig {
         gossip_interval: Duration::from_secs(3600),

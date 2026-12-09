@@ -7,9 +7,7 @@ use tokio::net::{TcpListener, TcpStream};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Install default crypto provider (ring)
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("Failed to install rustls crypto provider");
+    icanact_remote::tls::ensure_crypto_provider();
 
     // Enable debug logging
     tracing_subscriber::fmt()

@@ -668,22 +668,24 @@ impl<T> RemoteActorRef<T> {
         peer_id: &crate::PeerId,
         deadline: Option<tokio::time::Instant>,
     ) -> crate::Result<crate::connection_pool::ConnectionHandle> {
-        match deadline {
+        let dial = registry.connection_pool.get_connection_to_peer(peer_id);
+        let result = match deadline {
             Some(deadline) => {
                 let remaining = Self::remaining_until(deadline)?;
-                tokio::time::timeout(
-                    remaining,
-                    registry.connection_pool.get_connection_to_peer(peer_id),
-                )
-                .await
-                .map_err(|_| crate::GossipError::Timeout)?
-            }
-            None => {
-                registry
-                    .connection_pool
-                    .get_connection_to_peer(peer_id)
+                tokio::time::timeout(remaining, dial)
                     .await
+                    .map_err(|_| crate::GossipError::Timeout)?
             }
+            None => dial.await,
+        };
+        match result {
+            // The pool rejected our candidate because another session won.
+            // Adopt the indexed peer connection, never the rejected candidate.
+            Err(crate::GossipError::ConnectionExists) => registry
+                .connection_pool
+                .get_connected_connection_to_peer(peer_id)
+                .ok_or(crate::GossipError::ConnectionExists),
+            result => result,
         }
     }
 
@@ -783,7 +785,32 @@ impl<T> RemoteActorRef<T> {
                 .connection_pool
                 .remove_connection_instance_for_peer(&peer_id, failed.addr, instance_id);
         }
-        let fresh = Self::dial_replacement(&registry, &peer_id, failed, deadline).await?;
+        let mut fresh = Self::dial_replacement(&registry, &peer_id, failed, deadline).await?;
+        // Crossed dials can publish the fallback socket just before the peer's
+        // preferred socket wins the tie-break. Resolve that race before handing
+        // the next application request a connection. A one-sided dial still
+        // gets the live fallback within the configured wait.
+        let outbound =
+            fresh.inner.direction() == crate::connection_pool::ConnectionDirection::Outbound;
+        if !registry.should_keep_connection(&peer_id, outbound) {
+            let wait = registry.config.preferred_inbound_wait;
+            let wait = deadline.map_or(wait, |end| {
+                wait.min(end.saturating_duration_since(tokio::time::Instant::now()))
+            });
+            if let Some(preferred) = registry
+                .connection_pool
+                .wait_for_preferred_connection(&peer_id, &registry, wait)
+                .await
+            {
+                let preferred = RemoteConnection::from_handle(preferred);
+                if !Self::is_unhealed_candidate(&preferred, failed) {
+                    fresh = Arc::new(preferred);
+                }
+            }
+            if fresh.is_closed() {
+                return Err(crate::GossipError::ConnectionClosed(fresh.addr));
+            }
+        }
 
         Ok(
             match self.compare_and_set_connection(expected.as_ref(), fresh.clone()) {
@@ -841,35 +868,17 @@ impl<T> RemoteActorRef<T> {
         let recovery_deadline = deadline
             .map(|operation_deadline| operation_deadline + registry.config.connection_timeout)
             .unwrap_or_else(|| tokio::time::Instant::now() + registry.config.connection_timeout);
-        let repair = self.reheal_connection(failed, Some(recovery_deadline));
-
-        if let Some(operation_deadline) = deadline {
-            match Self::remaining_until(operation_deadline) {
-                Ok(remaining) => match tokio::time::timeout(remaining, repair).await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(repair_err)) => {
-                        tracing::debug!(
-                            error = ?repair_err,
-                            "failed to repair cached connection after ambiguous ask failure"
-                        );
-                    }
-                    Err(_) => {
-                        self.spawn_ambiguous_ask_recovery(
-                            Arc::clone(failed),
-                            recovery_deadline,
-                            claim,
-                        );
-                    }
-                },
-                Err(_) => {
-                    self.spawn_ambiguous_ask_recovery(Arc::clone(failed), recovery_deadline, claim);
-                }
+        // Wait only for the caller's remaining budget. The same dial continues
+        // after timeout so it does not restart the preferred-inbound wait.
+        let repair =
+            self.spawn_ambiguous_ask_recovery(Arc::clone(failed), recovery_deadline, claim);
+        match deadline {
+            Some(deadline) => {
+                let _ = tokio::time::timeout_at(deadline, repair).await;
             }
-        } else if let Err(repair_err) = repair.await {
-            tracing::debug!(
-                error = ?repair_err,
-                "failed to repair cached connection after ambiguous ask failure"
-            );
+            None => {
+                let _ = repair.await;
+            }
         }
         err
     }
@@ -889,7 +898,7 @@ impl<T> RemoteActorRef<T> {
         failed: Arc<RemoteConnection>,
         deadline: tokio::time::Instant,
         claim: AmbiguousRecoveryGuard,
-    ) {
+    ) -> tokio::task::JoinHandle<()> {
         let remote = RemoteActorRef::<()> {
             location: self.location.clone(),
             connection: self.connection.clone(),
@@ -907,7 +916,7 @@ impl<T> RemoteActorRef<T> {
                     "failed to repair cached connection after ambiguous ask failure"
                 );
             }
-        });
+        })
     }
 
     /// Create a new RemoteActorRef with optional connection and registry reference (for auto-reconnection)

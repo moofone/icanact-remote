@@ -26,9 +26,7 @@ const CLIENT_KEY: &str = "/tmp/icanact_tls/client_only_push_client.key";
 /// the connect/disconnect callbacks below fire so the app can re-subscribe.
 #[tokio::main]
 async fn main() -> Result<()> {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    icanact_remote::tls::ensure_crypto_provider();
     tracing_subscriber::fmt().init();
 
     let secret = load_or_generate_key(CLIENT_KEY)?;

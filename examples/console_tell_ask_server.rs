@@ -22,9 +22,7 @@ const ACTOR_ID: u64 = 0xC0FF_EE00;
 ///   cargo run --example console_tell_ask_client -- /tmp/icanact_tls/console_tell_ask_server.pub
 #[tokio::main]
 async fn main() -> Result<()> {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    icanact_remote::tls::ensure_crypto_provider();
 
     tracing_subscriber::fmt().init();
 

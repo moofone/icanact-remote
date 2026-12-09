@@ -80,9 +80,7 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 /// - Flags can appear in any order.
 #[tokio::main]
 async fn main() -> Result<()> {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    icanact_remote::tls::ensure_crypto_provider();
 
     tracing_subscriber::fmt().init();
 

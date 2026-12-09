@@ -85,9 +85,7 @@ async fn connect_preferred(a: &TlsHandle, b: &TlsHandle) {
 fn test_mutual_authentication() {
     run_tls_test("mutual-authentication", || async {
         // Install the crypto provider
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
+        icanact_remote::tls::ensure_crypto_provider();
 
         maybe_init_tracing("debug");
 
@@ -195,9 +193,7 @@ fn test_mutual_authentication() {
 fn test_impersonation_prevention() {
     run_tls_test("impersonation-prevention", || async {
         // Install the crypto provider
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
+        icanact_remote::tls::ensure_crypto_provider();
 
         maybe_init_tracing("info");
 
@@ -290,9 +286,7 @@ fn test_impersonation_prevention() {
 fn test_bidirectional_tls_communication() {
     run_tls_test("bidirectional-tls-communication", || async {
         // Install the crypto provider
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
+        icanact_remote::tls::ensure_crypto_provider();
 
         maybe_init_tracing("debug");
 
@@ -377,9 +371,7 @@ fn test_bidirectional_tls_communication() {
 fn test_multi_node_tls_chain() {
     run_tls_test("multi-node-tls-chain", || async {
         // Install the crypto provider
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
+        icanact_remote::tls::ensure_crypto_provider();
 
         maybe_init_tracing("info");
 
@@ -492,9 +484,7 @@ fn test_multi_node_tls_chain() {
 fn test_tls_reconnection() {
     run_tls_test("tls-reconnection", || async {
         // Install the crypto provider
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
+        icanact_remote::tls::ensure_crypto_provider();
 
         maybe_init_tracing("info");
 
@@ -694,9 +684,7 @@ fn test_node_id_dns_encoding() {
 fn test_instant_gossip_with_long_interval() {
     run_tls_test("instant-gossip-long-interval", || async {
         // Install the crypto provider
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
+        icanact_remote::tls::ensure_crypto_provider();
 
         maybe_init_tracing("debug");
 
@@ -812,9 +800,7 @@ fn test_instant_gossip_with_long_interval() {
 fn test_certificate_generation() {
     run_tls_test("certificate-generation", || async {
         // Install the crypto provider
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
+        icanact_remote::tls::ensure_crypto_provider();
 
         // Generate multiple certificates and verify they're created correctly
         for _ in 0..5 {

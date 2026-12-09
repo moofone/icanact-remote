@@ -4123,12 +4123,20 @@ mod tests {
         pubsub.note_interest(topic, true);
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(
-            !pubsub.registry.actor_state.local_actors.contains_sync(name.as_str()),
+            !pubsub
+                .registry
+                .actor_state
+                .local_actors
+                .contains_sync(name.as_str()),
             "precondition: first registration attempt must fail while stale known_actors entry exists"
         );
 
         // Clear the transient blocker; drive_interest_dispatch must retry and converge!
-        let _ = pubsub.registry.actor_state.known_actors.remove_sync(name.as_str());
+        let _ = pubsub
+            .registry
+            .actor_state
+            .known_actors
+            .remove_sync(name.as_str());
 
         assert!(
             poll_until(

@@ -622,6 +622,12 @@ async fn cached_ref_self_heals_after_disconnect_bare_connection_fails_closed()
         "the next cached RemoteActorRef ask should use the healed connection, got {healed_ref_result:?}"
     );
 
+    assert_eq!(
+        asks_b.load(Ordering::Acquire),
+        2,
+        "only the baseline and the new request should reach the actor"
+    );
+
     let (a_to_b, b_to_a) = tokio::join!(
         bounded_ask_until_success(
             &node_a,
@@ -799,5 +805,118 @@ async fn repeated_symmetric_reconnects_do_not_churn_live_streams() -> icanact_re
 
     node_a.shutdown().await;
     node_b.shutdown().await;
+    Ok(())
+}
+
+/// Hold the fallback dial until the preferred socket is published. Even if
+/// its caller has timed out, the repair must adopt the winning session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn short_ask_deadline_does_not_restart_the_repair_dial() -> icanact_remote::Result<()> {
+    use icanact_remote::{TransportLifecycleEvent, TransportLifecycleRecorderGuard};
+
+    let cfg = GossipConfig {
+        preferred_inbound_wait: Duration::from_millis(100),
+        connection_timeout: Duration::from_secs(2),
+        gossip_interval: Duration::from_secs(300),
+        peer_supervisor_interval: Duration::from_secs(300),
+        immediate_propagation_enabled: false,
+        ..Default::default()
+    };
+    let a = node_with_keypair(
+        KeyPair::new_for_testing("deadline-a"),
+        "a",
+        Default::default(),
+        cfg.clone(),
+    )
+    .await?;
+    let b = node_with_keypair(
+        KeyPair::new_for_testing("deadline-b"),
+        "b",
+        Default::default(),
+        cfg,
+    )
+    .await?;
+    let (client, server) = if a.registry.should_keep_connection(&b.registry.peer_id, true) {
+        (&b, &a)
+    } else {
+        (&a, &b)
+    };
+    connect_pair(client, server).await?;
+    let peer = server.registry.peer_id.clone();
+    let remote = client.lookup_peer(&peer).await?;
+    client.disconnect_peer_connection(&peer);
+    server.disconnect_peer_connection(&client.registry.peer_id);
+    let waits = Arc::new(AtomicU64::new(0));
+    let count = waits.clone();
+    let fallback = Arc::new(tokio::sync::Notify::new());
+    let parked = fallback.clone();
+    let (release, released) = std::sync::mpsc::channel();
+    let released = std::sync::Mutex::new(released);
+    let guard = TransportLifecycleRecorderGuard::install(Arc::new(move |event| match event {
+        TransportLifecycleEvent::OutboundSuppressedWaitInbound { peer: id, .. } if id == peer => {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        TransportLifecycleEvent::OutboundSuppressedInboundTimeout { peer: id, .. }
+            if id == peer =>
+        {
+            parked.notify_one();
+            tokio::task::block_in_place(|| {
+                released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+            });
+        }
+        _ => {}
+    }));
+    assert!(
+        remote
+            .ask_actor_frame(
+                TEST_ACTOR_ID,
+                TEST_TYPE_HASH,
+                Bytes::new(),
+                Duration::from_millis(20)
+            )
+            .await
+            .is_err()
+    );
+    timeout(Duration::from_secs(2), fallback.notified())
+        .await
+        .expect("fallback dial started");
+    server
+        .add_peer(&client.registry.peer_id)
+        .await
+        .connect(&client.registry.bind_addr)
+        .await?;
+    timeout(Duration::from_secs(2), async {
+        while client
+            .client()
+            .lookup_connected_peer(&server.registry.peer_id)
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("preferred inbound session published");
+    release.send(()).unwrap();
+    let reply = remote
+        .ask_actor_frame(
+            TEST_ACTOR_ID,
+            TEST_TYPE_HASH,
+            Bytes::from_static(b"fresh"),
+            Duration::from_secs(3),
+        )
+        .await?;
+    assert!(reply.ends_with(b":fresh"));
+    assert_eq!(
+        waits.load(Ordering::Relaxed),
+        1,
+        "only one repair dial should wait for inbound"
+    );
+    drop(guard);
+    a.shutdown_and_wait().await;
+    b.shutdown_and_wait().await;
     Ok(())
 }

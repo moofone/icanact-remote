@@ -52,16 +52,20 @@ async fn dead_ephemeral_alias_reap_preserves_live_restarted_peer_actors_in_three
 -> Result<(), DynError> {
     const SERVICE: &str = "icemining/public-finder-names/v1";
 
-    let mut observer_cfg = GossipConfig::default();
-    observer_cfg.dead_peer_timeout = Duration::from_millis(250);
-    observer_cfg.gossip_interval = Duration::from_millis(50);
-    observer_cfg.cleanup_interval = Duration::from_secs(3600);
+    let observer_cfg = GossipConfig {
+        dead_peer_timeout: Duration::from_millis(250),
+        gossip_interval: Duration::from_millis(50),
+        cleanup_interval: Duration::from_secs(3600),
+        ..Default::default()
+    };
     let observer = start_node("e2e-bug1-observer", observer_cfg).await?;
     let observer_bind = observer.registry.bind_addr;
 
-    let mut peer_cfg = GossipConfig::default();
-    peer_cfg.gossip_interval = Duration::from_millis(50);
-    peer_cfg.cleanup_interval = Duration::from_secs(3600);
+    let peer_cfg = GossipConfig {
+        gossip_interval: Duration::from_millis(50),
+        cleanup_interval: Duration::from_secs(3600),
+        ..Default::default()
+    };
 
     // 1. Start auth #1, register SERVICE, dial observer outbound.
     let auth_1 = start_node("e2e-bug1-auth-persistent", peer_cfg.clone()).await?;
@@ -132,18 +136,20 @@ async fn dead_ephemeral_alias_reap_preserves_live_restarted_peer_actors_in_three
     // 3. Trigger cleanup_dead_peers on observer.
     observer.registry.cleanup_dead_peers().await;
 
-    let loc_after_reap = observer
-        .registry
-        .lookup_actor(SERVICE)
-        .await
-        .expect("Bug 1: reaping dead ephemeral alias MUST NOT destroy live auth #2's actor on observer");
+    let loc_after_reap = observer.registry.lookup_actor(SERVICE).await.expect(
+        "Bug 1: reaping dead ephemeral alias MUST NOT destroy live auth #2's actor on observer",
+    );
     assert_eq!(
         loc_after_reap.address,
         auth_2_bind.to_string(),
         "Bug 1: observer must retain live auth #2's address after dead alias reap"
     );
     assert!(
-        !observer.registry.actor_state.removed_actors.contains_sync(SERVICE),
+        !observer
+            .registry
+            .actor_state
+            .removed_actors
+            .contains_sync(SERVICE),
         "Bug 1: reaping dead ephemeral alias MUST NOT record an ActorRemoved tombstone"
     );
     {
@@ -198,7 +204,9 @@ async fn dead_ephemeral_alias_reap_preserves_live_restarted_peer_actors_in_three
                 .all(|p| p.failures >= observer.registry.config.max_peer_failures)
                 && !observer
                     .registry
-                    .has_connection_to_peer(&KeyPair::new_for_testing("e2e-bug1-auth-persistent").peer_id())
+                    .has_connection_to_peer(
+                        &KeyPair::new_for_testing("e2e-bug1-auth-persistent").peer_id(),
+                    )
                     .await
         })
         .await,
@@ -227,9 +235,11 @@ async fn clean_shutdown_unregister_and_same_peer_id_restart_recovers_in_three_no
 -> Result<(), DynError> {
     const SERVICE: &str = "icemining/worker-addr-id-registry/v1";
 
-    let mut cfg = GossipConfig::default();
-    cfg.gossip_interval = Duration::from_millis(50);
-    cfg.cleanup_interval = Duration::from_secs(3600);
+    let cfg = GossipConfig {
+        gossip_interval: Duration::from_millis(50),
+        cleanup_interval: Duration::from_secs(3600),
+        ..Default::default()
+    };
 
     let coins = start_node("e2e-bug2-coins", cfg.clone()).await?;
     let relay = start_node("e2e-bug2-relay", cfg.clone()).await?;
@@ -287,8 +297,16 @@ async fn clean_shutdown_unregister_and_same_peer_id_restart_recovers_in_three_no
         wait_until(Duration::from_secs(5), async || {
             coins.registry.lookup_actor(SERVICE).await.is_none()
                 && relay.registry.lookup_actor(SERVICE).await.is_none()
-                && coins.registry.actor_state.removed_actors.contains_sync(SERVICE)
-                && relay.registry.actor_state.removed_actors.contains_sync(SERVICE)
+                && coins
+                    .registry
+                    .actor_state
+                    .removed_actors
+                    .contains_sync(SERVICE)
+                && relay
+                    .registry
+                    .actor_state
+                    .removed_actors
+                    .contains_sync(SERVICE)
         })
         .await,
         "clean unregister must propagate ExplicitUnregister tombstones to both coins and relay"
@@ -315,7 +333,11 @@ async fn clean_shutdown_unregister_and_same_peer_id_restart_recovers_in_three_no
                 .lookup_actor(SERVICE)
                 .await
                 .is_some_and(|loc| loc.address == stratum_2_bind.to_string())
-                && !coins.registry.actor_state.removed_actors.contains_sync(SERVICE)
+                && !coins
+                    .registry
+                    .actor_state
+                    .removed_actors
+                    .contains_sync(SERVICE)
         })
         .await,
         "Bug 2: coins MUST immediately accept re-registered service from cleanly restarted same-PeerId stratum at stratum_2_bind (no 2h blackout)"
@@ -327,7 +349,11 @@ async fn clean_shutdown_unregister_and_same_peer_id_restart_recovers_in_three_no
                 .lookup_actor(SERVICE)
                 .await
                 .is_some_and(|loc| loc.address == stratum_2_bind.to_string())
-                && !relay.registry.actor_state.removed_actors.contains_sync(SERVICE)
+                && !relay
+                    .registry
+                    .actor_state
+                    .removed_actors
+                    .contains_sync(SERVICE)
         })
         .await,
         "Bug 2: 2-hop relay MUST immediately accept re-registered service from cleanly restarted same-PeerId stratum at stratum_2_bind"

@@ -20,6 +20,8 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 pub const ALPN_ICANACT_V6: &[u8] = b"icanact-remote-v6";
 
 pub fn ensure_crypto_provider() {
+    // Keep the configured ring backend across supported rustls 0.23 versions.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
