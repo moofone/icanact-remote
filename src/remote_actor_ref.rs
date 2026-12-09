@@ -400,9 +400,9 @@ impl RemoteConnection {
 /// };
 ///
 /// // Step 2: tell/ask use cached connection - ZERO lookups, just pointer deref
-/// remote_actor.tell(Bytes::from_static(b"message1")).await?;
-/// remote_actor.tell(Bytes::from_static(b"message2")).await?;
-/// let _response = remote_actor.ask(Bytes::from_static(b"request")).await?;
+/// remote_actor.tell_actor_frame(42, 7, Bytes::from_static(b"message1")).await?;
+/// remote_actor.tell_actor_frame(42, 7, Bytes::from_static(b"message2")).await?;
+/// let _response = remote_actor.ask_actor_frame(42, 7, Bytes::from_static(b"request"), std::time::Duration::from_secs(2)).await?;
 ///
 /// // Even if peer's IP changes (pod restart), RemoteActorRef auto-reconnects!
 /// # Ok(())
@@ -1066,6 +1066,8 @@ impl<T> RemoteActorRef<T> {
     /// ConnectionHandle internally uses lock-free stream operations.
     ///
     /// Returns error if registry has shut down or no connection is available.
+    /// This sends an unaddressed transport frame. For application delivery use
+    /// [`Self::tell_actor_frame`] with the receiver's actor ID and type hash.
     pub async fn tell(&self, message: bytes::Bytes) -> crate::Result<()> {
         self.tell_bytes(message).await
     }
@@ -1222,6 +1224,8 @@ impl<T> RemoteActorRef<T> {
     /// ConnectionHandle internally uses lock-free stream operations.
     ///
     /// Returns error if registry has shut down or no connection is available.
+    /// The production transport replies to unaddressed asks with `NoDispatcher`.
+    /// Use [`Self::ask_actor_frame`] for a request to an application actor.
     pub async fn ask(&self, request: bytes::Bytes) -> crate::Result<bytes::Bytes> {
         let conn = self.current_connection_for_operation(None).await?;
         // Direct call - ZERO LOCKS

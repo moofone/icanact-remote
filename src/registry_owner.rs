@@ -1957,7 +1957,18 @@ impl RegistryOwnerHandle {
                 routing,
                 commit_seq: 0,
             };
-            tokio::spawn(owner.run(self.shared.release_tx.clone(), rx, release_rx));
+            // The mailbox belongs to the registry, which can move between caller runtimes.
+            // Keep its stateful consumer alive until the last command sender drops.
+            static OWNERS: std::sync::OnceLock<tokio::runtime::Runtime> =
+                std::sync::OnceLock::new();
+            let runtime = OWNERS.get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_name("icanact-route-owner")
+                    .build()
+                    .expect("start registry ownership workers")
+            });
+            runtime.spawn(owner.run(self.shared.release_tx.clone(), rx, release_rx));
         }
     }
 
@@ -2415,7 +2426,7 @@ impl PeerRegistryOwner {
             // still happens per command inside `handle` rather than once
             // per batch: a reply must never be observable before the
             // snapshot that justifies it.
-            loop {
+            for _ in 0..64 {
                 if let Ok(command) = release_rx.try_recv() {
                     self.handle(command, &release_tx);
                     continue;
@@ -2425,6 +2436,9 @@ impl PeerRegistryOwner {
                     continue;
                 }
                 break;
+            }
+            if !rx.is_empty() || !release_rx.is_empty() {
+                tokio::task::yield_now().await;
             }
         }
         debug!("registry owner task stopped: all senders dropped");
@@ -5631,24 +5645,8 @@ mod tests {
     /// later claim for that address is refused forever) -- so release must
     /// be reliably enqueueable even when the ordinary mailbox is not.
     ///
-    /// Proves the fix holds under a genuinely, provably saturated bounded
-    /// mailbox: grants a reservation, then fills `tx` to capacity via a
-    /// tight, SYNCHRONOUS `try_send` loop -- no `.await` anywhere between
-    /// granting the reservation and dropping its guard below, so the owner
-    /// task (a separate tokio task that can only run when this one yields)
-    /// gets no opportunity to drain any of the backlog first; `tx` is
-    /// confirmed still full, with a direct failing `try_send`, immediately
-    /// before the drop. The guard is then dropped WITHOUT calling
-    /// `release()` -- exactly the code path a hard task abort's cleanup
-    /// also runs (`Drop::drop`, no `.await` available either way; a plain
-    /// drop and an abort's cleanup are indistinguishable from the guard's
-    /// own perspective, and `an_aborted_task_still_releases_its_reap_
-    /// reservation` above already covers the task-abort framing directly
-    /// -- this test isolates the mailbox-saturation half of the bug on its
-    /// own, deterministically, which a spawn+abort would not guarantee:
-    /// the runtime could drain the backlog during the `.await` an abort
-    /// join requires, before the guard's `Drop` ever ran). A later claim
-    /// for the same address must succeed regardless.
+    /// Hold all ordinary mailbox permits while dropping the guard. Releasing a
+    /// reservation must succeed even when other commands cannot be admitted.
     #[tokio::test(flavor = "current_thread")]
     async fn reap_reservation_release_survives_a_saturated_bounded_mailbox() {
         let (owner, _publisher) = owner_handle();
@@ -5661,23 +5659,14 @@ mod tests {
             .await
             .expect("an unclaimed address must be reservable");
 
-        // Saturate the bounded mailbox, synchronously, with unrelated
-        // filler commands -- no `.await` anywhere in this loop.
-        loop {
-            let (reply, _response) = oneshot::channel();
-            let command = OwnerCommand::Claim {
-                addr: addr(31_000),
-                claim: claim_of(peer("mailbox-filler"), ClaimKind::Provisional),
-                is_local_addr: false,
-                reply,
-            };
-            if owner.shared.tx.try_send(command).is_err() {
-                break;
-            }
-        }
-
-        // Confirmed full, still with no intervening `.await` since the
-        // reservation was granted above.
+        // Unlike queued filler commands, reserved capacity cannot be drained
+        // by the independently scheduled owner during the assertion.
+        let permits = owner
+            .shared
+            .tx
+            .reserve_many(OWNER_MAILBOX_CAPACITY)
+            .await
+            .unwrap();
         let (probe_reply, _probe_response) = oneshot::channel();
         assert!(
             owner
@@ -5695,6 +5684,7 @@ mod tests {
 
         // Drop without releasing -- see this test's doc comment.
         drop(reservation);
+        drop(permits);
 
         // The mailbox backlog only starts draining once this test awaits
         // something again, below. The proof: a claim for the same address
