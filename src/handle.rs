@@ -972,6 +972,18 @@ impl<T> GossipClient<T> {
         Some(crate::RemoteConnection::from_handle(conn))
     }
 
+    /// Return a connected handle and the instance of that very stream, from
+    /// one pool lookup. Use the id to scope cached capabilities, not for
+    /// lifecycle mutations (which require an authenticated session receipt).
+    pub fn lookup_connected_connection_with_instance(
+        &self,
+        peer_id: &crate::PeerId,
+    ) -> Option<(crate::RemoteConnection, u64)> {
+        let conn = self.lookup_connected_connection(peer_id)?;
+        let instance = conn.instance_id()?;
+        (!conn.is_closed()).then_some((conn, instance))
+    }
+
     pub fn lookup_connected_peer(&self, peer_id: &crate::PeerId) -> Option<crate::RemoteActorRef> {
         let conn = self
             .registry
