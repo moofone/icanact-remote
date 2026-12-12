@@ -812,36 +812,35 @@ impl<T> RemoteActorRef<T> {
             }
         }
 
-        Ok(
-            match self.compare_and_set_connection(expected.as_ref(), fresh.clone()) {
-                Ok(()) => fresh,
-                Err(Some(other)) if !other.is_closed() => other,
-                Err(Some(other)) => {
-                    if let Some(instance_id) = other.instance_id() {
-                        registry
-                            .connection_pool
-                            .remove_connection_instance_for_peer(&peer_id, other.addr, instance_id);
-                    }
-                    match self.compare_and_set_connection(Some(&other), fresh.clone()) {
-                        Ok(()) => fresh,
-                        Err(Some(current)) if !current.is_closed() => current,
-                        Err(Some(current)) => {
-                            return Err(crate::GossipError::ConnectionClosed(current.addr));
-                        }
-                        Err(None) => {
-                            self.connection_slot.store(Some(fresh.clone()));
-                            fresh
-                        }
-                    }
-                }
-                Err(None) => {
-                    // Slot had already been cleared out from under us; nothing
-                    // better than our own fresh dial is available.
-                    self.connection_slot.store(Some(fresh.clone()));
-                    fresh
-                }
-            },
-        )
+        self.install_replacement(&registry, expected.as_ref(), fresh)
+    }
+
+    /// Both timeout and transport repair may race another dial. Prefer its
+    /// live winner. Retry once against a closed/empty slot, never blind-store.
+    fn install_replacement(
+        &self,
+        registry: &crate::registry::GossipRegistry,
+        expected: Option<&Arc<RemoteConnection>>,
+        fresh: Arc<RemoteConnection>,
+    ) -> crate::Result<Arc<RemoteConnection>> {
+        let raced = match self.compare_and_set_connection(expected, fresh.clone()) {
+            Ok(()) => return Ok(fresh),
+            Err(Some(current)) if !current.is_closed() => return Ok(current),
+            Err(raced) => raced,
+        };
+        if let Some(closed) = raced.as_ref() {
+            if let Some(id) = closed.instance_id() {
+                registry
+                    .connection_pool
+                    .remove_connection_instance_for_peer(&self.location.peer_id, closed.addr, id);
+            }
+        }
+        match self.compare_and_set_connection(raced.as_ref(), fresh.clone()) {
+            Ok(()) => Ok(fresh),
+            Err(Some(current)) if !current.is_closed() => Ok(current),
+            Err(Some(current)) => Err(crate::GossipError::ConnectionClosed(current.addr)),
+            Err(None) => Err(crate::GossipError::ConnectionClosed(fresh.addr)),
+        }
     }
 
     /// Repair the cached transport after an ask failed, without replaying the
@@ -865,9 +864,10 @@ impl<T> RemoteActorRef<T> {
         // window. Otherwise a short ask timeout cancels the first repair just
         // before the peer's preferred-inbound path completes, and every
         // subsequent cached-ref operation observes the same closed slot.
-        let recovery_deadline = deadline
-            .map(|operation_deadline| operation_deadline + registry.config.connection_timeout)
-            .unwrap_or_else(|| tokio::time::Instant::now() + registry.config.connection_timeout);
+        let start = deadline.unwrap_or_else(tokio::time::Instant::now);
+        let recovery_deadline = start
+            .checked_add(registry.config.connection_timeout)
+            .unwrap_or(start);
         // Wait only for the caller's remaining budget. The same dial continues
         // after timeout so it does not restart the preferred-inbound wait.
         let repair =
@@ -978,19 +978,12 @@ impl<T> RemoteActorRef<T> {
 
     async fn recover_connection_after_actor_ask_timeout(
         &self,
+        registry: &Arc<crate::registry::GossipRegistry>,
         deadline: tokio::time::Instant,
         failed_conn: &Arc<RemoteConnection>,
     ) -> crate::Result<Option<Arc<RemoteConnection>>> {
-        let Some(registry) = self.registry.upgrade() else {
-            return Err(crate::GossipError::Shutdown);
-        };
-        if registry.shutdown.load(Ordering::Acquire) {
-            return Err(crate::GossipError::Shutdown);
-        }
         let policy = registry.config.connection_recovery;
-        if !policy.evict_peer_on_ask_timeout {
-            return Ok(None);
-        }
+        debug_assert!(policy.evict_peer_on_ask_timeout);
 
         let peer_id = &self.location.peer_id;
         // Instance-scoped, not peer-wide: retire exactly the connection
@@ -1026,33 +1019,8 @@ impl<T> RemoteActorRef<T> {
         // above ran, but nothing ever replaced what this ref itself was
         // still caching, so the next call on it hit the identical dead
         // handle again.
-        let fresh = Self::dial_replacement(&registry, peer_id, failed_conn, Some(deadline)).await?;
-        let healed = match self.compare_and_set_connection(Some(failed_conn), fresh.clone()) {
-            Ok(()) => fresh,
-            Err(Some(other)) if !other.is_closed() => other,
-            Err(Some(other)) => {
-                if let Some(instance_id) = other.instance_id() {
-                    registry
-                        .connection_pool
-                        .remove_connection_instance_for_peer(peer_id, other.addr, instance_id);
-                }
-                match self.compare_and_set_connection(Some(&other), fresh.clone()) {
-                    Ok(()) => fresh,
-                    Err(Some(current)) if !current.is_closed() => current,
-                    Err(Some(current)) => {
-                        return Err(crate::GossipError::ConnectionClosed(current.addr));
-                    }
-                    Err(None) => {
-                        self.connection_slot.store(Some(fresh.clone()));
-                        fresh
-                    }
-                }
-            }
-            Err(None) => {
-                self.connection_slot.store(Some(fresh.clone()));
-                fresh
-            }
-        };
+        let fresh = Self::dial_replacement(registry, peer_id, failed_conn, Some(deadline)).await?;
+        let healed = self.install_replacement(registry, Some(failed_conn), fresh)?;
 
         if !policy.retry_actor_ask_once_after_timeout {
             return Ok(None);
@@ -1128,6 +1096,11 @@ impl<T> RemoteActorRef<T> {
     }
 
     /// Ask an actor-routed frame and wait for a reply (MessageType::ActorAsk).
+    ///
+    /// The operation deadline includes waiting for an existing repair. The
+    /// opt-in eviction policy additionally waits for a bounded cache repair
+    /// before returning. Only an explicit retry policy can replay the ask;
+    /// the new attempt shares the repair deadline and may duplicate delivery.
     pub async fn ask_actor_frame(
         &self,
         actor_id: u64,
@@ -1139,8 +1112,8 @@ impl<T> RemoteActorRef<T> {
         let conn = self
             .current_connection_for_operation(Some(deadline))
             .await?;
-        let mut guard = self.actor_ask_cancellation_guard(&conn);
         let remaining = Self::remaining_until(deadline)?;
+        let mut guard = self.actor_ask_cancellation_guard(&conn);
         let result = Self::ask_actor_frame_with_deadline(
             &conn,
             actor_id,
@@ -1154,18 +1127,26 @@ impl<T> RemoteActorRef<T> {
         }
         match result {
             Err(crate::GossipError::Timeout) => {
-                // The remote may have received the request before the local
-                // timeout fired. By default, repair the cached connection for
-                // the next operation but do not replay this potentially
-                // non-idempotent ask. The timeout-retry policy is the explicit
-                // caller opt-in to one replay after recovery.
-                // Retrying a timed-out, potentially delivered actor ask is an
-                // explicit caller opt-in. That replay intentionally receives a
-                // fresh budget; ordinary connection recovery below remains
-                // bounded by the original operation deadline.
-                let recovery_deadline = Self::deadline_after(timeout)?;
+                // Timeout is not evidence that the request did not run.
+                let registry = self
+                    .registry
+                    .upgrade()
+                    .ok_or(crate::GossipError::Shutdown)?;
+                if registry.shutdown.load(Ordering::Acquire) {
+                    return Err(crate::GossipError::Shutdown);
+                }
+                let policy = registry.config.connection_recovery;
+                if !policy.evict_peer_on_ask_timeout {
+                    return Err(crate::GossipError::Timeout);
+                }
+                let budget = if policy.retry_actor_ask_once_after_timeout {
+                    timeout
+                } else {
+                    timeout.min(registry.config.connection_timeout)
+                };
+                let recovery_deadline = Self::deadline_after(budget)?;
                 match self
-                    .recover_connection_after_actor_ask_timeout(recovery_deadline, &conn)
+                    .recover_connection_after_actor_ask_timeout(&registry, recovery_deadline, &conn)
                     .await
                 {
                     Ok(Some(reconnected)) => {
@@ -1471,6 +1452,16 @@ mod tests {
     use crate::registry::{ActorMessageFuture, ActorMessageHandler};
     use crate::{GossipConfig, GossipRegistryHandle, KeyPair};
     use tokio::time::{Duration, sleep};
+
+    #[test]
+    fn zero_and_overflowing_ask_budgets_do_not_start_operations() {
+        for timeout in [Duration::ZERO, Duration::MAX] {
+            assert!(matches!(
+                RemoteActorRef::<()>::deadline_after(timeout),
+                Err(crate::GossipError::Timeout)
+            ));
+        }
+    }
 
     struct NeverRespondsHandler;
 

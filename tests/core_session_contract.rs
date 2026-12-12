@@ -54,15 +54,24 @@ async fn old_bootstrap_cleanup_cannot_disconnect_replacement_session() -> Result
     let old = observed(&source, &peer).await;
     let receipt = source.client().capture_session(&old)?;
     assert_eq!(receipt.peer_id(), &peer.registry.peer_id);
-    let old_instance = source
+    let (snapshot, old_instance) = source
         .client()
-        .current_peer_connection_instance(&peer.registry.peer_id)
-        .unwrap();
+        .lookup_connected_connection_with_instance(&peer.registry.peer_id)
+        .expect("observed live connection and its own instance");
+    assert_eq!(
+        Some(old_instance),
+        source
+            .client()
+            .current_peer_connection_instance(&peer.registry.peer_id)
+    );
+    assert!(!snapshot.is_closed());
     let new = reconnect(&source, &peer, &old).await?;
-    let new_instance = source
+    let (replacement, new_instance) = source
         .client()
-        .current_peer_connection_instance(&peer.registry.peer_id)
-        .unwrap();
+        .lookup_connected_connection_with_instance(&peer.registry.peer_id)
+        .expect("replacement connection and its own instance");
+    assert!(snapshot.is_closed());
+    assert!(!replacement.is_closed());
     assert_ne!(
         old_instance, new_instance,
         "positive control: real physical replacement occurred"

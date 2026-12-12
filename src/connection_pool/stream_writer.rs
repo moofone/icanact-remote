@@ -16,6 +16,62 @@ mod qa_queue_retention_review {
     use super::*;
 
     #[tokio::test(flavor = "current_thread")]
+    async fn admission_preserves_lane_order_and_rejection_accounting() {
+        // No yield between submissions: only this task can drain the two queues.
+        let (client, _peer) = tokio::io::duplex(64);
+        let (writer, task, _) = LockFreeStreamHandle::new(
+            client,
+            "127.0.0.1:9988".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+        let frame = || {
+            WritePayload::Single(bytes::Bytes::copy_from_slice(
+                &crate::framing::encode_control(crate::framing::WireKind::RawTell, 0),
+            ))
+        };
+        let before = writer.sequence_counter.load(Ordering::Relaxed);
+        writer.enqueue_write(frame()).await.unwrap();
+        writer.enqueue_immediate_write_nonblocking(frame()).unwrap();
+        writer.enqueue_ask_write(frame()).await.unwrap();
+        writer.enqueue_immediate_write(frame()).await.unwrap();
+        writer.enqueue_write_nonblocking(frame()).unwrap();
+        assert!(matches!(
+            writer.write_queue.pop(),
+            Some(WriteCommand::Payload(_))
+        ));
+        assert!(matches!(
+            writer.write_queue.pop(),
+            Some(WriteCommand::AskPayload(_))
+        ));
+        assert!(matches!(
+            writer.write_queue.pop(),
+            Some(WriteCommand::Payload(_))
+        ));
+        for _ in 0..2 {
+            assert!(matches!(
+                writer.immediate_write_queue.pop(),
+                Some(WriteCommand::ImmediatePayload(_))
+            ));
+        }
+        writer.shutdown_signal.store(true, Ordering::Release);
+        for result in [
+            writer.enqueue_write(frame()).await,
+            writer.enqueue_ask_write(frame()).await,
+            writer.enqueue_immediate_write(frame()).await,
+            writer.enqueue_write_nonblocking(frame()),
+            writer.enqueue_immediate_write_nonblocking(frame()),
+        ] {
+            assert!(matches!(result, Err(GossipError::Shutdown)));
+        }
+        assert_eq!(writer.sequence_counter.load(Ordering::Relaxed), before + 5);
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn qa_mixed_ordinary_batch_observes_shutdown_when_peer_stops_reading() {
         use tokio::io::AsyncReadExt;
         let (client, mut peer) = tokio::io::duplex(64);
@@ -5958,7 +6014,15 @@ impl LockFreeStreamHandle {
         Ok(())
     }
 
-    async fn enqueue_write(&self, payload: WritePayload) -> Result<()> {
+    /// Only a full queue returns the original command for an awaited retry.
+    /// Count the submission once, never again when capacity becomes available.
+    #[inline]
+    fn submit_payload(
+        &self,
+        queue: &WriteQueue,
+        payload: WritePayload,
+        wrap: impl FnOnce(WritePayload) -> WriteCommand,
+    ) -> Result<Option<WriteCommand>> {
         if self.exit_flag.load(Ordering::Acquire) {
             return Err(GossipError::ConnectionClosed(self.addr));
         }
@@ -5967,105 +6031,57 @@ impl LockFreeStreamHandle {
         }
         self.reject_oversize_write_payload(&payload)?;
         self.sequence_counter.fetch_add(1, Ordering::Relaxed);
-        let command = WriteCommand::Payload(payload);
-        match self.write_queue.try_push(command) {
+        match queue.try_push(wrap(payload)) {
             Ok(()) => {
-                self.write_queue.notify_data();
-                Ok(())
+                queue.notify_data();
+                Ok(None)
             }
-            Err(WriteTryPushError::Full(command)) => self.write_queue.push(command).await,
+            Err(WriteTryPushError::Full(command)) => Ok(Some(command)),
             Err(WriteTryPushError::Closed(_) | WriteTryPushError::ClosedDropped) => {
                 Err(GossipError::ConnectionClosed(self.addr))
             }
         }
+    }
+
+    async fn enqueue_write(&self, payload: WritePayload) -> Result<()> {
+        if let Some(cmd) = self.submit_payload(&self.write_queue, payload, WriteCommand::Payload)? {
+            self.write_queue.push(cmd).await?;
+        }
+        Ok(())
     }
 
     async fn enqueue_ask_write(&self, payload: WritePayload) -> Result<()> {
-        if self.exit_flag.load(Ordering::Acquire) {
-            return Err(GossipError::ConnectionClosed(self.addr));
+        if let Some(cmd) =
+            self.submit_payload(&self.write_queue, payload, WriteCommand::AskPayload)?
+        {
+            self.write_queue.push(cmd).await?;
         }
-        if self.shutdown_signal.load(Ordering::Acquire) {
-            return Err(GossipError::Shutdown);
-        }
-        self.reject_oversize_write_payload(&payload)?;
-        self.sequence_counter.fetch_add(1, Ordering::Relaxed);
-        let command = WriteCommand::AskPayload(payload);
-        match self.write_queue.try_push(command) {
-            Ok(()) => {
-                self.write_queue.notify_data();
-                Ok(())
-            }
-            Err(WriteTryPushError::Full(command)) => self.write_queue.push(command).await,
-            Err(WriteTryPushError::Closed(_) | WriteTryPushError::ClosedDropped) => {
-                Err(GossipError::ConnectionClosed(self.addr))
-            }
-        }
+        Ok(())
     }
 
     fn enqueue_write_nonblocking(&self, payload: WritePayload) -> Result<()> {
-        if self.exit_flag.load(Ordering::Acquire) {
-            return Err(GossipError::ConnectionClosed(self.addr));
-        }
-        if self.shutdown_signal.load(Ordering::Acquire) {
-            return Err(GossipError::Shutdown);
-        }
-        self.reject_oversize_write_payload(&payload)?;
-        self.sequence_counter.fetch_add(1, Ordering::Relaxed);
-        match self.write_queue.try_push(WriteCommand::Payload(payload)) {
-            Ok(()) => {
-                self.write_queue.notify_data();
-                Ok(())
-            }
-            Err(WriteTryPushError::Full(_)) => Err(GossipError::WriteQueueFull),
-            Err(WriteTryPushError::Closed(_) | WriteTryPushError::ClosedDropped) => {
-                Err(GossipError::ConnectionClosed(self.addr))
-            }
+        match self.submit_payload(&self.write_queue, payload, WriteCommand::Payload)? {
+            None => Ok(()),
+            Some(_) => Err(GossipError::WriteQueueFull),
         }
     }
 
     async fn enqueue_immediate_write(&self, payload: WritePayload) -> Result<()> {
-        if self.exit_flag.load(Ordering::Acquire) {
-            return Err(GossipError::ConnectionClosed(self.addr));
+        let queue = &self.immediate_write_queue;
+        if let Some(cmd) = self.submit_payload(queue, payload, WriteCommand::ImmediatePayload)? {
+            queue.push(cmd).await?;
         }
-        if self.shutdown_signal.load(Ordering::Acquire) {
-            return Err(GossipError::Shutdown);
-        }
-        self.reject_oversize_write_payload(&payload)?;
-        self.sequence_counter.fetch_add(1, Ordering::Relaxed);
-        let command = WriteCommand::ImmediatePayload(payload);
-        match self.immediate_write_queue.try_push(command) {
-            Ok(()) => {
-                self.immediate_write_queue.notify_data();
-                Ok(())
-            }
-            Err(WriteTryPushError::Full(command)) => self.immediate_write_queue.push(command).await,
-            Err(WriteTryPushError::Closed(_) | WriteTryPushError::ClosedDropped) => {
-                Err(GossipError::ConnectionClosed(self.addr))
-            }
-        }
+        Ok(())
     }
 
     fn enqueue_immediate_write_nonblocking(&self, payload: WritePayload) -> Result<()> {
-        if self.exit_flag.load(Ordering::Acquire) {
-            return Err(GossipError::ConnectionClosed(self.addr));
-        }
-        if self.shutdown_signal.load(Ordering::Acquire) {
-            return Err(GossipError::Shutdown);
-        }
-        self.reject_oversize_write_payload(&payload)?;
-        self.sequence_counter.fetch_add(1, Ordering::Relaxed);
-        match self
-            .immediate_write_queue
-            .try_push(WriteCommand::ImmediatePayload(payload))
-        {
-            Ok(()) => {
-                self.immediate_write_queue.notify_data();
-                Ok(())
-            }
-            Err(WriteTryPushError::Full(_)) => Err(GossipError::WriteQueueFull),
-            Err(WriteTryPushError::Closed(_) | WriteTryPushError::ClosedDropped) => {
-                Err(GossipError::ConnectionClosed(self.addr))
-            }
+        match self.submit_payload(
+            &self.immediate_write_queue,
+            payload,
+            WriteCommand::ImmediatePayload,
+        )? {
+            None => Ok(()),
+            Some(_) => Err(GossipError::WriteQueueFull),
         }
     }
 
