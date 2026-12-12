@@ -4224,7 +4224,22 @@ mod tests {
             })
             .await;
             let started_at_hold = gossip.sweeps_started.load(Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            // Observe real timer progress, but don't assume how many polls the
+            // scheduler will fit into a fixed sleep. Then drive the same admission
+            // path synchronously; concurrent timer ticks may also increment it.
+            let initial = gossip.ticks_skipped_busy.load(Ordering::SeqCst);
+            eventually("a busy tick during the held gossip dial", || {
+                gossip.ticks_skipped_busy.load(Ordering::SeqCst) > initial
+            })
+            .await;
+            for _ in 0..3 {
+                let before = gossip.ticks_skipped_busy.load(Ordering::SeqCst);
+                request_gossip(&handle.registry, crate::registry::GOSSIP_PERIODIC);
+                assert!(
+                    gossip.ticks_skipped_busy.load(Ordering::SeqCst) > before,
+                    "each periodic request during the held dial must count as busy"
+                );
+            }
             assert!(
                 held_at.elapsed() < Duration::from_millis(1200),
                 "test precondition: still inside the dial hold"
@@ -4235,10 +4250,6 @@ mod tests {
                 "periodic ticks during a held gossip round must not start another round"
             );
             assert_eq!(gossip.sweeps_max_in_flight.load(Ordering::SeqCst), 1);
-            assert!(
-                gossip.ticks_skipped_busy.load(Ordering::SeqCst) >= 3,
-                "ticks that find the round running must be skipped, and counted"
-            );
 
             // An immediate request made during the hold is remembered...
             handle.registry.trigger_immediate_peer_gossip();
