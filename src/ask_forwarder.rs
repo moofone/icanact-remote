@@ -555,27 +555,32 @@ impl AskForwarder {
         let worker_count = self.inner.workers.len();
         let start_idx = self.inner.next_worker.fetch_add(1, Ordering::Relaxed) % worker_count;
         let mut pending_task = task;
+        let mut any_full = false;
         for offset in 0..worker_count {
             let worker_idx = (start_idx + offset) % worker_count;
             match self.inner.workers[worker_idx].try_send(pending_task) {
                 Ok(()) => return Ok(()),
                 Err(mpsc::error::TrySendError::Full(returned)) => {
+                    any_full = true;
                     pending_task = returned;
                 }
                 Err(mpsc::error::TrySendError::Closed(returned)) => {
-                    self.inner.control.admitted.fetch_sub(1, Ordering::AcqRel);
-                    let _ = returned
-                        .responder
-                        .try_nack(crate::framing::AskNackReason::HandlerError);
-                    return Err(GossipError::Shutdown);
+                    pending_task = returned;
                 }
             }
         }
         self.inner.control.admitted.fetch_sub(1, Ordering::AcqRel);
-        let _ = pending_task
-            .responder
-            .try_nack(crate::framing::AskNackReason::Backpressure);
-        Err(GossipError::WriteQueueFull)
+        if any_full {
+            let _ = pending_task
+                .responder
+                .try_nack(crate::framing::AskNackReason::Backpressure);
+            Err(GossipError::WriteQueueFull)
+        } else {
+            let _ = pending_task
+                .responder
+                .try_nack(crate::framing::AskNackReason::HandlerError);
+            Err(GossipError::Shutdown)
+        }
     }
 }
 
@@ -2439,5 +2444,134 @@ mod tests {
         stalled_sink.shutdown().await;
         healthy_src.shutdown().await;
         healthy_sink.shutdown().await;
+    }
+
+    /// REMOTE-4 (fail-first): if one worker exits independently while
+    /// `control.closed` is still false, admission starting on that closed worker
+    /// must continue scanning to a live worker; only when ALL workers are closed
+    /// should admission fail with `GossipError::Shutdown`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn qa_remote4_admission_skips_closed_worker_to_live_worker_and_errors_when_all_closed() {
+        let (destination, source, sink) = test_echo_destination("skip-closed-worker").await;
+        let (io, mut peer) = tokio::io::duplex(64 * 1024);
+        let (writer, writer_task, _) = LockFreeStreamHandle::new(
+            io,
+            test_addr(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+        let writer = Arc::new(writer);
+        let forwarder = AskForwarder::new(2, 128);
+
+        // Independently terminate worker 0 while keeping control.closed == false
+        // and worker 1 alive.
+        forwarder.inner.abort_handles[0].abort();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !forwarder.inner.workers[0].is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker 0 receiver must close after abort");
+        assert!(
+            !forwarder.inner.workers[1].is_closed(),
+            "worker 1 must remain live"
+        );
+
+        // Start round-robin on closed worker 0: admission must skip worker 0
+        // and land on live worker 1.
+        forwarder.inner.next_worker.store(0, Ordering::Release);
+        forwarder
+            .try_forward_actor_ask_no_timeout(
+                destination.clone(),
+                1,
+                1,
+                Bytes::from_static(b"routed-to-live-worker"),
+                AskResponder::from_stream_handle(
+                    901,
+                    writer.clone(),
+                    Arc::new(AtomicBool::new(false)),
+                ),
+            )
+            .expect("admission must skip closed worker 0 and succeed on live worker 1");
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 4096];
+        let found_reply = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let n = peer.read(&mut buf).await.expect("peer read");
+                assert!(n > 0, "unexpected EOF waiting for live-worker reply");
+                received.extend_from_slice(&buf[..n]);
+                if received
+                    .windows(b"routed-to-live-worker".len())
+                    .any(|w| w == b"routed-to-live-worker")
+                {
+                    break true;
+                }
+            }
+        })
+        .await;
+        assert!(
+            found_reply.is_ok(),
+            "task routed past closed worker 0 must complete on live worker 1"
+        );
+
+        // Now terminate worker 1 as well: with all workers closed, admission
+        // must return GossipError::Shutdown and emit AskNack(HandlerError).
+        forwarder.inner.abort_handles[1].abort();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !forwarder.inner.workers[1].is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker 1 receiver must close after abort");
+
+        let err = forwarder
+            .try_forward_actor_ask_no_timeout(
+                destination,
+                1,
+                1,
+                Bytes::from_static(b"all-closed"),
+                AskResponder::from_stream_handle(
+                    902,
+                    writer.clone(),
+                    Arc::new(AtomicBool::new(false)),
+                ),
+            )
+            .expect_err("admission must return Shutdown when every worker is closed");
+        assert!(
+            matches!(err, GossipError::Shutdown),
+            "expected Shutdown when all workers are closed, got {err:?}"
+        );
+
+        let expected_nack =
+            crate::framing::write_ask_nack_header(902, crate::framing::AskNackReason::HandlerError);
+        let found_nack = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if received
+                    .windows(expected_nack.len())
+                    .any(|w| w == expected_nack)
+                {
+                    break true;
+                }
+                let n = peer.read(&mut buf).await.expect("peer read");
+                assert!(n > 0, "unexpected EOF waiting for Shutdown NACK");
+                received.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await;
+        assert!(
+            found_nack.is_ok(),
+            "all-closed admission failure must emit AskNack(HandlerError)"
+        );
+
+        let _ = forwarder.shutdown(Duration::ZERO).await;
+        writer.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
+        source.shutdown().await;
+        sink.shutdown().await;
     }
 }
