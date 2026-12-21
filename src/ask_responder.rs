@@ -849,7 +849,9 @@ impl AskResponder {
     }
 
     /// A rejected enqueue still consumes the reply claim, so the response is
-    /// lost if the caller does not retry from the returned error. Use
+    /// lost if the caller does not retry from the returned error. A best-effort
+    /// nonblocking `AskNack` is emitted on enqueue failure so callers without a
+    /// timeout do not hang indefinitely. Use
     /// [`Self::try_reply_bytes_with_fallback`] when the caller needs an
     /// exclusive retry or fallback path.
     pub fn try_reply_bytes(mut self, response: Bytes) -> Result<()> {
@@ -862,15 +864,22 @@ impl AskResponder {
         } else {
             None
         };
-        self.sink.try_send_response_bytes_with_header(
+        match self.sink.try_send_response_bytes_with_header(
             self.correlation_id,
             prevalidated_header,
             response,
-        )?;
-        if let Some(observed) = observed {
-            self.notify_observer(&observed);
+        ) {
+            Ok(()) => {
+                if let Some(observed) = observed {
+                    self.notify_observer(&observed);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.emit_best_effort_nack_for_error(&error);
+                Err(error)
+            }
         }
-        Ok(())
     }
 
     /// Try the ordinary nonblocking queue, distinguishing a claim already
@@ -942,15 +951,22 @@ impl AskResponder {
         } else {
             None
         };
-        self.sink.try_send_response_bytes_immediate_with_header(
+        match self.sink.try_send_response_bytes_immediate_with_header(
             self.correlation_id,
             prevalidated_header,
             response,
-        )?;
-        if let Some(observed) = observed {
-            self.notify_observer(&observed);
+        ) {
+            Ok(()) => {
+                if let Some(observed) = observed {
+                    self.notify_observer(&observed);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.emit_best_effort_nack_for_error(&error);
+                Err(error)
+            }
         }
-        Ok(())
     }
 
     /// Try the reserved immediate queue, distinguishing a claim already held
@@ -1008,6 +1024,18 @@ impl AskResponder {
         self.sink
             .send_response_pooled(self.correlation_id, payload, prefix, payload_len)
             .await
+    }
+
+    #[inline]
+    fn emit_best_effort_nack_for_error(&self, error: &GossipError) {
+        if self.correlation_id == 0 {
+            return;
+        }
+        let reason = match error {
+            GossipError::WriteQueueFull => framing::AskNackReason::Backpressure,
+            _ => error.ask_nack_reason(),
+        };
+        let _ = self.sink.try_send_ask_nack(self.correlation_id, reason);
     }
 
     #[inline]
@@ -2052,5 +2080,178 @@ mod size_gate_tests {
         drop(_held_lease);
         handle.shutdown();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), writer_task).await;
+    }
+
+    /// REMOTE-2 (fail-first): when `try_reply_bytes` or `try_reply_bytes_immediate`
+    /// fails enqueue after claiming ownership, it must emit a single best-effort
+    /// `AskNack(Backpressure)` without notifying the reply observer or
+    /// double-NACKing on drop.
+    #[tokio::test]
+    async fn qa_remote2_failed_nonblocking_reply_emits_single_nack_without_notifying_observer() {
+        // Case 1: ordinary write queue saturated -> try_reply_bytes emits one
+        // AskNack(Backpressure) via the reserved immediate lane.
+        {
+            let (io, mut peer) = tokio::io::duplex(64 * 1024);
+            let buffer_config = BufferConfig::default().with_write_queue_capacity(128);
+            let (handle, writer_task, _reader_task) = LockFreeStreamHandle::new(
+                io,
+                "127.0.0.1:12364".parse().unwrap(),
+                ChannelId::TellAsk,
+                buffer_config,
+                None,
+                None,
+            );
+            let handle = Arc::new(handle);
+
+            let mut filled = 0u32;
+            loop {
+                let filler = AskResponder::from_stream_handle(
+                    6_000 + filled,
+                    Arc::clone(&handle),
+                    Arc::new(AtomicBool::new(false)),
+                );
+                match filler.try_reply_bytes(Bytes::from_static(b"fill")) {
+                    Ok(()) => filled += 1,
+                    Err(_) => break,
+                }
+                assert!(filled < 4096);
+            }
+
+            let observer = Arc::new(super::tests::RecordingReplyObserver::default());
+            let context = AskContext::from_stream_handle_with_request_id(56, &handle, None, None)
+                .with_reply_observer(Arc::clone(&observer) as Arc<dyn AskReplyObserver>);
+            let err = context
+                .responder()
+                .try_reply_bytes(Bytes::from_static(b"dropped-ordinary"))
+                .unwrap_err();
+            assert!(matches!(err, GossipError::WriteQueueFull));
+            drop(context);
+            assert!(
+                observer
+                    .payloads
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty(),
+                "failed try_reply_bytes must not notify reply observer"
+            );
+
+            let expected_nack = crate::framing::write_ask_nack_header(
+                56,
+                crate::framing::AskNackReason::Backpressure,
+            );
+            let mut received = Vec::new();
+            let mut buf = [0u8; 4096];
+            let read_done = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(100),
+                        peer.read(&mut buf),
+                    )
+                    .await
+                    {
+                        Ok(Ok(0)) | Ok(Err(_)) => break,
+                        Ok(Ok(n)) => received.extend_from_slice(&buf[..n]),
+                        Err(_) if !received.is_empty() => break,
+                        Err(_) => {}
+                    }
+                }
+            })
+            .await;
+            assert!(read_done.is_ok(), "timed out draining peer frames");
+            let nack_count = received
+                .windows(expected_nack.len())
+                .filter(|w| *w == expected_nack)
+                .count();
+            assert_eq!(
+                nack_count, 1,
+                "failed try_reply_bytes must emit exactly one AskNack(Backpressure)"
+            );
+
+            handle.shutdown();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), writer_task).await;
+        }
+
+        // Case 2: immediate write queue saturated -> try_reply_bytes_immediate
+        // emits one AskNack(Backpressure) via the ordinary lane.
+        {
+            let (io, mut peer) = tokio::io::duplex(64 * 1024);
+            let buffer_config = BufferConfig::default().with_write_queue_capacity(128);
+            let (handle, writer_task, _reader_task) = LockFreeStreamHandle::new(
+                io,
+                "127.0.0.1:12365".parse().unwrap(),
+                ChannelId::TellAsk,
+                buffer_config,
+                None,
+                None,
+            );
+            let handle = Arc::new(handle);
+
+            let mut filled = 0u32;
+            loop {
+                let filler = AskResponder::from_stream_handle(
+                    7_000 + filled,
+                    Arc::clone(&handle),
+                    Arc::new(AtomicBool::new(false)),
+                );
+                match filler.try_reply_bytes_immediate(Bytes::from_static(b"imm")) {
+                    Ok(()) => filled += 1,
+                    Err(_) => break,
+                }
+                assert!(filled < 4096);
+            }
+
+            let observer = Arc::new(super::tests::RecordingReplyObserver::default());
+            let context = AskContext::from_stream_handle_with_request_id(57, &handle, None, None)
+                .with_reply_observer(Arc::clone(&observer) as Arc<dyn AskReplyObserver>);
+            let err = context
+                .responder()
+                .try_reply_bytes_immediate(Bytes::from_static(b"dropped-immediate"))
+                .unwrap_err();
+            assert!(matches!(err, GossipError::WriteQueueFull));
+            drop(context);
+            assert!(
+                observer
+                    .payloads
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty(),
+                "failed try_reply_bytes_immediate must not notify reply observer"
+            );
+
+            let expected_nack = crate::framing::write_ask_nack_header(
+                57,
+                crate::framing::AskNackReason::Backpressure,
+            );
+            let mut received = Vec::new();
+            let mut buf = [0u8; 4096];
+            let read_done = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(100),
+                        peer.read(&mut buf),
+                    )
+                    .await
+                    {
+                        Ok(Ok(0)) | Ok(Err(_)) => break,
+                        Ok(Ok(n)) => received.extend_from_slice(&buf[..n]),
+                        Err(_) if !received.is_empty() => break,
+                        Err(_) => {}
+                    }
+                }
+            })
+            .await;
+            assert!(read_done.is_ok(), "timed out draining peer frames");
+            let nack_count = received
+                .windows(expected_nack.len())
+                .filter(|w| *w == expected_nack)
+                .count();
+            assert_eq!(
+                nack_count, 1,
+                "failed try_reply_bytes_immediate must emit exactly one AskNack(Backpressure)"
+            );
+
+            handle.shutdown();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), writer_task).await;
+        }
     }
 }
