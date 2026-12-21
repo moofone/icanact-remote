@@ -149,19 +149,24 @@ struct HotRouteEntry {
 
 struct SubscriberWorker<T> {
     sender: mpsc::Sender<T>,
+    closed: Arc<AtomicBool>,
     abort: tokio::task::AbortHandle,
 }
 
 impl<T> Drop for SubscriberWorker<T> {
     fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
         self.abort.abort();
     }
 }
 
-/// Spawns the delivery worker on `runtime`, the single runtime captured at
-/// `RoutedPubSub::install`. Never selects the caller's runtime and never
-/// creates a fallback runtime or thread, so it is safe to call from any
-/// thread (including one with no tokio context).
+/// Spawns one long-lived blocking delivery worker on `runtime`, the single
+/// runtime captured at `RoutedPubSub::install`. Running callbacks on a single
+/// persistent blocking thread keeps slow/blocking callbacks off Tokio async
+/// worker threads (even on `current_thread` runtimes) without per-message
+/// `spawn_blocking` dispatch or heap closure overhead. Never selects the
+/// caller's runtime and never creates a fallback runtime, so it is safe to
+/// call from any thread (including one with no tokio context).
 fn spawn_subscriber_worker<T, F>(
     runtime: &tokio::runtime::Handle,
     deliver: F,
@@ -170,22 +175,28 @@ where
     T: Send + 'static,
     F: Fn(T) + Send + Sync + 'static,
 {
-    async fn drain<T, F>(mut receiver: mpsc::Receiver<T>, deliver: F)
-    where
-        T: Send + 'static,
-        F: Fn(T) + Send + Sync + 'static,
-    {
-        while let Some(message) = receiver.recv().await {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| deliver(message))).is_err()
-            {
-                warn!("pubsub subscriber callback panicked; continuing delivery worker");
+    let (sender, mut receiver) = mpsc::channel(SUBSCRIBER_QUEUE_CAPACITY);
+    let closed = Arc::new(AtomicBool::new(false));
+    let closed_for_worker = Arc::clone(&closed);
+    let abort = runtime
+        .spawn_blocking(move || {
+            while let Some(message) = receiver.blocking_recv() {
+                if closed_for_worker.load(Ordering::Acquire) {
+                    break;
+                }
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| deliver(message)))
+                    .is_err()
+                {
+                    warn!("pubsub subscriber callback panicked; continuing delivery worker");
+                }
             }
-        }
-    }
-
-    let (sender, receiver) = mpsc::channel(SUBSCRIBER_QUEUE_CAPACITY);
-    let abort = runtime.spawn(drain(receiver, deliver)).abort_handle();
-    Arc::new(SubscriberWorker { sender, abort })
+        })
+        .abort_handle();
+    Arc::new(SubscriberWorker {
+        sender,
+        closed,
+        abort,
+    })
 }
 
 impl SubscriberEntry {
@@ -1145,37 +1156,46 @@ impl RoutedPubSub {
         metadata: PubSubFrameMetadata,
         stats: &mut PubSubPublishStats,
     ) {
-        stats.remote_attempted = stats.remote_attempted.saturating_add(1);
-
-        let Some((frame, prefix, payload_len)) = encode_fast_frame_pooled(
-            topic_key,
-            type_hash,
-            msg_id,
-            &self.local_peer_id,
-            &self.local_peer_id,
-            policy.hops_limit,
-            policy.mode,
-            metadata,
-            destinations,
-            payload,
-        ) else {
-            stats.remote_full = stats.remote_full.saturating_add(1);
-            self.counters
-                .queue_full_drops
-                .fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        match conn.try_pubsub_frame_pooled(frame, prefix, payload_len) {
-            Ok(()) => stats.remote_enqueued = stats.remote_enqueued.saturating_add(1),
-            Err(GossipError::WriteQueueFull) => {
+        for (chunk_idx, chunk) in destinations.chunks(MAX_FAST_FRAME_DESTINATIONS).enumerate() {
+            stats.remote_attempted = stats.remote_attempted.saturating_add(1);
+            // Each additional chunk sent to the same next-hop carries a fresh
+            // msg_id so the receiving relay does not drop subsequent chunks as
+            // duplicates in `seen_messages`.
+            let chunk_msg_id = if chunk_idx == 0 {
+                msg_id
+            } else {
+                self.next_msg_id()
+            };
+            let Some((frame, prefix, payload_len)) = encode_fast_frame_pooled(
+                topic_key,
+                type_hash,
+                chunk_msg_id,
+                &self.local_peer_id,
+                &self.local_peer_id,
+                policy.hops_limit,
+                policy.mode,
+                metadata,
+                chunk,
+                payload,
+            ) else {
                 stats.remote_full = stats.remote_full.saturating_add(1);
                 self.counters
                     .queue_full_drops
                     .fetch_add(1, Ordering::Relaxed);
-            }
-            Err(err) => {
-                tracing::trace!(next_hop = %next_hop, error = %err, "routed pubsub send failed");
-                stats.remote_transport_errors = stats.remote_transport_errors.saturating_add(1)
+                continue;
+            };
+            match conn.try_pubsub_frame_pooled(frame, prefix, payload_len) {
+                Ok(()) => stats.remote_enqueued = stats.remote_enqueued.saturating_add(1),
+                Err(GossipError::WriteQueueFull) => {
+                    stats.remote_full = stats.remote_full.saturating_add(1);
+                    self.counters
+                        .queue_full_drops
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Err(err) => {
+                    tracing::trace!(next_hop = %next_hop, error = %err, "routed pubsub send failed");
+                    stats.remote_transport_errors = stats.remote_transport_errors.saturating_add(1)
+                }
             }
         }
     }
@@ -2077,36 +2097,43 @@ impl RoutedPubSub {
         }
 
         let forward_to_conn = |conn: &crate::RemoteConnection, peers: &[PeerId]| {
-            let Some((encoded, prefix, payload_len)) = encode_fast_frame_pooled(
-                decoded.topic_key,
-                decoded.type_hash,
-                decoded.msg_id,
-                &origin_peer_id,
-                &self.local_peer_id,
-                decoded.hops_remaining.saturating_sub(1),
-                decoded.mode,
-                decoded.metadata,
-                peers,
-                decoded.payload,
-            ) else {
-                self.counters
-                    .queue_full_drops
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            };
-            match conn.try_pubsub_frame_pooled(encoded, prefix, payload_len) {
-                Ok(()) => {
-                    self.counters
-                        .forwarded_frames
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Err(GossipError::WriteQueueFull) => {
+            for (chunk_idx, chunk) in peers.chunks(MAX_FAST_FRAME_DESTINATIONS).enumerate() {
+                let chunk_msg_id = if chunk_idx == 0 {
+                    decoded.msg_id
+                } else {
+                    decoded.msg_id.wrapping_add(chunk_idx as u128)
+                };
+                let Some((encoded, prefix, payload_len)) = encode_fast_frame_pooled(
+                    decoded.topic_key,
+                    decoded.type_hash,
+                    chunk_msg_id,
+                    &origin_peer_id,
+                    &self.local_peer_id,
+                    decoded.hops_remaining.saturating_sub(1),
+                    decoded.mode,
+                    decoded.metadata,
+                    chunk,
+                    decoded.payload,
+                ) else {
                     self.counters
                         .queue_full_drops
                         .fetch_add(1, Ordering::Relaxed);
-                }
-                Err(err) => {
-                    warn!(error = %err, "failed to forward fast routed pubsub frame");
+                    continue;
+                };
+                match conn.try_pubsub_frame_pooled(encoded, prefix, payload_len) {
+                    Ok(()) => {
+                        self.counters
+                            .forwarded_frames
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(GossipError::WriteQueueFull) => {
+                        self.counters
+                            .queue_full_drops
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed to forward fast routed pubsub frame");
+                    }
                 }
             }
         };
@@ -2266,6 +2293,9 @@ fn encode_fast_frame_pooled(
     destination_peers: &[PeerId],
     payload: &[u8],
 ) -> Option<(crate::typed::PooledPayload, Option<[u8; 16]>, usize)> {
+    if destination_peers.len() > MAX_FAST_FRAME_DESTINATIONS {
+        return None;
+    }
     let payload_len = fast_frame_len(destination_peers, payload);
     let pooled = crate::typed::PooledPayload::try_from_pooled_bytes(payload_len, |out| {
         write_fast_frame(
@@ -2298,6 +2328,9 @@ fn encode_fast_pubsub_datagram_pooled(
     destination_peers: &[PeerId],
     payload: &[u8],
 ) -> Option<crate::typed::PooledPayload> {
+    if destination_peers.len() > MAX_FAST_FRAME_DESTINATIONS {
+        return None;
+    }
     let payload_len = fast_frame_len(destination_peers, payload);
     let header = crate::framing::try_write_pubsub_frame_prefix(payload_len).ok()?;
     let datagram_len = header.len().saturating_add(payload_len);
@@ -2323,9 +2356,13 @@ fn encode_fast_pubsub_datagram_pooled(
 }
 
 fn fast_frame_len(destination_peers: &[PeerId], payload: &[u8]) -> usize {
-    let dest_count = destination_peers.len().min(MAX_FAST_FRAME_DESTINATIONS);
+    debug_assert!(destination_peers.len() <= MAX_FAST_FRAME_DESTINATIONS);
     FAST_FRAME_HEADER_LEN
-        .saturating_add(dest_count.saturating_mul(FAST_FRAME_DEST_PEER_LEN))
+        .saturating_add(
+            destination_peers
+                .len()
+                .saturating_mul(FAST_FRAME_DEST_PEER_LEN),
+        )
         .saturating_add(payload.len())
 }
 
@@ -2343,6 +2380,7 @@ fn write_fast_frame(
     destination_peers: &[PeerId],
     payload: &[u8],
 ) {
+    debug_assert!(destination_peers.len() <= MAX_FAST_FRAME_DESTINATIONS);
     out.extend_from_slice(FAST_FRAME_MAGIC);
     out.push(1);
     out.push(encode_delivery_mode(mode));
@@ -2353,16 +2391,7 @@ fn write_fast_frame(
     out.extend_from_slice(&msg_id.to_be_bytes());
     out.extend_from_slice(origin_peer_id.as_bytes());
     out.extend_from_slice(source_peer_id.as_bytes());
-    // Cap destination peers to `MAX_FAST_FRAME_DESTINATIONS` (<= u16::MAX) so
-    // header count and body always agree and frames never exceed the ingress cap.
-    let dest_count = destination_peers.len().min(MAX_FAST_FRAME_DESTINATIONS);
-    if dest_count != destination_peers.len() {
-        warn!(
-            total = destination_peers.len(),
-            written = dest_count,
-            "fast pubsub frame destination list exceeds MAX_FAST_FRAME_DESTINATIONS; extra destinations dropped"
-        );
-    }
+    let dest_count = destination_peers.len().min(u16::MAX as usize);
     out.extend_from_slice(&(dest_count as u16).to_be_bytes());
     out.extend_from_slice(&[0u8; 6]);
     out.extend_from_slice(&metadata.publisher_enqueued_ns.to_be_bytes());
@@ -3358,7 +3387,7 @@ mod tests {
         .expect("unsubscribing must release the callback held by its worker");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn slow_subscriber_does_not_block_local_pubsub_ingress() {
         let pubsub = test_pubsub("pubsub-slow-subscriber");
         let topic = topic_key("slow-subscriber");
@@ -4542,5 +4571,195 @@ mod tests {
             0,
             "local_counts must return to exact 0 after all concurrent subscribers drop"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_subscriber_callback_does_not_stall_current_thread_runtime() {
+        let pubsub = test_pubsub("pubsub-current-thread-isolation");
+        let topic = topic_key("current-thread-isolation");
+        let type_hash = 910;
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let started_cb = Arc::clone(&started);
+        let release_cb = Arc::clone(&release);
+
+        let _sub = pubsub.subscribe_bytes(topic, type_hash, move |_| {
+            started_cb.store(true, Ordering::Release);
+            while !release_cb.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        // Safety watchdog on a separate OS thread so the fail-first RED run
+        // terminates instead of deadlocking forever if the callback ran inline
+        // on the single-threaded Tokio worker.
+        let release_watchdog = Arc::clone(&release);
+        let started_watchdog = Arc::clone(&started);
+        let watchdog = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !started_watchdog.load(Ordering::Acquire) && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            release_watchdog.store(true, Ordering::Release);
+        });
+
+        pubsub
+            .publish_bytes(
+                topic,
+                type_hash,
+                Bytes::from_static(b"block-me"),
+                PubSubScope::LocalOnly,
+                PubSubDeliveryPolicy::default(),
+            )
+            .unwrap();
+
+        let probe_started = std::time::Instant::now();
+        // Wait until the subscriber callback has entered its blocking loop,
+        // then run an unrelated Tokio task on this single-threaded runtime.
+        let mut unrelated_elapsed = None;
+        while probe_started.elapsed() < Duration::from_secs(2) {
+            if started.load(Ordering::Acquire) {
+                let t0 = std::time::Instant::now();
+                let done = tokio::spawn(async {
+                    tokio::task::yield_now().await;
+                    42u32
+                })
+                .await
+                .unwrap();
+                assert_eq!(done, 42);
+                unrelated_elapsed = Some(t0.elapsed());
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let still_blocked = !release.load(Ordering::Acquire);
+        release.store(true, Ordering::Release);
+        watchdog.join().unwrap();
+
+        let elapsed = unrelated_elapsed.expect("callback must have started");
+        assert!(
+            still_blocked && elapsed < Duration::from_millis(100),
+            "blocking subscriber callback stalled the current_thread Tokio runtime \
+             (still_blocked={still_blocked}, unrelated_task_elapsed={elapsed:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_chunks_destinations_beyond_max_fast_frame_destinations() {
+        use tokio::io::AsyncReadExt;
+
+        let pubsub = test_pubsub("pubsub-chunk-dests");
+        let relay = test_pubsub("pubsub-chunk-relay");
+        let next_hop = relay.local_peer_id.clone();
+        let addr: std::net::SocketAddr = "127.0.0.1:42100".parse().unwrap();
+        let (io, mut peer_io) = tokio::io::duplex(512 * 1024);
+        let (stream_handle, _writer_task, _reader_task) =
+            crate::connection_pool::LockFreeStreamHandle::new(
+                io,
+                addr,
+                crate::connection_pool::ChannelId::Global,
+                crate::connection_pool::BufferConfig::default(),
+                pubsub.registry.config.schema_hash,
+                None,
+            );
+        let stream_handle = Arc::new(stream_handle);
+        let mut lf_conn = crate::connection_pool::LockFreeConnection::new(
+            addr,
+            crate::connection_pool::ConnectionDirection::Outbound,
+        );
+        lf_conn.stream_handle = Some(Arc::clone(&stream_handle));
+        lf_conn.set_state(crate::connection_pool::ConnectionState::Connected);
+        assert!(pubsub.registry.connection_pool.add_connection_by_peer_id(
+            next_hop.clone(),
+            addr,
+            Arc::new(lf_conn),
+        ));
+
+        struct SingleHopProvider {
+            next_hop: PeerId,
+        }
+        impl PubSubRouteProvider for SingleHopProvider {
+            fn group_destinations(
+                &self,
+                _topic_key: u64,
+                destinations: &[PeerId],
+            ) -> HashMap<PeerId, Arc<[PeerId]>> {
+                let mut map = HashMap::new();
+                map.insert(
+                    self.next_hop.clone(),
+                    Arc::from(destinations.to_vec().into_boxed_slice()),
+                );
+                map
+            }
+        }
+        pubsub.set_route_provider(Arc::new(SingleHopProvider {
+            next_hop: next_hop.clone(),
+        }));
+
+        let total_dests = MAX_FAST_FRAME_DESTINATIONS + 476;
+        let destinations: Vec<PeerId> = (0..total_dests)
+            .map(|i| crate::KeyPair::new_for_testing(format!("chunk-dest-{i}")).peer_id())
+            .collect();
+        let expected_set: HashSet<PeerId> = destinations.iter().cloned().collect();
+
+        let stats = pubsub
+            .publish_remote_bytes(
+                topic_key("chunked-topic"),
+                777,
+                Bytes::from_static(b"chunk-payload"),
+                PubSubScope::SelectedPeers(destinations),
+                PubSubDeliveryPolicy::default(),
+            )
+            .expect("chunked publish must succeed");
+        assert_eq!(
+            stats.remote_enqueued, 2,
+            "1500 destinations must be split into 2 bounded PSF1 frames"
+        );
+
+        let mut received_dests = HashSet::new();
+        let mut seen_msg_ids = HashSet::new();
+        for frame_idx in 0..2 {
+            let mut hdr = [0u8; crate::framing::PUBSUB_FRAME_HEADER_LEN];
+            tokio::time::timeout(Duration::from_secs(2), peer_io.read_exact(&mut hdr))
+                .await
+                .unwrap_or_else(|_| panic!("timed out reading frame {frame_idx} header"))
+                .expect("read frame header");
+            let control = crate::framing::decode_control(hdr[..4].try_into().unwrap())
+                .expect("decode PubSub control header");
+            assert_eq!(control.kind, crate::framing::WireKind::PubSub);
+            let payload_len = control.body_len - crate::framing::PUBSUB_HEADER_LEN;
+            let mut psf1 = vec![0u8; payload_len];
+            tokio::time::timeout(Duration::from_secs(2), peer_io.read_exact(&mut psf1))
+                .await
+                .unwrap_or_else(|_| panic!("timed out reading frame {frame_idx} body"))
+                .expect("read frame body");
+
+            let view = FastFrameView::parse(&psf1).expect("chunked frame must parse cleanly");
+            assert!(view.destination_count <= MAX_FAST_FRAME_DESTINATIONS);
+            assert_eq!(view.payload, b"chunk-payload");
+            seen_msg_ids.insert(view.msg_id);
+            for peer in view.destination_peer_iter() {
+                received_dests.insert(peer);
+            }
+
+            // Relay receiving both chunks must accept both without false duplicate drops.
+            relay
+                .handle_pubsub_frame_borrowed(&pubsub.local_peer_id, &psf1)
+                .expect("relay accepts chunked frame");
+        }
+
+        assert_eq!(
+            seen_msg_ids.len(),
+            2,
+            "each chunk sent to the same next-hop must carry a distinct msg_id"
+        );
+        assert_eq!(
+            received_dests, expected_set,
+            "all 1500 destinations must be preserved across chunked frames with zero drops"
+        );
+        assert_eq!(relay.stats().accepted, 2);
+        assert_eq!(relay.stats().duplicate_drops, 0);
     }
 }

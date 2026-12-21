@@ -98,8 +98,9 @@ fn is_safe_ipv6(
         return is_safe_ipv4(&embedded, allow_private, allow_loopback, allow_link_local);
     }
 
-    // NAT64 local-use prefix (64:ff9b:1::/48, RFC 8215).
-    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 && !allow_private {
+    // NAT64 local-use prefix (64:ff9b:1::/48, RFC 8215): reserved non-global
+    // translation prefix with variable embedded IPv4 placement, never dialable.
+    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
         return false;
     }
 
@@ -287,6 +288,8 @@ mod tests {
             addr(IpAddr::V4(Ipv4Addr::new(254, 1, 2, 3))),
             addr(IpAddr::V6("64:ff9b::0.0.0.1".parse().unwrap())),
             addr(IpAddr::V6("64:ff9b::240.0.0.1".parse().unwrap())),
+            addr(IpAddr::V6("64:ff9b:1::1".parse().unwrap())), // RFC 8215 local-use NAT64
+            addr(IpAddr::V6("64:ff9b:1:ffff::1".parse().unwrap())),
             addr(IpAddr::V6("2002:0000:0001::1".parse().unwrap())), // 6to4 0.0.0.1
             addr(IpAddr::V6("2002:f000:0001::1".parse().unwrap())), // 6to4 240.0.0.1
             addr(IpAddr::V6("100::1".parse().unwrap())),            // RFC 6666 discard
