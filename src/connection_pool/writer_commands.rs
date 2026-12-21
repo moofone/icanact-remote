@@ -83,6 +83,7 @@ enum LeasedResponseStage {
         header: [u8; crate::framing::ASK_RESPONSE_FRAME_HEADER_LEN],
         payload: std::sync::Arc<crate::ReplyPayload>,
     },
+    WritingTerminalStream(Box<BytesStreamingResponse>),
     Flushing,
     Complete,
 }
@@ -850,6 +851,311 @@ fn choose_streaming_source(
     }
 }
 
+/// Bounded out-of-band stream-abort table shared between producers and the IO
+/// writer task. Cancelling a backpressured outbound stream records its
+/// `(stream_id, reason)` here instead of pushing onto `streaming_queue` (which
+/// can be full and previously triggered `signal_shutdown()`) or onto
+/// `write_queue` (which could reorder `StreamAbort` ahead of queued
+/// `StreamStart`/`StreamData` chunks).
+const MAX_ABORTED_STREAMS_CAP: usize = 256;
+
+struct AbortedStreams {
+    has_pending: AtomicBool,
+    entries: std::sync::Mutex<std::collections::HashMap<u32, u32>>,
+}
+
+impl AbortedStreams {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            has_pending: AtomicBool::new(false),
+            entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    /// Record an out-of-band abort for `stream_id`. Returns `true` if recorded
+    /// (or already pending), `false` if the bounded table is full.
+    fn record(&self, stream_id: u32, reason: u32) -> bool {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.contains_key(&stream_id) {
+            return true;
+        }
+        if guard.len() >= MAX_ABORTED_STREAMS_CAP {
+            return false;
+        }
+        guard.insert(stream_id, reason);
+        self.has_pending.store(true, Ordering::Release);
+        true
+    }
+
+    fn drain_into_bounded(
+        &self,
+        dst: &mut std::collections::HashMap<u32, u32>,
+        suppressed: &std::collections::HashSet<u32>,
+    ) -> std::result::Result<(), SuppressionTableOverflow> {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (stream_id, reason) in guard.drain() {
+            if suppressed.contains(&stream_id) || dst.contains_key(&stream_id) {
+                continue;
+            }
+            if dst.len() >= MAX_ABORTED_STREAMS_CAP {
+                self.has_pending.store(false, Ordering::Release);
+                return Err(SuppressionTableOverflow);
+            }
+            dst.insert(stream_id, reason);
+        }
+        self.has_pending.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn clear(&self) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clear();
+        self.has_pending.store(false, Ordering::Release);
+    }
+}
+
+enum OutboundV5ChunkMeta {
+    Start {
+        stream_id: u32,
+        total_size: usize,
+        first_len: usize,
+    },
+    Data {
+        stream_id: u32,
+        payload_len: usize,
+    },
+}
+
+fn inspect_outbound_v5_chunk(command: &StreamingCommand) -> Option<OutboundV5ChunkMeta> {
+    let StreamingCommand::VectoredWrite(item) = command else {
+        return None;
+    };
+    let header = item.header.as_slice();
+    if header.len() < crate::framing::LENGTH_PREFIX_LEN + 4 {
+        return None;
+    }
+    let control = crate::framing::decode_control(header[..4].try_into().ok()?)?;
+    let stream_id = u32::from_be_bytes(header[4..8].try_into().ok()?);
+    match control.kind {
+        crate::framing::WireKind::StreamStart | crate::framing::WireKind::StreamResponseStart => {
+            if header.len() < 16 {
+                return None;
+            }
+            let total_size = u32::from_be_bytes(header[12..16].try_into().ok()?) as usize;
+            Some(OutboundV5ChunkMeta::Start {
+                stream_id,
+                total_size,
+                first_len: item.payload.len(),
+            })
+        }
+        crate::framing::WireKind::StreamData | crate::framing::WireKind::StreamResponseData => {
+            Some(OutboundV5ChunkMeta::Data {
+                stream_id,
+                payload_len: item.payload.len(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Returned when `OutboundStreamTracker`'s bounded abort/suppression tables
+/// (`pending_aborts` or `suppressed`) reach `MAX_ABORTED_STREAMS_CAP`.
+/// Callers must fail closed (retire the connection) rather than evicting or
+/// dropping abort state and risking live/orphaned frames for cancelled streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SuppressionTableOverflow;
+
+/// Writer-owned tracker for active outbound V5 streams and out-of-band aborts.
+///
+/// Guarantees exact causal ordering:
+/// - If a stream is aborted BEFORE its `StreamStart` reaches the wire (even if
+///   `streaming_queue` is temporarily empty before `StreamStart` is pushed),
+///   its pending abort is retained until `StreamStart` is observed and
+///   suppressed, dropping all chunks with zero wire traffic.
+/// - If a stream is aborted AFTER its `StreamStart` reached the wire (and
+///   before its final chunk completed), remaining queued `StreamData` chunks
+///   are dropped and exactly one `StreamAbort` is emitted at the next frame
+///   boundary.
+/// - Both `pending_aborts` and `suppressed` are retained until retired or
+///   connection teardown (never pruned on queue emptiness); exceeding
+///   `MAX_ABORTED_STREAMS_CAP` returns `Err(SuppressionTableOverflow)` so the
+///   writer fails closed instead of evicting entries.
+struct OutboundStreamTracker {
+    started_on_wire: std::collections::HashMap<u32, usize>,
+    pending_aborts: std::collections::HashMap<u32, u32>,
+    suppressed: std::collections::HashSet<u32>,
+}
+
+impl OutboundStreamTracker {
+    fn new() -> Self {
+        Self {
+            started_on_wire: std::collections::HashMap::new(),
+            pending_aborts: std::collections::HashMap::new(),
+            suppressed: std::collections::HashSet::new(),
+        }
+    }
+
+    fn absorb(
+        &mut self,
+        aborted: &AbortedStreams,
+    ) -> std::result::Result<(), SuppressionTableOverflow> {
+        aborted.drain_into_bounded(&mut self.pending_aborts, &self.suppressed)
+    }
+
+    fn suppress(&mut self, stream_id: u32) -> std::result::Result<(), SuppressionTableOverflow> {
+        if self.suppressed.contains(&stream_id) {
+            return Ok(());
+        }
+        if self.suppressed.len() >= MAX_ABORTED_STREAMS_CAP {
+            return Err(SuppressionTableOverflow);
+        }
+        self.suppressed.insert(stream_id);
+        Ok(())
+    }
+
+    /// Pop the next `StreamAbort` frame that must be emitted on the wire
+    /// because its `StreamStart` was already written.
+    fn take_ready_wire_abort(
+        &mut self,
+        aborted: &AbortedStreams,
+    ) -> std::result::Result<Option<(u32, u32)>, SuppressionTableOverflow> {
+        self.absorb(aborted)?;
+        if self.pending_aborts.is_empty() || self.started_on_wire.is_empty() {
+            return Ok(None);
+        }
+        let Some(target_id) = self
+            .pending_aborts
+            .keys()
+            .copied()
+            .find(|id| self.started_on_wire.contains_key(id))
+        else {
+            return Ok(None);
+        };
+        self.suppress(target_id)?;
+        let reason = self
+            .pending_aborts
+            .remove(&target_id)
+            .expect("target_id came from pending_aborts");
+        self.started_on_wire.remove(&target_id);
+        Ok(Some((target_id, reason)))
+    }
+
+    fn has_ready_wire_abort(
+        &mut self,
+        aborted: &AbortedStreams,
+    ) -> std::result::Result<bool, SuppressionTableOverflow> {
+        self.absorb(aborted)?;
+        Ok(!self.pending_aborts.is_empty()
+            && self
+                .pending_aborts
+                .keys()
+                .any(|id| self.started_on_wire.contains_key(id)))
+    }
+
+    /// Returns `Ok(true)` if a freshly popped `StreamingCommand` from
+    /// `streaming_queue` belongs to an aborted stream and must be dropped
+    /// without writing to the wire, or `Err(SuppressionTableOverflow)` if the
+    /// bounded abort/suppression table is full and the connection must fail
+    /// closed.
+    fn should_skip_queued_command(
+        &mut self,
+        aborted: &AbortedStreams,
+        command: &StreamingCommand,
+    ) -> std::result::Result<bool, SuppressionTableOverflow> {
+        self.absorb(aborted)?;
+        let Some(meta) = inspect_outbound_v5_chunk(command) else {
+            return Ok(false);
+        };
+        match meta {
+            OutboundV5ChunkMeta::Start { stream_id, .. } => {
+                if self.suppressed.contains(&stream_id) {
+                    return Ok(true);
+                }
+                if self.pending_aborts.contains_key(&stream_id) {
+                    self.suppress(stream_id)?;
+                    self.pending_aborts.remove(&stream_id);
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            OutboundV5ChunkMeta::Data { stream_id, .. } => {
+                if self.suppressed.contains(&stream_id) {
+                    return Ok(true);
+                }
+                if self.pending_aborts.contains_key(&stream_id) {
+                    if !self.started_on_wire.contains_key(&stream_id) {
+                        self.suppress(stream_id)?;
+                        self.pending_aborts.remove(&stream_id);
+                    }
+                    // Skip any unstarted `StreamData` chunk for an aborted
+                    // stream regardless of `started_on_wire`. When the stream
+                    // already started on the wire, leaving `pending_aborts` and
+                    // `started_on_wire` intact ensures `take_ready_wire_abort`
+                    // emits the `StreamAbort` frame immediately next without
+                    // writing stale post-abort chunks.
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Record wire progress once at least one byte of a V5 stream chunk has
+    /// been written (or when the frame completes).
+    fn note_wire_chunk_progress(
+        &mut self,
+        command: &StreamingCommand,
+        written_this_slice: usize,
+        frame_complete: bool,
+    ) {
+        if written_this_slice == 0 && !frame_complete {
+            return;
+        }
+        let Some(meta) = inspect_outbound_v5_chunk(command) else {
+            return;
+        };
+        match meta {
+            OutboundV5ChunkMeta::Start {
+                stream_id,
+                total_size,
+                first_len,
+            } => {
+                let remaining = total_size.saturating_sub(first_len);
+                if frame_complete && remaining == 0 {
+                    self.started_on_wire.remove(&stream_id);
+                } else {
+                    self.started_on_wire.entry(stream_id).or_insert(remaining);
+                }
+            }
+            OutboundV5ChunkMeta::Data {
+                stream_id,
+                payload_len,
+            } => {
+                if frame_complete {
+                    if let Some(remaining) = self.started_on_wire.get_mut(&stream_id) {
+                        *remaining = remaining.saturating_sub(payload_len);
+                        if *remaining == 0 {
+                            self.started_on_wire.remove(&stream_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Consumer-owned progress for one streaming command. A command can be much
 /// larger than the transport's writable capacity, so the IO task retains it
 /// across turns and writes only a bounded prefix before returning to inbound
@@ -858,6 +1164,9 @@ fn choose_streaming_source(
 struct PendingStreamingCommand {
     command: StreamingCommand,
     offset: usize,
+    chunk_index: usize,
+    chunk_offset: usize,
+    cached_total_len: Option<usize>,
     from_shared_queue: bool,
     /// This command came from the read-pipeline local response queue and may
     /// therefore complete that queue's response/Flush reservation.
@@ -870,6 +1179,9 @@ impl PendingStreamingCommand {
         Self {
             command,
             offset: 0,
+            chunk_index: 0,
+            chunk_offset: 0,
+            cached_total_len: None,
             from_shared_queue: true,
             from_local_response_queue: false,
             yield_after_frame: false,
@@ -880,6 +1192,9 @@ impl PendingStreamingCommand {
         Self {
             command,
             offset: 0,
+            chunk_index: 0,
+            chunk_offset: 0,
+            cached_total_len: None,
             from_shared_queue: false,
             from_local_response_queue: false,
             yield_after_frame: false,
@@ -890,6 +1205,9 @@ impl PendingStreamingCommand {
         Self {
             command,
             offset: 0,
+            chunk_index: 0,
+            chunk_offset: 0,
+            cached_total_len: None,
             from_shared_queue: false,
             from_local_response_queue: true,
             yield_after_frame: false,

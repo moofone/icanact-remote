@@ -492,6 +492,12 @@ impl WriteQueue {
         }
     }
 
+    #[inline]
+    fn is_closed(&self) -> bool {
+        (self.try_push_state.load(Ordering::Acquire) & STREAMING_QUEUE_CLOSED) != 0
+            || self.closed.load(Ordering::Acquire)
+    }
+
     async fn push(&self, mut command: WriteCommand) -> Result<()> {
         loop {
             {
@@ -504,7 +510,7 @@ impl WriteQueue {
                 match self.queue.push(command) {
                     Ok(()) => {
                         self.notify_data();
-                        if self.closed.load(Ordering::Acquire) {
+                        if self.is_closed() {
                             return Err(GossipError::ConnectionClosed(self.addr));
                         }
                         return Ok(());
@@ -525,11 +531,11 @@ impl WriteQueue {
             let notified = self.space_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.closed.load(Ordering::Acquire) {
+            if self.is_closed() {
                 return Err(GossipError::ConnectionClosed(self.addr));
             }
             notified.await;
-            if self.closed.load(Ordering::Acquire) {
+            if self.is_closed() {
                 return Err(GossipError::ConnectionClosed(self.addr));
             }
         }
@@ -688,6 +694,12 @@ impl StreamingQueue {
         }
     }
 
+    #[inline]
+    fn is_closed(&self) -> bool {
+        (self.try_push_state.load(Ordering::Acquire) & STREAMING_QUEUE_CLOSED) != 0
+            || self.closed.load(Ordering::Acquire)
+    }
+
     async fn push(&self, mut command: StreamingCommand) -> Result<()> {
         loop {
             {
@@ -699,7 +711,7 @@ impl StreamingQueue {
                 match self.queue.push(command) {
                     Ok(()) => {
                         self.notify_data();
-                        if self.closed.load(Ordering::Acquire) {
+                        if self.is_closed() {
                             return Err(GossipError::ConnectionClosed(self.addr));
                         }
                         return Ok(());
@@ -713,11 +725,11 @@ impl StreamingQueue {
             let notified = self.space_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.closed.load(Ordering::Acquire) {
+            if self.is_closed() {
                 return Err(GossipError::ConnectionClosed(self.addr));
             }
             notified.await;
-            if self.closed.load(Ordering::Acquire) {
+            if self.is_closed() {
                 return Err(GossipError::ConnectionClosed(self.addr));
             }
         }
@@ -1409,5 +1421,57 @@ mod response_batch_byte_cap_tests {
             offset += payload_len;
         }
         assert_eq!(offset, written.len(), "no extra or missing trailing bytes");
+    }
+
+    /// REMOTE-5: `WriteQueue::push` must observe `STREAMING_QUEUE_CLOSED` in
+    /// `try_push_state` after pushing, even if `mark_closed_and_wake` has set
+    /// the closed bit before setting `closed = true`.
+    #[test]
+    fn qa_r3_write_queue_push_observes_closed_bit_before_closed_flag() {
+        let _guard = queue_notify_hook::lock();
+        let addr: SocketAddr = "127.0.0.1:49301".parse().unwrap();
+        let queue = WriteQueue::new(128, addr);
+        let queue_for_hook = Arc::clone(&queue);
+        queue_notify_hook::install(
+            addr,
+            Arc::new(move || {
+                queue_for_hook
+                    .try_push_state
+                    .fetch_or(STREAMING_QUEUE_CLOSED, Ordering::AcqRel);
+            }),
+        );
+        let result = futures::executor::block_on(queue.push(WriteCommand::Payload(
+            WritePayload::TrustedFrame(bytes::Bytes::from_static(b"x")),
+        )));
+        queue_notify_hook::uninstall();
+        assert!(
+            matches!(result, Err(GossipError::ConnectionClosed(a)) if a == addr),
+            "WriteQueue::push must return ConnectionClosed when CLOSED_BIT is set concurrently, got {result:?}"
+        );
+    }
+
+    /// REMOTE-5: `StreamingQueue::push` must observe `STREAMING_QUEUE_CLOSED` in
+    /// `try_push_state` after pushing, even if `mark_closed_and_wake` has set
+    /// the closed bit before setting `closed = true`.
+    #[test]
+    fn qa_r3_streaming_queue_push_observes_closed_bit_before_closed_flag() {
+        let _guard = queue_notify_hook::lock();
+        let addr: SocketAddr = "127.0.0.1:49302".parse().unwrap();
+        let queue = StreamingQueue::new(64, addr);
+        let queue_for_hook = Arc::clone(&queue);
+        queue_notify_hook::install(
+            addr,
+            Arc::new(move || {
+                queue_for_hook
+                    .try_push_state
+                    .fetch_or(STREAMING_QUEUE_CLOSED, Ordering::AcqRel);
+            }),
+        );
+        let result = futures::executor::block_on(queue.push(StreamingCommand::Flush));
+        queue_notify_hook::uninstall();
+        assert!(
+            matches!(result, Err(GossipError::ConnectionClosed(a)) if a == addr),
+            "StreamingQueue::push must return ConnectionClosed when CLOSED_BIT is set concurrently, got {result:?}"
+        );
     }
 }

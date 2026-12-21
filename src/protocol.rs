@@ -6,12 +6,17 @@ use tracing::{info, warn};
 use crate::{
     GossipError, PeerId, Result,
     handle::{
-        MessageReadResult, handle_raw_ask_request, handle_response_message, send_ask_nack,
-        send_inline_response, send_inline_response_aligned, send_pooled_response,
-        send_streaming_response,
+        MessageReadResult, handle_raw_ask_request, handle_response_message,
+        send_inline_response_aligned, send_pooled_response, send_streaming_response,
     },
     registry::{ActorResponse, GossipRegistry, RegistryMessage},
 };
+
+/// Initial allocation cap for large inbound streams (`C-06c`). Streams up to
+/// 64 KiB allocate their exact length up front; larger streams start at 64 KiB
+/// and grow incrementally as socket bytes actually arrive, defeating small-
+/// header allocation amplification while keeping 16-byte payload alignment.
+const INCREMENTAL_STREAM_INITIAL_CAP: usize = 64 * 1024;
 
 /// How long an in-progress stream may go with ZERO byte progress before it
 /// is reaped. Measured from the last time bytes actually advanced -- never
@@ -351,6 +356,97 @@ pub(crate) struct CompletedV5Stream {
     pub payload: crate::AlignedBytes,
 }
 
+/// Growable 16-byte-aligned receive buffer backed by `AlignedBytesPool`.
+///
+/// Caps initial allocation at `INCREMENTAL_STREAM_INITIAL_CAP` (64 KiB) so a
+/// peer declaring a multi-megabyte stream cannot force eager zero-fill before
+/// sending actual payload bytes (`C-06c`). Returns its `AlignedBuffer` to the
+/// pool on drop, both when dropped early (abort/reap) and when the completed
+/// `AlignedBytes` is eventually dropped.
+#[derive(Debug)]
+struct GrowableStreamBuffer {
+    buffer: crate::aligned::AlignedBuffer,
+    pool: Arc<crate::AlignedBytesPool>,
+    target_len: usize,
+}
+
+impl GrowableStreamBuffer {
+    fn new(target_len: usize, pool: Arc<crate::AlignedBytesPool>) -> Self {
+        let initial_len = target_len.min(INCREMENTAL_STREAM_INITIAL_CAP);
+        let mut buffer = pool.get_buffer(initial_len);
+        if buffer.len() != initial_len {
+            buffer.resize(initial_len, 0);
+        }
+        Self {
+            buffer,
+            pool,
+            target_len,
+        }
+    }
+
+    fn ensure_len(&mut self, required_end: usize) {
+        let clamped = required_end.min(self.target_len);
+        if self.buffer.len() < clamped {
+            let doubled = self
+                .buffer
+                .len()
+                .saturating_mul(2)
+                .max(INCREMENTAL_STREAM_INITIAL_CAP);
+            let next_len = doubled.max(clamped).min(self.target_len);
+            self.buffer.resize(next_len, 0);
+        }
+    }
+
+    fn ensure_len_incremental(&mut self, start: usize, chunk_end: usize) {
+        let clamped_end = chunk_end.min(self.target_len);
+        if start >= self.buffer.len() && self.buffer.len() < clamped_end {
+            let doubled = self
+                .buffer
+                .len()
+                .saturating_mul(2)
+                .max(INCREMENTAL_STREAM_INITIAL_CAP);
+            let step_target = start
+                .saturating_add(INCREMENTAL_STREAM_INITIAL_CAP)
+                .min(clamped_end);
+            let next_len = doubled
+                .max(step_target)
+                .min(self.target_len)
+                .max(start.saturating_add(1).min(clamped_end));
+            self.buffer.resize(next_len, 0);
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.buffer.as_mut_slice()
+    }
+
+    fn into_aligned_bytes(mut self) -> crate::AlignedBytes {
+        if self.buffer.len() != self.target_len {
+            self.buffer.resize(self.target_len, 0);
+        }
+        if self.buffer.is_empty() {
+            return crate::PooledAlignedBuffer::with_len(0, self.pool.clone()).into_aligned_bytes();
+        }
+        crate::AlignedBytes::from_bytes(Bytes::from_owner(self))
+            .expect("stream buffer must be aligned")
+    }
+}
+
+impl AsRef<[u8]> for GrowableStreamBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.buffer.as_ref()
+    }
+}
+
+impl Drop for GrowableStreamBuffer {
+    fn drop(&mut self) {
+        if self.buffer.capacity() > 0 {
+            let buffer = std::mem::take(&mut self.buffer);
+            self.pool.return_buffer(buffer);
+        }
+    }
+}
+
 /// A stream that is currently being assembled
 #[derive(Debug)]
 struct InProgressStream {
@@ -362,8 +458,8 @@ struct InProgressStream {
     is_response: bool,
     schema_hash: Option<u64>,
     received_size: usize,
-    /// Pre-allocated aligned buffer for final message assembly.
-    buffer: crate::PooledAlignedBuffer,
+    /// Incrementally grown aligned buffer for final message assembly.
+    buffer: GrowableStreamBuffer,
     /// Chunk stride used to calculate offsets.
     chunk_stride: Option<usize>,
     /// Bitmap of chunk indices already written, one bit per chunk.
@@ -552,7 +648,7 @@ impl StreamingState {
                 ),
             )));
         }
-        let buffer = crate::PooledAlignedBuffer::with_len(total_size, pool);
+        let buffer = GrowableStreamBuffer::new(total_size, pool);
         let stream = InProgressStream {
             stream_id: header.stream_id,
             total_size: header.total_size,
@@ -934,7 +1030,9 @@ impl StreamingState {
             )));
         }
         let start = reservation.offset + read;
-        let end = reservation.offset + reservation.len;
+        let chunk_end = reservation.offset + reservation.len;
+        stream.buffer.ensure_len_incremental(start, chunk_end);
+        let end = chunk_end.min(stream.buffer.as_ref().len());
         Ok(&mut stream.buffer.as_mut_slice()[start..end])
     }
 
@@ -1128,6 +1226,7 @@ impl StreamingState {
         }
 
         // CRITICAL_PATH: write chunk directly into final buffer.
+        stream.buffer.ensure_len(end);
         stream.buffer.as_mut_slice()[offset..end].copy_from_slice(&chunk_data);
         stream.received_size += chunk_data.len();
         // Progress, so the idle reaper must not treat this stream as stalled,
@@ -1900,13 +1999,13 @@ pub(crate) async fn process_read_result_with_instance(
             // DirectAsk to hand it to -- but it was already fail-closed
             // validated (nonzero) by the parser.
             let _ = (payload, request_id);
-            send_ask_nack(
+            send_ask_nack_nonblocking(
                 registry,
                 peer_addr,
+                response_connection,
                 correlation_id,
                 crate::framing::AskNackReason::NoDispatcher,
-            )
-            .await;
+            );
         }
         MessageReadResult::DirectResponse {
             correlation_id,
@@ -1928,6 +2027,154 @@ pub(crate) async fn process_read_result_with_instance(
     }
 
     Ok(())
+}
+
+fn resolve_response_stream_handle(
+    registry: &Arc<GossipRegistry>,
+    peer_addr: SocketAddr,
+    response_connection: Option<&Arc<crate::connection_pool::LockFreeConnection>>,
+) -> Option<Arc<crate::connection_pool::LockFreeStreamHandle>> {
+    if let Some(handle) = response_connection.and_then(|conn| conn.stream_handle.as_ref().cloned())
+    {
+        return Some(handle);
+    }
+    let pool = &registry.connection_pool;
+    if let Some(peer_id) = pool.get_peer_id_by_addr(&peer_addr)
+        && let Some(conn) = pool.get_connection_by_peer_id(&peer_id)
+        && let Some(handle) = conn.stream_handle.as_ref().cloned()
+    {
+        return Some(handle);
+    }
+    pool.get_connection_by_addr(&peer_addr)
+        .and_then(|conn| conn.stream_handle.as_ref().cloned())
+}
+
+/// Non-blocking ask NACK emission safe to invoke directly on `io_task`.
+/// Routes through `immediate_write_queue` first so a saturated `write_queue`
+/// can never self-deadlock `io_task` on `write_queue.push().await`.
+fn send_ask_nack_nonblocking(
+    registry: &Arc<GossipRegistry>,
+    peer_addr: SocketAddr,
+    response_connection: Option<&Arc<crate::connection_pool::LockFreeConnection>>,
+    correlation_id: u32,
+    reason: crate::framing::AskNackReason,
+) {
+    if let Some(stream_handle) =
+        resolve_response_stream_handle(registry, peer_addr, response_connection)
+    {
+        if let Err(e) = stream_handle.try_write_ask_nack_immediate(correlation_id, reason) {
+            warn!(
+                peer = %peer_addr,
+                error = %e,
+                correlation_id,
+                "Failed to enqueue non-blocking ask NACK"
+            );
+        }
+    } else {
+        warn!(
+            peer = %peer_addr,
+            correlation_id,
+            "No stream handle found for non-blocking ask NACK"
+        );
+    }
+}
+
+/// Non-blocking inline response emission safe to invoke directly on `io_task`.
+fn send_inline_response_nonblocking(
+    registry: &Arc<GossipRegistry>,
+    peer_addr: SocketAddr,
+    response_connection: Option<&Arc<crate::connection_pool::LockFreeConnection>>,
+    correlation_id: u32,
+    response: bytes::Bytes,
+) {
+    if let Some(stream_handle) =
+        resolve_response_stream_handle(registry, peer_addr, response_connection)
+    {
+        if let Err(e) = stream_handle.try_write_inline_response_immediate(correlation_id, response)
+        {
+            warn!(
+                peer = %peer_addr,
+                error = %e,
+                correlation_id,
+                "Failed to enqueue non-blocking inline response"
+            );
+        }
+    } else {
+        warn!(
+            peer = %peer_addr,
+            correlation_id,
+            "No stream handle found for non-blocking inline response"
+        );
+    }
+}
+
+/// Non-blocking aligned inline response emission safe to invoke directly on
+/// `io_task`. Falls back to `send_inline_response_aligned` only when no
+/// `LockFreeStreamHandle` exists.
+async fn send_inline_response_aligned_nonblocking(
+    registry: &Arc<GossipRegistry>,
+    peer_addr: SocketAddr,
+    response_connection: Option<&Arc<crate::connection_pool::LockFreeConnection>>,
+    correlation_id: u32,
+    response: crate::AlignedBytes,
+) {
+    if let Some(stream_handle) =
+        resolve_response_stream_handle(registry, peer_addr, response_connection)
+    {
+        if let Err(e) =
+            stream_handle.try_write_inline_response_immediate(correlation_id, response.into_bytes())
+        {
+            warn!(
+                peer = %peer_addr,
+                error = %e,
+                correlation_id,
+                "Failed to enqueue non-blocking aligned inline response"
+            );
+        }
+    } else {
+        send_inline_response_aligned(registry, peer_addr, correlation_id, response).await;
+    }
+}
+
+/// Non-blocking pooled inline response emission safe to invoke directly on
+/// `io_task`. Falls back to `send_pooled_response` only when no
+/// `LockFreeStreamHandle` exists.
+async fn send_pooled_response_nonblocking(
+    registry: &Arc<GossipRegistry>,
+    peer_addr: SocketAddr,
+    response_connection: Option<&Arc<crate::connection_pool::LockFreeConnection>>,
+    correlation_id: u32,
+    payload: crate::typed::PooledPayload,
+    prefix: Option<[u8; 16]>,
+    payload_len: usize,
+) {
+    if let Some(stream_handle) =
+        resolve_response_stream_handle(registry, peer_addr, response_connection)
+    {
+        if let Err(e) = stream_handle.try_write_pooled_response_immediate(
+            correlation_id,
+            payload,
+            prefix,
+            payload_len,
+        ) {
+            warn!(
+                peer = %peer_addr,
+                error = %e,
+                correlation_id,
+                "Failed to enqueue non-blocking pooled response"
+            );
+        }
+    } else {
+        send_pooled_response(
+            registry,
+            peer_addr,
+            correlation_id,
+            payload,
+            prefix,
+            payload_len,
+        )
+        .await;
+    }
 }
 
 enum ResponseMode {
@@ -2122,7 +2369,13 @@ async fn handle_assembled_message(
                         ) {
                             send_streaming_response(registry, peer_addr, corr_id, response).await;
                         } else {
-                            send_inline_response(registry, peer_addr, corr_id, response).await;
+                            send_inline_response_nonblocking(
+                                registry,
+                                peer_addr,
+                                response_connection,
+                                corr_id,
+                                response,
+                            );
                         }
                     }
                     ActorResponse::Aligned(response) => {
@@ -2135,8 +2388,14 @@ async fn handle_assembled_message(
                             let bytes = response.into_bytes();
                             send_streaming_response(registry, peer_addr, corr_id, bytes).await;
                         } else {
-                            send_inline_response_aligned(registry, peer_addr, corr_id, response)
-                                .await;
+                            send_inline_response_aligned_nonblocking(
+                                registry,
+                                peer_addr,
+                                response_connection,
+                                corr_id,
+                                response,
+                            )
+                            .await;
                         }
                     }
                     ActorResponse::Pooled {
@@ -2170,9 +2429,10 @@ async fn handle_assembled_message(
 
                             send_streaming_response(registry, peer_addr, corr_id, bytes).await;
                         } else {
-                            send_pooled_response(
+                            send_pooled_response_nonblocking(
                                 registry,
                                 peer_addr,
+                                response_connection,
                                 corr_id,
                                 payload,
                                 prefix,
@@ -2188,8 +2448,13 @@ async fn handle_assembled_message(
         Err(e) => {
             // Only NACK asks (non-zero correlation_id); a tell has no waiter.
             if corr_id != 0 {
-                crate::handle::send_ask_nack(registry, peer_addr, corr_id, e.ask_nack_reason())
-                    .await;
+                send_ask_nack_nonblocking(
+                    registry,
+                    peer_addr,
+                    response_connection,
+                    corr_id,
+                    e.ask_nack_reason(),
+                );
             }
         }
     }
@@ -3893,5 +4158,485 @@ mod tests {
         let a = state.commit_v5_chunk(a1).unwrap().unwrap();
         assert_eq!(a.payload.as_ref(), b"abcd");
         assert_eq!(b.payload.as_ref(), b"1234");
+    }
+
+    /// REMOTE-5 / A2: `process_read_result_with_instance` can run on `io_task`
+    /// itself, so a DirectAsk NACK must never suspend awaiting a full
+    /// `write_queue`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn qa_r3_process_read_result_direct_ask_nack_never_blocks_on_full_write_queue() {
+        let addr: SocketAddr = "127.0.0.1:49311".parse().unwrap();
+        let config = crate::GossipConfig {
+            key_pair: Some(crate::KeyPair::new_for_testing("qa-r3-direct-ask-nack")),
+            ..Default::default()
+        };
+        let registry = Arc::new(crate::registry::GossipRegistry::<()>::new(addr, config));
+        let (io, mut peer_io) = tokio::io::duplex(4096);
+        let (stream_handle, writer_task, _) = crate::connection_pool::LockFreeStreamHandle::new(
+            io,
+            addr,
+            crate::connection_pool::ChannelId::Global,
+            crate::connection_pool::BufferConfig::default().with_write_queue_capacity(128),
+            None,
+            None,
+        );
+        let stream_handle = Arc::new(stream_handle);
+        let mut conn = crate::connection_pool::LockFreeConnection::new(
+            addr,
+            crate::connection_pool::ConnectionDirection::Inbound,
+        );
+        conn.stream_handle = Some(stream_handle.clone());
+        conn.set_state(crate::connection_pool::ConnectionState::Connected);
+        let peer_id = crate::KeyPair::new_for_testing("qa-r3-direct-ask-peer").peer_id();
+        registry
+            .connection_pool
+            .add_connection_by_peer_id(peer_id, addr, Arc::new(conn));
+
+        // Saturate write_queue synchronously before the writer task is polled.
+        let pad_header = crate::framing::write_gossip_frame_prefix(4);
+        let mut pad = Vec::with_capacity(pad_header.len() + 4);
+        pad.extend_from_slice(&pad_header);
+        pad.extend_from_slice(b"pads");
+        let pad = bytes::Bytes::from(pad);
+        while stream_handle.write_bytes_nonblocking(pad.clone()).is_ok() {}
+
+        let pool = Arc::new(crate::AlignedBytesPool::default());
+        let mut streaming_state = StreamingState::new();
+        let mut fut = Box::pin(process_read_result_with_instance(
+            MessageReadResult::DirectAsk {
+                correlation_id: 7711,
+                request_id: 1,
+                payload: crate::AlignedBytes::from_pooled_slice(b"req", pool),
+            },
+            &mut streaming_state,
+            &registry,
+            addr,
+            addr,
+            None,
+            None,
+            None,
+            None,
+        ));
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let polled = fut.as_mut().poll(&mut cx);
+        assert!(
+            matches!(polled, std::task::Poll::Ready(Ok(()))),
+            "DirectAsk NACK must complete without suspending on a full write_queue, got {polled:?}"
+        );
+        drop(fut);
+
+        // Once writer runs, the NACK must arrive first via immediate_write_queue.
+        let mut frame = [0u8; crate::framing::ASK_RESPONSE_FRAME_HEADER_LEN];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            peer_io.read_exact(&mut frame),
+        )
+        .await
+        .expect("NACK must arrive via immediate lane")
+        .expect("read NACK frame");
+        let control = crate::framing::decode_control(frame[..4].try_into().unwrap()).unwrap();
+        assert_eq!(control.kind, crate::framing::WireKind::Response);
+        assert_eq!(u32::from_be_bytes(frame[4..8].try_into().unwrap()), 7711);
+        assert_eq!(
+            crate::framing::ask_nack_reason(&frame[4..]),
+            Some(crate::framing::AskNackReason::NoDispatcher)
+        );
+        stream_handle.shutdown();
+        writer_task.abort();
+    }
+
+    /// REMOTE-5 / A2: `handle_assembled_message` inline response & error NACK
+    /// must never suspend awaiting a full `write_queue`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn qa_r3_process_read_result_actor_ask_inline_response_and_nack_never_block_on_full_write_queue()
+     {
+        struct TestHandler;
+        impl crate::registry::ActorMessageHandlerSync for TestHandler {
+            fn handle_actor_message_sync(
+                &self,
+                actor_id: u64,
+                _type_hash: u32,
+                _payload: crate::AlignedBytes,
+                _correlation_id: Option<u32>,
+            ) -> Result<Option<crate::registry::ActorResponse>> {
+                if actor_id == 1 {
+                    Ok(Some(crate::registry::ActorResponse::Bytes(
+                        bytes::Bytes::from_static(b"ok"),
+                    )))
+                } else {
+                    Err(GossipError::ActorNotFound(format!("actor-{actor_id}")))
+                }
+            }
+        }
+
+        let addr: SocketAddr = "127.0.0.1:49312".parse().unwrap();
+        let config = crate::GossipConfig {
+            key_pair: Some(crate::KeyPair::new_for_testing("qa-r3-actor-ask-nack")),
+            ..Default::default()
+        };
+        let registry = Arc::new(crate::registry::GossipRegistry::<()>::new(addr, config));
+        registry
+            .set_actor_message_handler_sync(Arc::new(TestHandler))
+            .await;
+
+        let (io, mut peer_io) = tokio::io::duplex(4096);
+        let (stream_handle, writer_task, _) = crate::connection_pool::LockFreeStreamHandle::new(
+            io,
+            addr,
+            crate::connection_pool::ChannelId::Global,
+            crate::connection_pool::BufferConfig::default().with_write_queue_capacity(128),
+            None,
+            None,
+        );
+        let stream_handle = Arc::new(stream_handle);
+        let mut conn = crate::connection_pool::LockFreeConnection::new(
+            addr,
+            crate::connection_pool::ConnectionDirection::Inbound,
+        );
+        conn.stream_handle = Some(stream_handle.clone());
+        conn.set_state(crate::connection_pool::ConnectionState::Connected);
+        let peer_id = crate::KeyPair::new_for_testing("qa-r3-actor-ask-peer").peer_id();
+        registry
+            .connection_pool
+            .add_connection_by_peer_id(peer_id, addr, Arc::new(conn));
+
+        let pad_header = crate::framing::write_gossip_frame_prefix(4);
+        let mut pad = Vec::with_capacity(pad_header.len() + 4);
+        pad.extend_from_slice(&pad_header);
+        pad.extend_from_slice(b"pads");
+        let pad = bytes::Bytes::from(pad);
+        while stream_handle.write_bytes_nonblocking(pad.clone()).is_ok() {}
+
+        let pool = Arc::new(crate::AlignedBytesPool::default());
+        let mut streaming_state = StreamingState::new();
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        // 1) Inline response path (actor_id = 1)
+        let mut resp_fut = Box::pin(process_read_result_with_instance(
+            MessageReadResult::Actor {
+                msg_type: crate::MessageType::ActorAsk as u8,
+                correlation_id: 8801,
+                actor_id: 1,
+                type_hash: 1,
+                request_id: None,
+                schema_hash: None,
+                payload: crate::AlignedBytes::from_pooled_slice(b"ask1", pool.clone()),
+            },
+            &mut streaming_state,
+            &registry,
+            addr,
+            addr,
+            None,
+            None,
+            None,
+            None,
+        ));
+        let polled = resp_fut.as_mut().poll(&mut cx);
+        assert!(
+            matches!(polled, std::task::Poll::Ready(Ok(()))),
+            "inline response must not suspend on full write_queue, got {polled:?}"
+        );
+        drop(resp_fut);
+
+        // 2) Error NACK path (actor_id = 2)
+        let mut nack_fut = Box::pin(process_read_result_with_instance(
+            MessageReadResult::Actor {
+                msg_type: crate::MessageType::ActorAsk as u8,
+                correlation_id: 8802,
+                actor_id: 2,
+                type_hash: 1,
+                request_id: None,
+                schema_hash: None,
+                payload: crate::AlignedBytes::from_pooled_slice(b"ask2", pool),
+            },
+            &mut streaming_state,
+            &registry,
+            addr,
+            addr,
+            None,
+            None,
+            None,
+            None,
+        ));
+        let polled = nack_fut.as_mut().poll(&mut cx);
+        assert!(
+            matches!(polled, std::task::Poll::Ready(Ok(()))),
+            "error NACK must not suspend on full write_queue, got {polled:?}"
+        );
+        drop(nack_fut);
+
+        // Verify both frames arrive ahead of the saturated write_queue via immediate lane.
+        let mut hdr1 = [0u8; crate::framing::ASK_RESPONSE_FRAME_HEADER_LEN];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            peer_io.read_exact(&mut hdr1),
+        )
+        .await
+        .expect("inline response must arrive")
+        .expect("read hdr1");
+        assert_eq!(u32::from_be_bytes(hdr1[4..8].try_into().unwrap()), 8801);
+        let mut body1 = [0u8; 2];
+        peer_io.read_exact(&mut body1).await.unwrap();
+        assert_eq!(&body1, b"ok");
+
+        let mut hdr2 = [0u8; crate::framing::ASK_RESPONSE_FRAME_HEADER_LEN];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            peer_io.read_exact(&mut hdr2),
+        )
+        .await
+        .expect("NACK must arrive")
+        .expect("read hdr2");
+        assert_eq!(u32::from_be_bytes(hdr2[4..8].try_into().unwrap()), 8802);
+        assert!(crate::framing::ask_nack_reason(&hdr2[4..]).is_some());
+
+        stream_handle.shutdown();
+        writer_task.abort();
+    }
+
+    /// PR #265 [P1]: When BOTH `immediate_write_queue` and `write_queue` are
+    /// full during a protocol reply or ask NACK, the connection must be
+    /// deterministically retired instead of silently dropping the terminal
+    /// outcome while leaving the remote peer open to hang until timeout.
+    #[tokio::test(flavor = "current_thread")]
+    async fn qa_r3_double_full_write_queues_retire_connection_instead_of_dropping_reply_or_nack() {
+        struct ReplyKindHandler;
+        impl crate::registry::ActorMessageHandlerSync for ReplyKindHandler {
+            fn handle_actor_message_sync(
+                &self,
+                actor_id: u64,
+                _type_hash: u32,
+                _payload: crate::AlignedBytes,
+                _correlation_id: Option<u32>,
+            ) -> Result<Option<crate::registry::ActorResponse>> {
+                match actor_id {
+                    1 => Ok(Some(crate::registry::ActorResponse::Bytes(
+                        bytes::Bytes::from_static(b"ok"),
+                    ))),
+                    2 => {
+                        let payload =
+                            crate::typed::PooledPayload::try_from_pooled_bytes(2, |buf| {
+                                buf.extend_from_slice(b"ok");
+                            })
+                            .expect("test pooled payload");
+                        Ok(Some(crate::registry::ActorResponse::Pooled {
+                            payload,
+                            prefix: None,
+                            payload_len: 2,
+                        }))
+                    }
+                    _ => Err(GossipError::ActorNotFound(format!("actor-{actor_id}"))),
+                }
+            }
+        }
+
+        async fn run_case(port: u16, msg: MessageReadResult) {
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            let config = crate::GossipConfig {
+                key_pair: Some(crate::KeyPair::new_for_testing(format!(
+                    "qa-r3-double-full-{port}"
+                ))),
+                ..Default::default()
+            };
+            let registry = Arc::new(crate::registry::GossipRegistry::<()>::new(addr, config));
+            registry
+                .set_actor_message_handler_sync(Arc::new(ReplyKindHandler))
+                .await;
+
+            let (io, _peer_io) = tokio::io::duplex(4096);
+            let (stream_handle, writer_task, _) = crate::connection_pool::LockFreeStreamHandle::new(
+                io,
+                addr,
+                crate::connection_pool::ChannelId::Global,
+                crate::connection_pool::BufferConfig::default().with_write_queue_capacity(128),
+                None,
+                None,
+            );
+            let stream_handle = Arc::new(stream_handle);
+            let mut conn = crate::connection_pool::LockFreeConnection::new(
+                addr,
+                crate::connection_pool::ConnectionDirection::Inbound,
+            );
+            conn.stream_handle = Some(stream_handle.clone());
+            conn.set_state(crate::connection_pool::ConnectionState::Connected);
+            let peer_id =
+                crate::KeyPair::new_for_testing(format!("qa-r3-double-full-peer-{port}")).peer_id();
+            registry
+                .connection_pool
+                .add_connection_by_peer_id(peer_id, addr, Arc::new(conn));
+
+            // Saturate BOTH `write_queue` and `immediate_write_queue` before
+            // the current-thread writer task is polled.
+            let pad_header = crate::framing::write_gossip_frame_prefix(4);
+            let mut pad = Vec::with_capacity(pad_header.len() + 4);
+            pad.extend_from_slice(&pad_header);
+            pad.extend_from_slice(b"pads");
+            let pad = bytes::Bytes::from(pad);
+            while stream_handle.write_bytes_nonblocking(pad.clone()).is_ok() {}
+            // Fill `immediate_write_queue` to its exact capacity (128) without
+            // triggering overflow yet.
+            for imm_id in 1..=128u32 {
+                stream_handle
+                    .try_write_ask_nack_immediate(
+                        imm_id,
+                        crate::framing::AskNackReason::Backpressure,
+                    )
+                    .expect("128 immediate entries fit within immediate_write_queue capacity");
+            }
+            // Connection must still be live (WriteQueueFull, NOT Shutdown) right
+            // before the overflowing terminal reply/NACK arrives.
+            assert!(
+                matches!(
+                    stream_handle.write_bytes_nonblocking(pad.clone()),
+                    Err(GossipError::WriteQueueFull)
+                ),
+                "connection must still be live with write_queue full before overflow"
+            );
+
+            let mut streaming_state = StreamingState::new();
+            let mut fut = Box::pin(process_read_result_with_instance(
+                msg,
+                &mut streaming_state,
+                &registry,
+                addr,
+                addr,
+                None,
+                None,
+                None,
+                None,
+            ));
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            let polled = fut.as_mut().poll(&mut cx);
+            assert!(
+                matches!(polled, std::task::Poll::Ready(Ok(()))),
+                "reply/NACK on double-full queues must not suspend io_task, got {polled:?}"
+            );
+            drop(fut);
+
+            // Both queues were saturated, so the connection must be retired
+            // rather than silently dropping the reply while staying open.
+            tokio::time::timeout(std::time::Duration::from_millis(500), writer_task)
+                .await
+                .expect(
+                    "double-full queue overflow on terminal reply/NACK must deterministically retire the connection",
+                )
+                .expect("retired writer task exits cleanly");
+        }
+
+        let pool = Arc::new(crate::AlignedBytesPool::default());
+        // 1) DirectAsk NACK path
+        run_case(
+            49351,
+            MessageReadResult::DirectAsk {
+                correlation_id: 9101,
+                request_id: 1,
+                payload: crate::AlignedBytes::from_pooled_slice(b"req", pool.clone()),
+            },
+        )
+        .await;
+        // 2) Inline Bytes response path
+        run_case(
+            49352,
+            MessageReadResult::Actor {
+                msg_type: crate::MessageType::ActorAsk as u8,
+                correlation_id: 9102,
+                actor_id: 1,
+                type_hash: 1,
+                request_id: None,
+                schema_hash: None,
+                payload: crate::AlignedBytes::from_pooled_slice(b"req", pool.clone()),
+            },
+        )
+        .await;
+        // 3) Inline Pooled response path
+        run_case(
+            49353,
+            MessageReadResult::Actor {
+                msg_type: crate::MessageType::ActorAsk as u8,
+                correlation_id: 9103,
+                actor_id: 2,
+                type_hash: 1,
+                request_id: None,
+                schema_hash: None,
+                payload: crate::AlignedBytes::from_pooled_slice(b"req", pool),
+            },
+        )
+        .await;
+    }
+
+    /// C-06c: starting a large V5 stream must cap initial allocation at 64 KiB
+    /// instead of eagerly allocating/zero-filling the full declared size, and
+    /// grow cleanly while preserving 16-byte payload alignment on completion.
+    #[test]
+    fn qa_r3_incremental_stream_allocation_caps_initial_buffer_and_preserves_alignment() {
+        let mut state = StreamingState::new();
+        let pool = Arc::new(crate::AlignedBytesPool::new(2));
+        let total_size = 512 * 1024; // 512 KiB (> 64 KiB)
+        let chunk_size = 128 * 1024;
+        let res0 = state
+            .begin_v5_stream(
+                crate::StreamHeader {
+                    stream_id: 9001,
+                    total_size: total_size as u64,
+                    chunk_size: chunk_size as u32,
+                    chunk_index: 0,
+                    type_hash: 7,
+                    actor_id: 9,
+                },
+                11,
+                pool,
+                false,
+                chunk_size,
+            )
+            .expect("begin large stream");
+
+        let initial_alloc = state
+            .active_streams
+            .get(&9001)
+            .expect("stream active")
+            .buffer
+            .as_ref()
+            .len();
+        assert!(
+            initial_alloc <= 64 * 1024,
+            "initial stream buffer allocation ({initial_alloc}) must be capped at 64 KiB for {total_size}-byte stream"
+        );
+
+        // Fill all 4 chunks incrementally (just like ReadStreamPayload).
+        let mut expected = Vec::with_capacity(total_size);
+        for chunk_idx in 0..4u32 {
+            let res = if chunk_idx == 0 {
+                res0
+            } else {
+                state.reserve_v5_chunk(9001, chunk_idx, chunk_size).unwrap()
+            };
+            let fill = (chunk_idx as u8).wrapping_add(0x31);
+            let mut read = 0usize;
+            while read < res.len() {
+                let target = state.v5_chunk_target(res, read).unwrap();
+                assert!(!target.is_empty());
+                target.fill(fill);
+                let n = target.len();
+                read += n;
+                state.record_v5_chunk_progress(res, n);
+            }
+            expected.extend(std::iter::repeat_n(fill, chunk_size));
+            let done = state.commit_v5_chunk(res).unwrap();
+            if chunk_idx < 3 {
+                assert!(done.is_none());
+            } else {
+                let completed = done.expect("final chunk completes stream");
+                assert_eq!(completed.payload.len(), total_size);
+                assert_eq!(
+                    (completed.payload.as_ref().as_ptr() as usize) % crate::PAYLOAD_ALIGNMENT,
+                    0,
+                    "completed stream payload must remain 16-byte aligned"
+                );
+                assert_eq!(completed.payload.as_ref(), expected.as_slice());
+            }
+        }
     }
 }
