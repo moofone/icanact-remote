@@ -3446,12 +3446,23 @@ impl LockFreeStreamHandle {
                 // that happens, advance the cursor and retry the other lanes;
                 // no wakeup or command is lost.
                 loop {
+                    let has_ready_abort = match outbound_stream_tracker
+                        .has_ready_wire_abort(&aborted_streams)
+                    {
+                        Ok(ready) => ready,
+                        Err(SuppressionTableOverflow) => {
+                            warn!(
+                                peer = ?read_context.as_ref().map(|c| c.peer_addr),
+                                "outbound stream suppression table overflow; retiring connection"
+                            );
+                            return;
+                        }
+                    };
                     let lane = streaming_rotation.choose(
                         !yielded_stream_cmd.is_empty(),
                         !reply_slots.ready.is_empty(),
                         local_streaming_queue.has_pending(),
-                        streaming_queue.has_pending()
-                            || outbound_stream_tracker.has_ready_wire_abort(&aborted_streams),
+                        streaming_queue.has_pending() || has_ready_abort,
                     );
                     let Some(lane) = lane else { break None };
                     let pending = match lane {
@@ -3486,7 +3497,6 @@ impl LockFreeStreamHandle {
                                 }
                             }
                             let Some(cmd) = streaming_queue.pop() else {
-                                outbound_stream_tracker.prune_stale_when_queue_empty(true);
                                 break None;
                             };
                             match outbound_stream_tracker
@@ -5213,9 +5223,6 @@ impl LockFreeStreamHandle {
                             }
                         }
                     }
-                    outbound_stream_tracker.prune_stale_when_queue_empty(
-                        pending_stream_cmd.is_none() && !streaming_queue.has_pending(),
-                    );
                     if pending_stream_cmd.is_none()
                         && let Some(record) = reply_slots.pop_ready()
                     {
@@ -5744,9 +5751,6 @@ impl LockFreeStreamHandle {
                             }
                         }
                     }
-                    outbound_stream_tracker.prune_stale_when_queue_empty(
-                        pending_stream_cmd.is_none() && !streaming_queue.has_pending(),
-                    );
                     let reply_ready_notify = reply_slots.notify();
                     tokio::select! {
                         _ = reply_ready_notify.notified() => {}
@@ -11801,6 +11805,94 @@ mod qa_r3_writer_duplex_control_tests {
             "oversized ask must not be buffered in deferred hold slot"
         );
         assert_eq!(queue.pending_ask_nack_count(), PENDING_ASK_NACK_CAP);
+    }
+
+    /// PR #265 [P1]: An abort recorded while `streaming_queue` is empty must
+    /// NOT be pruned on empty-queue turns before the stream's `StreamStart`
+    /// arrives, and suppression must likewise survive empty-queue gaps between
+    /// `StreamStart` and `StreamData`. Neither frame may hit the wire.
+    #[tokio::test]
+    async fn qa_r3_pending_abort_survives_empty_queue_before_stream_start_and_data() {
+        let (io, mut peer) = tokio::io::duplex(4096);
+        let (writer, task, _) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:49348".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+
+        let stream_id = 4242u32;
+
+        // 1) Record abort while streaming_queue is completely empty.
+        writer.abort_stream(stream_id, 7).await.unwrap();
+
+        // Force the IO task through empty-queue pre-park turns (absorbing
+        // aborted_streams while streaming_queue is empty) by exchanging a
+        // probe tell after a brief pause for the pre-park drain to run.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let send_probe = |corr: u32| {
+            let hdr = crate::framing::try_write_actor_tell_header(corr as u64, 1, 2).unwrap();
+            writer.write_header_and_payload_control_inline(
+                hdr,
+                16,
+                bytes::Bytes::from_static(b"ok"),
+            )
+        };
+        async fn read_expect_tell(peer: &mut tokio::io::DuplexStream) {
+            let mut ctrl = [0u8; 4];
+            tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut ctrl))
+                .await
+                .expect("probe tell header must arrive")
+                .unwrap();
+            let decoded = crate::framing::decode_control(ctrl).unwrap();
+            assert_eq!(
+                decoded.kind,
+                crate::framing::WireKind::ActorTell,
+                "aborted stream must never emit {:?} onto the wire",
+                decoded.kind
+            );
+            let mut body = vec![0u8; decoded.body_len];
+            tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut body))
+                .await
+                .expect("probe tell body must arrive")
+                .unwrap();
+        }
+
+        send_probe(1).await.unwrap();
+        read_expect_tell(&mut peer).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 2) Now StreamStart arrives after empty-queue turns -> must be suppressed.
+        let start_cmd = StreamingCommand::VectoredWrite(VectoredSendItem {
+            header: InlineFrameHeader::from_array(
+                crate::framing::try_write_stream_request_start_header(stream_id, 1, 32, 2, 3, 16)
+                    .unwrap(),
+            ),
+            payload: bytes::Bytes::from(vec![0x11u8; 16]),
+        });
+        writer.streaming_queue.push(start_cmd).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        send_probe(2).await.unwrap();
+        read_expect_tell(&mut peer).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 3) Now StreamData arrives after another empty-queue gap -> must ALSO
+        // stay suppressed (never emitted as orphaned StreamData).
+        let data_cmd = StreamingCommand::VectoredWrite(VectoredSendItem {
+            header: InlineFrameHeader::from_array(
+                crate::framing::try_write_stream_data_header(false, stream_id, 1, 16).unwrap(),
+            ),
+            payload: bytes::Bytes::from(vec![0x22u8; 16]),
+        });
+        writer.streaming_queue.push(data_cmd).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        send_probe(3).await.unwrap();
+        read_expect_tell(&mut peer).await;
+
+        writer.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 }
 

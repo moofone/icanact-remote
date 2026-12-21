@@ -890,18 +890,30 @@ impl AbortedStreams {
         true
     }
 
-    fn drain_into(&self, dst: &mut std::collections::HashMap<u32, u32>) {
+    fn drain_into_bounded(
+        &self,
+        dst: &mut std::collections::HashMap<u32, u32>,
+        suppressed: &std::collections::HashSet<u32>,
+    ) -> std::result::Result<(), SuppressionTableOverflow> {
         if !self.has_pending.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
         let mut guard = self
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (stream_id, reason) in guard.drain() {
-            dst.entry(stream_id).or_insert(reason);
+            if suppressed.contains(&stream_id) || dst.contains_key(&stream_id) {
+                continue;
+            }
+            if dst.len() >= MAX_ABORTED_STREAMS_CAP {
+                self.has_pending.store(false, Ordering::Release);
+                return Err(SuppressionTableOverflow);
+            }
+            dst.insert(stream_id, reason);
         }
         self.has_pending.store(false, Ordering::Release);
+        Ok(())
     }
 
     fn clear(&self) {
@@ -958,26 +970,28 @@ fn inspect_outbound_v5_chunk(command: &StreamingCommand) -> Option<OutboundV5Chu
     }
 }
 
-/// Returned when `OutboundStreamTracker::suppressed` reaches
-/// `MAX_ABORTED_STREAMS_CAP` while queued commands may still remain in
-/// `streaming_queue`. Callers must fail closed (retire the connection) rather
-/// than evicting an older stream ID and risking orphaned `StreamData` frames.
+/// Returned when `OutboundStreamTracker`'s bounded abort/suppression tables
+/// (`pending_aborts` or `suppressed`) reach `MAX_ABORTED_STREAMS_CAP`.
+/// Callers must fail closed (retire the connection) rather than evicting or
+/// dropping abort state and risking live/orphaned frames for cancelled streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SuppressionTableOverflow;
 
 /// Writer-owned tracker for active outbound V5 streams and out-of-band aborts.
 ///
 /// Guarantees exact causal ordering:
-/// - If a stream is aborted BEFORE its `StreamStart` reaches the wire, all of
-///   its queued chunks are dropped with zero wire traffic.
+/// - If a stream is aborted BEFORE its `StreamStart` reaches the wire (even if
+///   `streaming_queue` is temporarily empty before `StreamStart` is pushed),
+///   its pending abort is retained until `StreamStart` is observed and
+///   suppressed, dropping all chunks with zero wire traffic.
 /// - If a stream is aborted AFTER its `StreamStart` reached the wire (and
 ///   before its final chunk completed), remaining queued `StreamData` chunks
 ///   are dropped and exactly one `StreamAbort` is emitted at the next frame
 ///   boundary.
-/// - Suppression entries are retained until `streaming_queue` drains empty;
-///   exceeding `MAX_ABORTED_STREAMS_CAP` while queued chunks remain returns
-///   `Err(SuppressionTableOverflow)` so the writer fails closed instead of
-///   evicting an entry and emitting orphaned `StreamData`.
+/// - Both `pending_aborts` and `suppressed` are retained until retired or
+///   connection teardown (never pruned on queue emptiness); exceeding
+///   `MAX_ABORTED_STREAMS_CAP` returns `Err(SuppressionTableOverflow)` so the
+///   writer fails closed instead of evicting entries.
 struct OutboundStreamTracker {
     started_on_wire: std::collections::HashMap<u32, usize>,
     pending_aborts: std::collections::HashMap<u32, u32>,
@@ -993,8 +1007,11 @@ impl OutboundStreamTracker {
         }
     }
 
-    fn absorb(&mut self, aborted: &AbortedStreams) {
-        aborted.drain_into(&mut self.pending_aborts);
+    fn absorb(
+        &mut self,
+        aborted: &AbortedStreams,
+    ) -> std::result::Result<(), SuppressionTableOverflow> {
+        aborted.drain_into_bounded(&mut self.pending_aborts, &self.suppressed)
     }
 
     fn suppress(&mut self, stream_id: u32) -> std::result::Result<(), SuppressionTableOverflow> {
@@ -1014,7 +1031,7 @@ impl OutboundStreamTracker {
         &mut self,
         aborted: &AbortedStreams,
     ) -> std::result::Result<Option<(u32, u32)>, SuppressionTableOverflow> {
-        self.absorb(aborted);
+        self.absorb(aborted)?;
         if self.pending_aborts.is_empty() || self.started_on_wire.is_empty() {
             return Ok(None);
         }
@@ -1035,25 +1052,29 @@ impl OutboundStreamTracker {
         Ok(Some((target_id, reason)))
     }
 
-    fn has_ready_wire_abort(&mut self, aborted: &AbortedStreams) -> bool {
-        self.absorb(aborted);
-        !self.pending_aborts.is_empty()
+    fn has_ready_wire_abort(
+        &mut self,
+        aborted: &AbortedStreams,
+    ) -> std::result::Result<bool, SuppressionTableOverflow> {
+        self.absorb(aborted)?;
+        Ok(!self.pending_aborts.is_empty()
             && self
                 .pending_aborts
                 .keys()
-                .any(|id| self.started_on_wire.contains_key(id))
+                .any(|id| self.started_on_wire.contains_key(id)))
     }
 
     /// Returns `Ok(true)` if a freshly popped `StreamingCommand` from
     /// `streaming_queue` belongs to an aborted stream and must be dropped
     /// without writing to the wire, or `Err(SuppressionTableOverflow)` if the
-    /// bounded suppression table is full and the connection must fail closed.
+    /// bounded abort/suppression table is full and the connection must fail
+    /// closed.
     fn should_skip_queued_command(
         &mut self,
         aborted: &AbortedStreams,
         command: &StreamingCommand,
     ) -> std::result::Result<bool, SuppressionTableOverflow> {
-        self.absorb(aborted);
+        self.absorb(aborted)?;
         let Some(meta) = inspect_outbound_v5_chunk(command) else {
             return Ok(false);
         };
@@ -1130,20 +1151,6 @@ impl OutboundStreamTracker {
                         }
                     }
                 }
-            }
-        }
-    }
-
-    /// Prune stale pending aborts and suppression entries only once no queued
-    /// commands remain in `streaming_queue` or `pending_stream_cmd`.
-    fn prune_stale_when_queue_empty(&mut self, queue_empty: bool) {
-        if queue_empty {
-            if !self.pending_aborts.is_empty() {
-                self.pending_aborts
-                    .retain(|id, _| self.started_on_wire.contains_key(id));
-            }
-            if !self.suppressed.is_empty() {
-                self.suppressed.clear();
             }
         }
     }
