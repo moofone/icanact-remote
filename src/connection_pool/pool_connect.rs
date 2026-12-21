@@ -955,10 +955,11 @@ impl<T> ConnectionPool<T> {
         owner
     }
 
-    pub(crate) fn publish_current_peer_connection(
+    fn connection_peer_id_matches_target(
         &self,
         peer_id: &crate::PeerId,
-        connection: Arc<LockFreeConnection>,
+        connection: &LockFreeConnection,
+        op: &str,
     ) -> bool {
         if let Some(authed) = connection.authenticated_peer_id.as_ref()
             && authed != peer_id
@@ -967,8 +968,36 @@ impl<T> ConnectionPool<T> {
                 target_peer_id = %peer_id,
                 authenticated_peer_id = %authed,
                 addr = %connection.addr,
+                op,
                 "CONNECTION POOL: Refusing to publish connection with mismatched authenticated PeerId"
             );
+            return false;
+        }
+        if let Some(embedded) = connection.embedded_peer_id.as_ref()
+            && embedded != peer_id
+        {
+            error!(
+                target_peer_id = %peer_id,
+                embedded_peer_id = %embedded,
+                addr = %connection.addr,
+                op,
+                "CONNECTION POOL: Refusing to publish connection with mismatched embedded PeerId"
+            );
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn publish_current_peer_connection(
+        &self,
+        peer_id: &crate::PeerId,
+        connection: Arc<LockFreeConnection>,
+    ) -> bool {
+        if !self.connection_peer_id_matches_target(
+            peer_id,
+            &connection,
+            "publish_current_peer_connection",
+        ) {
             return false;
         }
         let Some(permit) = self.begin_publication() else {
@@ -1037,15 +1066,11 @@ impl<T> ConnectionPool<T> {
         expected: Option<&Arc<LockFreeConnection>>,
         connection: Arc<LockFreeConnection>,
     ) -> std::result::Result<(), Option<Arc<LockFreeConnection>>> {
-        if let Some(authed) = connection.authenticated_peer_id.as_ref()
-            && authed != peer_id
-        {
-            error!(
-                target_peer_id = %peer_id,
-                authenticated_peer_id = %authed,
-                addr = %connection.addr,
-                "CONNECTION POOL: Refusing compare-and-publish with mismatched authenticated PeerId"
-            );
+        if !self.connection_peer_id_matches_target(
+            peer_id,
+            &connection,
+            "compare_and_publish_peer_connection",
+        ) {
             return Err(None);
         }
         // A terminally closed pool installs nothing. `Err(None)` is the

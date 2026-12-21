@@ -707,6 +707,39 @@ mod disconnect_delivery_tests {
         );
         drop(active_ask_slot);
     }
+
+    #[test]
+    fn publish_rejects_mismatched_embedded_peer_id_when_unauthenticated() {
+        let pool = ConnectionPool::<()>::new(4, Duration::from_secs(1));
+        let target_peer = crate::KeyPair::new_for_testing("r4-pub-target").peer_id();
+        let other_peer = crate::KeyPair::new_for_testing("r4-pub-other").peer_id();
+        let addr: SocketAddr = "127.0.0.1:41210".parse().unwrap();
+
+        let mut foreign = LockFreeConnection::new(addr, ConnectionDirection::Outbound);
+        foreign.authenticated_peer_id = None;
+        foreign.embedded_peer_id = Some(other_peer);
+        let foreign = Arc::new(foreign);
+
+        assert!(
+            !pool.publish_current_peer_connection(&target_peer, foreign.clone()),
+            "publish_current_peer_connection must reject mismatched embedded_peer_id even when authenticated_peer_id is None"
+        );
+        assert!(
+            pool.compare_and_publish_peer_connection(&target_peer, None, foreign)
+                .is_err(),
+            "compare_and_publish_peer_connection must reject mismatched embedded_peer_id even when authenticated_peer_id is None"
+        );
+        assert!(
+            pool.get_connection_by_peer_id(&target_peer).is_none(),
+            "target peer must not receive a connection carrying another peer's embedded_peer_id"
+        );
+        assert!(
+            pool.connections_by_peer
+                .read_sync(&target_peer, |_, _| ())
+                .is_none(),
+            "connections_by_peer must remain empty for target peer"
+        );
+    }
 }
 
 #[cfg(test)]

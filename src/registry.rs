@@ -11050,13 +11050,7 @@ impl<T: 'static> GossipRegistry<T> {
                 );
                 let max_clock_size = self.config.max_vector_clock_size;
                 for change in &combined {
-                    let clock = match change {
-                        RegistryChange::ActorAdded { location, .. } => &location.vector_clock,
-                        RegistryChange::ActorRemoved { vector_clock, .. } => vector_clock,
-                    };
-                    if clock.len() > max_clock_size {
-                        clock.compact(max_clock_size);
-                    }
+                    self.compact_registry_change_clock(change, max_clock_size);
                 }
                 let delta = HistoricalDelta {
                     sequence: gossip_state.gossip_sequence,
@@ -15219,6 +15213,55 @@ impl<T: 'static> GossipRegistry<T> {
             .collect()
     }
 
+    /// Compact a queued `RegistryChange`'s vector clock while preserving the
+    /// actor owner's clock component (and, for `ActorRemoved`, both the dead
+    /// actor's owner from `removed_actors` and `removing_node_id`) so stale
+    /// owner updates cannot bypass a peer-death tombstone after compaction.
+    fn compact_registry_change_clock(&self, change: &RegistryChange, max_clock_size: usize) {
+        match change {
+            RegistryChange::ActorAdded { location, .. } => {
+                if location.vector_clock.len() > max_clock_size {
+                    location
+                        .vector_clock
+                        .compact_keeping_owner(max_clock_size, location.node_id);
+                }
+            }
+            RegistryChange::ActorRemoved {
+                name,
+                vector_clock,
+                removing_node_id,
+                ..
+            } => {
+                if vector_clock.len() > max_clock_size {
+                    let owner_node_id = self
+                        .actor_state
+                        .removed_actors
+                        .read_sync(name.as_str(), |_, tombstone| tombstone.owner_node_id)
+                        .flatten()
+                        .or_else(|| {
+                            self.actor_state
+                                .known_actors
+                                .read_sync(name.as_str(), |_, loc| loc.node_id)
+                        })
+                        .or_else(|| {
+                            self.actor_state
+                                .local_actors
+                                .read_sync(name.as_str(), |_, loc| loc.node_id)
+                        });
+                    match owner_node_id {
+                        Some(owner) if owner != *removing_node_id => {
+                            vector_clock
+                                .compact_keeping_nodes(max_clock_size, &[owner, *removing_node_id]);
+                        }
+                        _ => {
+                            vector_clock.compact_keeping_owner(max_clock_size, *removing_node_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     async fn enforce_bounds(&self) {
         let mut gossip_state = self.gossip_state.lock().await;
 
@@ -15227,46 +15270,12 @@ impl<T: 'static> GossipRegistry<T> {
 
         // Compact vector clocks in pending changes (protecting each actor's owner)
         for change in &gossip_state.pending_changes {
-            match change {
-                RegistryChange::ActorAdded { location, .. } => {
-                    if location.vector_clock.len() > max_clock_size {
-                        location
-                            .vector_clock
-                            .compact_keeping_owner(max_clock_size, location.node_id);
-                    }
-                }
-                RegistryChange::ActorRemoved {
-                    vector_clock,
-                    removing_node_id,
-                    ..
-                } => {
-                    if vector_clock.len() > max_clock_size {
-                        vector_clock.compact_keeping_owner(max_clock_size, *removing_node_id);
-                    }
-                }
-            }
+            self.compact_registry_change_clock(change, max_clock_size);
         }
 
         // Compact vector clocks in urgent changes (protecting each actor's owner)
         for change in &gossip_state.urgent_changes {
-            match change {
-                RegistryChange::ActorAdded { location, .. } => {
-                    if location.vector_clock.len() > max_clock_size {
-                        location
-                            .vector_clock
-                            .compact_keeping_owner(max_clock_size, location.node_id);
-                    }
-                }
-                RegistryChange::ActorRemoved {
-                    vector_clock,
-                    removing_node_id,
-                    ..
-                } => {
-                    if vector_clock.len() > max_clock_size {
-                        vector_clock.compact_keeping_owner(max_clock_size, *removing_node_id);
-                    }
-                }
-            }
+            self.compact_registry_change_clock(change, max_clock_size);
         }
 
         // Bound `removed_actors` tombstones to 2 * max_known_actors (oldest first)
@@ -44006,6 +44015,112 @@ mod maintenance_queue_tests {
             Some("victim.svc.local:9000"),
             "authenticated owner must be able to populate initial dns_name on its known_peers entry"
         );
+
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn enforce_bounds_protects_dead_actor_owner_clock_in_pending_and_urgent_removals() {
+        let mut cfg = r4_config("r4-removal-owner-compact");
+        cfg.max_vector_clock_size = 4;
+        let registry = GossipRegistry::<()>::new(r4_addr(41080), cfg);
+
+        let removing_node = registry.peer_id.to_node_id();
+        let owner_node = r4_peer("r4-dead-actor-owner").to_node_id();
+        assert_ne!(removing_node, owner_node);
+
+        let make_peer_death_clock = || {
+            let vc = crate::VectorClock::new();
+            // Owner has the lowest clock component (1); removing_node has 2;
+            // five unrelated peers have much higher counters (100..104).
+            vc.advance_to(owner_node, 1);
+            vc.advance_to(removing_node, 2);
+            for i in 0..5u64 {
+                let other = r4_peer(&format!("r4-high-clock-peer-{i}")).to_node_id();
+                vc.advance_to(other, 100 + i);
+            }
+            vc
+        };
+
+        let pending_actor = "dead-peer-pending-actor".to_string();
+        let urgent_actor = "dead-peer-urgent-actor".to_string();
+
+        let pending_clock = make_peer_death_clock();
+        let urgent_clock = make_peer_death_clock();
+
+        let _ = registry.actor_state.removed_actors.upsert_sync(
+            pending_actor.clone(),
+            RemovedActorTombstone::new_with_owner(pending_clock.clone(), owner_node),
+        );
+        let _ = registry.actor_state.removed_actors.upsert_sync(
+            urgent_actor.clone(),
+            RemovedActorTombstone::new_with_owner(urgent_clock.clone(), owner_node),
+        );
+
+        {
+            let mut state = registry.gossip_state.lock().await;
+            state.pending_changes.push(RegistryChange::ActorRemoved {
+                name: pending_actor.clone(),
+                vector_clock: pending_clock,
+                removing_node_id: removing_node,
+                priority: RegistrationPriority::Normal,
+            });
+            state.urgent_changes.push(RegistryChange::ActorRemoved {
+                name: urgent_actor.clone(),
+                vector_clock: urgent_clock,
+                removing_node_id: removing_node,
+                priority: RegistrationPriority::Immediate,
+            });
+        }
+
+        registry.enforce_bounds().await;
+
+        let stale_owner_clock = crate::VectorClock::new();
+        stale_owner_clock.advance_to(owner_node, 1);
+
+        let state = registry.gossip_state.lock().await;
+        let pending_vc = match &state.pending_changes[0] {
+            RegistryChange::ActorRemoved { vector_clock, .. } => vector_clock,
+            other => panic!("expected pending ActorRemoved, got {other:?}"),
+        };
+        assert_eq!(pending_vc.len(), 4);
+        assert_eq!(
+            pending_vc.get(&owner_node),
+            1,
+            "pending removal compaction must preserve dead actor owner's low clock component"
+        );
+        assert_eq!(
+            pending_vc.get(&removing_node),
+            2,
+            "pending removal compaction must also preserve removing_node_id"
+        );
+        assert_eq!(
+            stale_owner_clock.compare(pending_vc),
+            crate::ClockOrdering::Before,
+            "stale owner update must remain causally before the compacted pending removal clock"
+        );
+
+        let urgent_vc = match &state.urgent_changes[0] {
+            RegistryChange::ActorRemoved { vector_clock, .. } => vector_clock,
+            other => panic!("expected urgent ActorRemoved, got {other:?}"),
+        };
+        assert_eq!(urgent_vc.len(), 4);
+        assert_eq!(
+            urgent_vc.get(&owner_node),
+            1,
+            "urgent removal compaction must preserve dead actor owner's low clock component"
+        );
+        assert_eq!(
+            urgent_vc.get(&removing_node),
+            2,
+            "urgent removal compaction must also preserve removing_node_id"
+        );
+        assert_eq!(
+            stale_owner_clock.compare(urgent_vc),
+            crate::ClockOrdering::Before,
+            "stale owner update must remain causally before the compacted urgent removal clock"
+        );
+        drop(state);
 
         registry.shutdown().await;
     }

@@ -551,39 +551,51 @@ impl VectorClock {
 
     /// Compact the vector clock if it exceeds the maximum size (thread-safe)
     pub fn compact(&self, max_size: usize) {
-        self.compact_internal(max_size, None);
+        self.compact_keeping_nodes(max_size, &[]);
     }
 
     /// Compact the vector clock if it exceeds `max_size`, always retaining the
     /// `owner` node's entry when present (and `max_size > 0`).
     pub fn compact_keeping_owner(&self, max_size: usize, owner: GossipNodeId) {
-        self.compact_internal(max_size, Some(owner));
+        self.compact_keeping_nodes(max_size, &[owner]);
     }
 
-    fn compact_internal(&self, max_size: usize, protected_owner: Option<GossipNodeId>) {
+    /// Compact the vector clock if it exceeds `max_size`, always retaining
+    /// entries for `protected` nodes (in priority order, up to `max_size`)
+    /// when present.
+    pub fn compact_keeping_nodes(&self, max_size: usize, protected: &[GossipNodeId]) {
         loop {
             let current = self.clocks.load();
             if current.len() <= max_size {
                 break;
             }
 
-            let owner_entry = protected_owner
-                .filter(|_| max_size > 0)
-                .and_then(|owner| current.get(&owner).copied().map(|clock| (owner, clock)));
+            let mut kept_protected: Vec<(GossipNodeId, u64)> = Vec::new();
+            for node_id in protected {
+                if kept_protected.len() >= max_size {
+                    break;
+                }
+                if kept_protected.iter().any(|(kept, _)| kept == node_id) {
+                    continue;
+                }
+                if let Some(&clock) = current.get(node_id) {
+                    kept_protected.push((*node_id, clock));
+                }
+            }
 
-            // Collect non-owner entries and sort by clock value desc (drop small entries first).
+            // Collect non-protected entries and sort by clock value desc (drop small entries first).
             let mut entries: Vec<(GossipNodeId, u64)> = current
                 .iter()
-                .filter(|(k, _)| owner_entry.is_none_or(|(owner, _)| **k != owner))
+                .filter(|(k, _)| !kept_protected.iter().any(|(kept, _)| kept == *k))
                 .map(|(k, v)| (*k, *v))
                 .collect();
             entries.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-            let remaining = max_size.saturating_sub(usize::from(owner_entry.is_some()));
+            let remaining = max_size.saturating_sub(kept_protected.len());
             entries.truncate(remaining);
 
             let mut next = BTreeMap::new();
-            if let Some((owner, clock)) = owner_entry {
-                next.insert(owner, clock);
+            for (node_id, clock) in kept_protected {
+                next.insert(node_id, clock);
             }
             for (node_id, clock) in entries {
                 next.insert(node_id, clock);
