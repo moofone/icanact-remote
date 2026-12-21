@@ -1616,8 +1616,9 @@ fn queue_ask_backpressure_nack(
 /// `DEFERRED_ASK_CAP` or byte budget `MAX_DEFERRED_ASK_BYTES`) becomes a NACK
 /// when `has_room_for_ask_nack` is true so this path cannot bypass the read
 /// loop's `PENDING_ASK_NACK_CAP` gate. If both caps are full, at most one
-/// extra already-read ask is held (`DEFERRED_ASK_HOLD_CAP`); the read loop
-/// must stop admitting until a drain turn frees NACK or deferred room.
+/// extra already-read ask is held (`DEFERRED_ASK_HOLD_CAP`) provided it still
+/// fits within `MAX_DEFERRED_ASK_BYTES`; otherwise this fails closed so the
+/// connection retires instead of buffering past the aggregate byte bound.
 fn park_deferred_ask(
     slot: &mut std::collections::VecDeque<crate::handle::MessageReadResult>,
     result: crate::handle::MessageReadResult,
@@ -1638,8 +1639,7 @@ fn park_deferred_ask(
         return Ok(());
     }
     if slot.len() < DEFERRED_ASK_HOLD_CAP
-        && (slot.is_empty()
-            || current_bytes.saturating_add(incoming_bytes) <= MAX_DEFERRED_ASK_BYTES)
+        && current_bytes.saturating_add(incoming_bytes) <= MAX_DEFERRED_ASK_BYTES
     {
         slot.push_back(result);
         return Ok(());
@@ -3401,12 +3401,24 @@ impl LockFreeStreamHandle {
             // every other streaming command, preserving wire framing.
             if let Some(pending) = pending_stream_cmd.as_ref()
                 && pending.offset == 0
-                && outbound_stream_tracker
-                    .should_skip_queued_command(&aborted_streams, &pending.command)
             {
-                let skipped = pending_stream_cmd.take().expect("checked above");
-                if skipped.from_shared_queue {
-                    streaming_queue.notify_space();
+                match outbound_stream_tracker
+                    .should_skip_queued_command(&aborted_streams, &pending.command)
+                {
+                    Ok(true) => {
+                        let skipped = pending_stream_cmd.take().expect("checked above");
+                        if skipped.from_shared_queue {
+                            streaming_queue.notify_space();
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(SuppressionTableOverflow) => {
+                        warn!(
+                            peer = ?read_context.as_ref().map(|c| c.peer_addr),
+                            "outbound stream suppression table overflow; retiring connection"
+                        );
+                        return;
+                    }
                 }
             }
             let next_stream = if pending_ordinary_write.is_some() {
@@ -3414,7 +3426,16 @@ impl LockFreeStreamHandle {
             } else if let Some(pending) = pending_stream_cmd.take() {
                 Some(pending)
             } else if let Some((stream_id, reason)) =
-                outbound_stream_tracker.take_ready_wire_abort(&aborted_streams)
+                match outbound_stream_tracker.take_ready_wire_abort(&aborted_streams) {
+                    Ok(ready) => ready,
+                    Err(SuppressionTableOverflow) => {
+                        warn!(
+                            peer = ?read_context.as_ref().map(|c| c.peer_addr),
+                            "outbound stream suppression table overflow; retiring connection"
+                        );
+                        return;
+                    }
+                }
             {
                 Some(PendingStreamingCommand::local(StreamingCommand::Abort {
                     stream_id,
@@ -3449,24 +3470,41 @@ impl LockFreeStreamHandle {
                             .pop_front()
                             .map(PendingStreamingCommand::local_response),
                         StreamingLane::Shared => loop {
-                            if let Some((stream_id, reason)) =
-                                outbound_stream_tracker.take_ready_wire_abort(&aborted_streams)
-                            {
-                                break Some(PendingStreamingCommand::local(
-                                    StreamingCommand::Abort { stream_id, reason },
-                                ));
+                            match outbound_stream_tracker.take_ready_wire_abort(&aborted_streams) {
+                                Ok(Some((stream_id, reason))) => {
+                                    break Some(PendingStreamingCommand::local(
+                                        StreamingCommand::Abort { stream_id, reason },
+                                    ));
+                                }
+                                Ok(None) => {}
+                                Err(SuppressionTableOverflow) => {
+                                    warn!(
+                                        peer = ?read_context.as_ref().map(|c| c.peer_addr),
+                                        "outbound stream suppression table overflow; retiring connection"
+                                    );
+                                    return;
+                                }
                             }
                             let Some(cmd) = streaming_queue.pop() else {
                                 outbound_stream_tracker.prune_stale_when_queue_empty(true);
                                 break None;
                             };
-                            if outbound_stream_tracker
+                            match outbound_stream_tracker
                                 .should_skip_queued_command(&aborted_streams, &cmd)
                             {
-                                streaming_queue.notify_space();
-                                continue;
+                                Ok(true) => {
+                                    streaming_queue.notify_space();
+                                    continue;
+                                }
+                                Ok(false) => break Some(PendingStreamingCommand::shared(cmd)),
+                                Err(SuppressionTableOverflow) => {
+                                    warn!(
+                                        peer = ?read_context.as_ref().map(|c| c.peer_addr),
+                                        "outbound stream suppression table overflow; retiring connection"
+                                    );
+                                    return;
+                                }
                             }
-                            break Some(PendingStreamingCommand::shared(cmd));
                         },
                     };
                     if pending.is_some() {
@@ -5122,15 +5160,23 @@ impl LockFreeStreamHandle {
                     // re-check for a command that raced the last drain. A push
                     // landing after the clear stores a wakeup permit, so the
                     // select below cannot park forever with frames queued.
-                    if let Some((stream_id, reason)) =
-                        outbound_stream_tracker.take_ready_wire_abort(&aborted_streams)
-                    {
-                        pending_stream_cmd =
-                            Some(PendingStreamingCommand::local(StreamingCommand::Abort {
-                                stream_id,
-                                reason,
-                            }));
-                        continue;
+                    match outbound_stream_tracker.take_ready_wire_abort(&aborted_streams) {
+                        Ok(Some((stream_id, reason))) => {
+                            pending_stream_cmd =
+                                Some(PendingStreamingCommand::local(StreamingCommand::Abort {
+                                    stream_id,
+                                    reason,
+                                }));
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(SuppressionTableOverflow) => {
+                            warn!(
+                                peer = %ctx.peer_addr,
+                                "outbound stream suppression table overflow; retiring connection"
+                            );
+                            return;
+                        }
                     }
                     if pending_immediate_cmd.is_none()
                         && let Some(cmd) = immediate_write_queue.prepare_park()
@@ -5147,17 +5193,29 @@ impl LockFreeStreamHandle {
                     if pending_stream_cmd.is_none()
                         && let Some(cmd) = streaming_queue.prepare_park()
                     {
-                        if outbound_stream_tracker
+                        match outbound_stream_tracker
                             .should_skip_queued_command(&aborted_streams, &cmd)
                         {
-                            streaming_queue.notify_space();
-                            continue;
+                            Ok(true) => {
+                                streaming_queue.notify_space();
+                                continue;
+                            }
+                            Ok(false) => {
+                                pending_stream_cmd = Some(PendingStreamingCommand::shared(cmd));
+                                continue;
+                            }
+                            Err(SuppressionTableOverflow) => {
+                                warn!(
+                                    peer = %ctx.peer_addr,
+                                    "outbound stream suppression table overflow; retiring connection"
+                                );
+                                return;
+                            }
                         }
-                        pending_stream_cmd = Some(PendingStreamingCommand::shared(cmd));
-                        continue;
                     }
-                    outbound_stream_tracker
-                        .prune_stale_when_queue_empty(!streaming_queue.has_pending());
+                    outbound_stream_tracker.prune_stale_when_queue_empty(
+                        pending_stream_cmd.is_none() && !streaming_queue.has_pending(),
+                    );
                     if pending_stream_cmd.is_none()
                         && let Some(record) = reply_slots.pop_ready()
                     {
@@ -5620,15 +5678,23 @@ impl LockFreeStreamHandle {
                     }
                 } else {
                     // Pre-park drain; see the read-armed variant above.
-                    if let Some((stream_id, reason)) =
-                        outbound_stream_tracker.take_ready_wire_abort(&aborted_streams)
-                    {
-                        pending_stream_cmd =
-                            Some(PendingStreamingCommand::local(StreamingCommand::Abort {
-                                stream_id,
-                                reason,
-                            }));
-                        continue;
+                    match outbound_stream_tracker.take_ready_wire_abort(&aborted_streams) {
+                        Ok(Some((stream_id, reason))) => {
+                            pending_stream_cmd =
+                                Some(PendingStreamingCommand::local(StreamingCommand::Abort {
+                                    stream_id,
+                                    reason,
+                                }));
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(SuppressionTableOverflow) => {
+                            warn!(
+                                peer = ?read_context.as_ref().map(|c| c.peer_addr),
+                                "outbound stream suppression table overflow; retiring connection"
+                            );
+                            return;
+                        }
                     }
                     if pending_stream_cmd.is_none()
                         && let Some(record) = reply_slots.pop_ready()
@@ -5658,17 +5724,29 @@ impl LockFreeStreamHandle {
                     if pending_stream_cmd.is_none()
                         && let Some(cmd) = streaming_queue.prepare_park()
                     {
-                        if outbound_stream_tracker
+                        match outbound_stream_tracker
                             .should_skip_queued_command(&aborted_streams, &cmd)
                         {
-                            streaming_queue.notify_space();
-                            continue;
+                            Ok(true) => {
+                                streaming_queue.notify_space();
+                                continue;
+                            }
+                            Ok(false) => {
+                                pending_stream_cmd = Some(PendingStreamingCommand::shared(cmd));
+                                continue;
+                            }
+                            Err(SuppressionTableOverflow) => {
+                                warn!(
+                                    peer = ?read_context.as_ref().map(|c| c.peer_addr),
+                                    "outbound stream suppression table overflow; retiring connection"
+                                );
+                                return;
+                            }
                         }
-                        pending_stream_cmd = Some(PendingStreamingCommand::shared(cmd));
-                        continue;
                     }
-                    outbound_stream_tracker
-                        .prune_stale_when_queue_empty(!streaming_queue.has_pending());
+                    outbound_stream_tracker.prune_stale_when_queue_empty(
+                        pending_stream_cmd.is_none() && !streaming_queue.has_pending(),
+                    );
                     let reply_ready_notify = reply_slots.notify();
                     tokio::select! {
                         _ = reply_ready_notify.notified() => {}
@@ -11433,17 +11511,19 @@ mod qa_r3_writer_duplex_control_tests {
         tracker.note_wire_chunk_progress(&start_cmd, 44, true);
         assert!(aborted.record(stream_id, 9));
 
-        assert!(
+        assert_eq!(
             tracker.should_skip_queued_command(&aborted, &data_cmd),
+            Ok(true),
             "unstarted pending StreamData for an aborted started stream must be skipped"
         );
         assert_eq!(
             tracker.take_ready_wire_abort(&aborted),
-            Some((stream_id, 9)),
+            Ok(Some((stream_id, 9))),
             "StreamAbort must still be emitted after skipping pending StreamData"
         );
-        assert!(
+        assert_eq!(
             tracker.should_skip_queued_command(&aborted, &data_cmd),
+            Ok(true),
             "any further StreamData chunks for the aborted stream must stay suppressed"
         );
 
@@ -11554,6 +11634,173 @@ mod qa_r3_writer_duplex_control_tests {
             .await
             .expect("retired IO task must exit promptly on aborted_streams overflow")
             .expect("IO task exits cleanly");
+    }
+
+    /// PR #265 [P1]: `OutboundStreamTracker::suppress` must NEVER evict an
+    /// older suppressed stream ID while queued `StreamData` commands for that
+    /// stream remain in `streaming_queue`. Exceeding `MAX_ABORTED_STREAMS_CAP`
+    /// while queued chunks remain must fail closed (retire the connection) so
+    /// no orphaned `StreamData` without a `StreamStart` can ever hit the wire.
+    #[tokio::test]
+    async fn qa_r3_suppression_table_overflow_fails_closed_instead_of_sending_orphaned_stream_data()
+    {
+        let (io, mut peer) = tokio::io::duplex(64);
+        let (writer, task, _) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:49347".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+
+        let make_start = |stream_id: u32, payload_len: usize| {
+            StreamingCommand::VectoredWrite(VectoredSendItem {
+                header: InlineFrameHeader::from_array(
+                    crate::framing::try_write_stream_request_start_header(
+                        stream_id,
+                        1,
+                        (payload_len + 16) as u32,
+                        2,
+                        3,
+                        payload_len,
+                    )
+                    .unwrap(),
+                ),
+                payload: bytes::Bytes::from(vec![0x11u8; payload_len]),
+            })
+        };
+        let make_data = |stream_id: u32| {
+            StreamingCommand::VectoredWrite(VectoredSendItem {
+                header: InlineFrameHeader::from_array(
+                    crate::framing::try_write_stream_data_header(false, stream_id, 1, 16).unwrap(),
+                ),
+                payload: bytes::Bytes::from(vec![0x22u8; 16]),
+            })
+        };
+
+        // 1) Queue 200 aborted StreamStarts followed by a live blocker StreamStart
+        // (payload 512B on a 64B duplex so it stalls mid-frame before reaching
+        // the tail of streaming_queue), then 57 more StreamStarts, then an
+        // orphaned StreamData chunk for stream 1 at the tail.
+        let batch1_count = 200u32;
+        let total_aborted = (MAX_ABORTED_STREAMS_CAP as u32) + 1; // 257
+        let blocker_stream_id = 9_999u32;
+
+        for id in 1..=batch1_count {
+            assert!(writer.aborted_streams.record(id, 1));
+            writer
+                .streaming_queue
+                .push(make_start(id, 16))
+                .await
+                .unwrap();
+        }
+        writer
+            .streaming_queue
+            .push(make_start(blocker_stream_id, 512))
+            .await
+            .unwrap();
+        for id in (batch1_count + 1)..=total_aborted {
+            writer
+                .streaming_queue
+                .push(make_start(id, 16))
+                .await
+                .unwrap();
+        }
+        writer.streaming_queue.push(make_data(1)).await.unwrap();
+
+        // 2) Read the blocker StreamStart header (4B control) so we know the IO
+        // task has already absorbed and suppressed streams 1..=200 (draining
+        // aborted_streams back to 0) while keeping streaming_queue non-empty.
+        let mut ctrl = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut ctrl))
+            .await
+            .expect("blocker StreamStart header must arrive")
+            .unwrap();
+        let decoded = crate::framing::decode_control(ctrl).unwrap();
+        assert_eq!(decoded.kind, crate::framing::WireKind::StreamStart);
+
+        // 3) Abort the remaining 57 streams (fits easily in aborted_streams)
+        // and finish draining the blocker frame so the IO task processes
+        // streams 201..=257 while StreamData(1) is still queued behind them.
+        for id in (batch1_count + 1)..=total_aborted {
+            assert!(
+                writer.aborted_streams.record(id, 1),
+                "batch 2 abort {id} must fit in aborted_streams"
+            );
+        }
+        let mut blocker_body = vec![0u8; decoded.body_len];
+        tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut blocker_body))
+            .await
+            .expect("blocker StreamStart body must drain")
+            .unwrap();
+
+        // 4) Suppression table overflow on stream 257 MUST fail closed (retire
+        // the connection) so the peer observes clean EOF and NEVER receives
+        // an orphaned StreamData frame for stream 1.
+        let mut next = [0u8; 4];
+        let read_res = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut next))
+            .await
+            .expect("peer must observe EOF promptly on suppression overflow")
+            .unwrap();
+        assert_eq!(
+            read_res, 0,
+            "suppression overflow must close connection without emitting orphaned StreamData, got {read_res} bytes ({next:02x?})"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("IO task must exit promptly on suppression table overflow")
+            .expect("IO task exits cleanly");
+    }
+
+    /// PR #265 [P2]: Even when `deferred` (`slot`) is empty and the NACK queue
+    /// is full (`PENDING_ASK_NACK_CAP`), `park_deferred_ask` must enforce
+    /// `MAX_DEFERRED_ASK_BYTES` unconditionally instead of bypassing the byte
+    /// cap for a single oversized ask.
+    #[test]
+    fn qa_r3_deferred_ask_hold_slot_enforces_byte_cap_when_empty() {
+        let pool = Arc::new(crate::AlignedBytesPool::default());
+        let mut deferred = std::collections::VecDeque::new();
+        let mut queue = LocalStreamingQueue::new();
+
+        // Saturate the NACK queue to PENDING_ASK_NACK_CAP so the NACK path
+        // cannot absorb the oversized ask.
+        for corr in 1..=(PENDING_ASK_NACK_CAP as u32) {
+            queue
+                .queue_ask_nack(crate::framing::write_ask_nack_header(
+                    corr,
+                    crate::framing::AskNackReason::Backpressure,
+                ))
+                .unwrap();
+        }
+        assert!(!queue.has_room_for_ask_nack_occupying(0));
+        assert!(deferred.is_empty());
+
+        let oversized_ask = crate::handle::MessageReadResult::Actor {
+            msg_type: crate::MessageType::ActorAsk as u8,
+            correlation_id: 99_999,
+            actor_id: 1,
+            type_hash: 2,
+            request_id: None,
+            schema_hash: None,
+            payload: crate::AlignedBytes::from_pooled_slice(
+                &vec![0xABu8; MAX_DEFERRED_ASK_BYTES + 1],
+                pool,
+            ),
+        };
+
+        let err = park_deferred_ask(&mut deferred, oversized_ask, &mut queue, 0)
+            .expect_err("oversized ask (> MAX_DEFERRED_ASK_BYTES) must fail closed even when deferred slot is empty");
+        assert!(
+            is_ask_capacity_violation(&err),
+            "expected ask capacity violation, got {err:?}"
+        );
+        assert!(
+            deferred.is_empty(),
+            "oversized ask must not be buffered in deferred hold slot"
+        );
+        assert_eq!(queue.pending_ask_nack_count(), PENDING_ASK_NACK_CAP);
     }
 }
 
