@@ -5,6 +5,78 @@ const SLOT_EMPTY: u8 = 0;
 const SLOT_WAITING: u8 = 1;
 const SLOT_WRITING: u8 = 2;
 const SLOT_READY: u8 = 3;
+const SLOT_RESERVED: u8 = 4;
+const SLOT_REGISTERING: u8 = 5;
+
+const SLOT_STATE_MASK: u64 = 0xFF;
+const PACKED_EMPTY: u64 = 0;
+
+#[inline(always)]
+const fn pack_slot_state(id: u32, state: u8) -> u64 {
+    ((id as u64) << 8) | (state as u64)
+}
+
+#[inline(always)]
+const fn unpack_id(packed: u64) -> u32 {
+    (packed >> 8) as u32
+}
+
+#[inline(always)]
+const fn unpack_state(packed: u64) -> u8 {
+    (packed & SLOT_STATE_MASK) as u8
+}
+
+/// Packs `(correlation_id: u32, state: u8)` into a single `AtomicU64` so
+/// every CAS matches both the full 32-bit correlation id and the state
+/// atomically in one instruction.
+#[repr(transparent)]
+struct PackedSlotState(AtomicU64);
+
+impl PackedSlotState {
+    #[inline(always)]
+    const fn empty() -> Self {
+        Self(AtomicU64::new(PACKED_EMPTY))
+    }
+
+    #[inline(always)]
+    fn load_packed(&self, ordering: Ordering) -> u64 {
+        self.0.load(ordering)
+    }
+
+    #[inline(always)]
+    fn store_packed(&self, packed: u64, ordering: Ordering) {
+        self.0.store(packed, ordering);
+    }
+
+    #[inline(always)]
+    fn compare_exchange_packed(
+        &self,
+        current: u64,
+        new: u64,
+        success: Ordering,
+        failure: Ordering,
+    ) -> std::result::Result<u64, u64> {
+        self.0.compare_exchange(current, new, success, failure)
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    fn load(&self, ordering: Ordering) -> u8 {
+        unpack_state(self.0.load(ordering))
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    fn store(&self, state: u8, ordering: Ordering) {
+        self.0.store(pack_slot_state(0, state), ordering);
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    fn load_id(&self, ordering: Ordering) -> u32 {
+        unpack_id(self.0.load(ordering))
+    }
+}
 
 /// What a completed slot resolves to: a real payload, or an explicit NACK
 /// from the peer. `Nack` is `Copy` (a tag + a one-byte reason), so publishing
@@ -56,26 +128,46 @@ enum ReadyTake {
     ForeignReady,
 }
 
-/// Pending response slot
+/// Pending response slot.
+///
+/// Packs `(correlation_id: u32, state: u8)` into a single `AtomicU64`
+/// (`PackedSlotState`), eliminating both transient aliased-ID `SLOT_WRITING`
+/// interference (REMOTE-2/REMOTE-4) and the per-slot registration mutex.
 struct PendingResponseSlot {
-    state: AtomicU8,
-    /// Full 32-bit correlation id of the request currently occupying this
-    /// slot (meaningful whenever `state != SLOT_EMPTY`). Because `id` and
-    /// `id + 8192*k` alias to the same slot index, the 13-bit slot index is
-    /// not by itself a sufficient match — `complete()` verifies this full id
-    /// so a stale/delayed response for a recycled id cannot complete a
-    /// *different* in-flight request occupying the same slot.
-    id: AtomicU32,
+    state: PackedSlotState,
     response: UnsafeCell<MaybeUninit<CorrelationOutcome>>,
     waker: AtomicWaker,
-    /// R-10: gates waker registration against allocation/recycle so a stale
-    /// waiter cannot register (and overwrite the current owner's waker) once
-    /// its id has been recycled. Held only for brief, await-free critical
-    /// sections.
-    register_lock: std::sync::Mutex<()>,
 }
 
-// Safety: access is synchronized via atomics and the correlation protocol.
+impl Drop for PendingResponseSlot {
+    fn drop(&mut self) {
+        let packed = *self.state.0.get_mut();
+        if unpack_state(packed) == SLOT_READY {
+            // SAFETY: `&mut self` proves exclusive ownership of the slot, and
+            // `SLOT_READY` guarantees `publish_outcome` initialized `response`
+            // and neither a waiter nor a canceller has taken or dropped it.
+            unsafe {
+                self.response.get_mut().assume_init_drop();
+            }
+        }
+    }
+}
+
+/// Restores a slot from `SLOT_REGISTERING` back to `SLOT_WAITING` even if a
+/// custom `Waker::clone` unwinds while registering.
+struct RestoreSlotState<'a> {
+    slot: &'a PendingResponseSlot,
+    packed: u64,
+}
+
+impl Drop for RestoreSlotState<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.slot.state.store_packed(self.packed, Ordering::Release);
+    }
+}
+
+// Safety: access is synchronized via atomics and the packed state machine.
 unsafe impl Send for PendingResponseSlot {}
 unsafe impl Sync for PendingResponseSlot {}
 
@@ -112,66 +204,88 @@ impl CorrelationTracker {
         correlation_id: u32,
         before_slot_release: impl FnOnce(),
     ) -> ReadyTake {
-        if slot_ref
-            .state
-            .compare_exchange(
-                SLOT_READY,
-                SLOT_WRITING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            // R-10: verify the full correlation id under exclusive WRITING
-            // ownership. `id` and `id + 8192*k` alias to the same slot index, so
-            // after cancel_all + ~8192 further allocations a stale, woken
-            // waiter's slot can be READY with a *different* request's response;
-            // without this check the waiter steals that response (and the
-            // rightful owner later gets ConnectionDropped). Load `id` with
-            // Acquire so the value observed is the one whose store
-            // happened-before the READY publication (a Relaxed load could read a
-            // stale id and treat the genuine owner as foreign).
-            if slot_ref.id.load(Ordering::Acquire) != correlation_id {
-                // Restore READY for the genuine owner, nudge the slot waker once
-                // (the owner may be parked), and tell this stale waiter to stop
-                // waiting. Returning ForeignReady (-> ConnectionDropped)
-                // terminates the stale wait, so it does not re-poll/self-wake on
-                // the shared AtomicWaker (which would busy-loop and starve the
-                // genuine owner).
-                slot_ref.state.store(SLOT_READY, Ordering::Release);
-                slot_ref.waker.wake();
-                return ReadyTake::ForeignReady;
+        let expected_ready = pack_slot_state(correlation_id, SLOT_READY);
+        match slot_ref.state.compare_exchange_packed(
+            expected_ready,
+            pack_slot_state(correlation_id, SLOT_WRITING),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // SAFETY: Transitioning `(correlation_id, SLOT_READY)` ->
+                // `(correlation_id, SLOT_WRITING)` with `AcqRel` establishes a
+                // happens-before edge from `publish_outcome`'s `Release` store
+                // and grants this reader exclusive access to `response` until
+                // `PACKED_EMPTY` is stored with `Release` below.
+                let outcome = unsafe { (*slot_ref.response.get()).assume_init_read() };
+                before_slot_release();
+                slot_ref.state.store_packed(PACKED_EMPTY, Ordering::Release);
+                ReadyTake::Taken(outcome)
             }
-            // SAFETY: READY -> WRITING gives this reader exclusive ownership;
-            // allocation requires EMPTY and cancellation spins on WRITING.
-            let outcome = unsafe { (*slot_ref.response.get()).assume_init_read() };
-            before_slot_release();
-            slot_ref.state.store(SLOT_EMPTY, Ordering::Release);
-            return ReadyTake::Taken(outcome);
+            Err(actual) => {
+                // R-10: a READY slot belonging to a different correlation id
+                // means this waiter's slot was recycled. Never touch the
+                // genuine owner's state; simply tell the stale waiter to stop.
+                if unpack_state(actual) == SLOT_READY && unpack_id(actual) != correlation_id {
+                    ReadyTake::ForeignReady
+                } else {
+                    ReadyTake::NotReady
+                }
+            }
         }
-        ReadyTake::NotReady
     }
 
-    /// R-10: atomically (verify ownership + register waker) under the per-slot
-    /// gate. Returns true if registered (we still own the slot), false if the
-    /// slot was recycled to a different id (the caller must stop waiting). The
-    /// gate serializes this with `allocate()`'s id install, so a stale waiter
-    /// whose id was recycled cannot overwrite the current owner's waker.
+    /// R-10 (lock-free): atomically verify ownership and register `waker` by
+    /// transitioning `(correlation_id, SLOT_WAITING)` -> `(correlation_id,
+    /// SLOT_REGISTERING)` in the packed `AtomicU64`. While in
+    /// `SLOT_REGISTERING`, `allocate()` cannot recycle the slot and
+    /// `complete`/`cancel`/`cancel_all` for this id wait for the brief
+    /// nonblocking `AtomicWaker::register` to finish — so a stale waiter whose
+    /// id was recycled can never touch or overwrite the current owner's waker.
     #[inline]
     fn register_if_owner(
         slot_ref: &PendingResponseSlot,
         waker: &std::task::Waker,
         correlation_id: u32,
     ) -> bool {
-        let _gate = slot_ref
-            .register_lock
-            .lock()
-            .expect("register_lock poisoned");
-        if slot_ref.id.load(Ordering::Acquire) != correlation_id {
-            return false;
+        loop {
+            let current = slot_ref.state.load_packed(Ordering::Acquire);
+            let state = unpack_state(current);
+            let id = unpack_id(current);
+            if state == SLOT_EMPTY || id != correlation_id {
+                return false;
+            }
+            match state {
+                SLOT_WAITING => {
+                    if slot_ref
+                        .state
+                        .compare_exchange_packed(
+                            current,
+                            pack_slot_state(correlation_id, SLOT_REGISTERING),
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        let _restore = RestoreSlotState {
+                            slot: slot_ref,
+                            packed: current,
+                        };
+                        slot_ref.waker.register(waker);
+                        return true;
+                    }
+                }
+                SLOT_READY => {
+                    // Our own outcome is already READY; the caller's immediate
+                    // post-register `try_take_ready` will consume it.
+                    return true;
+                }
+                SLOT_WRITING | SLOT_RESERVED | SLOT_REGISTERING => {
+                    std::hint::spin_loop();
+                }
+                _ => return false,
+            }
         }
-        slot_ref.waker.register(waker);
-        true
     }
 
     fn new() -> Arc<Self> {
@@ -181,11 +295,9 @@ impl CorrelationTracker {
         );
         let mut pending = Vec::with_capacity(PENDING_RESPONSES_SIZE);
         pending.resize_with(PENDING_RESPONSES_SIZE, || PendingResponseSlot {
-            state: AtomicU8::new(SLOT_EMPTY),
-            id: AtomicU32::new(0),
+            state: PackedSlotState::empty(),
             response: UnsafeCell::new(MaybeUninit::uninit()),
             waker: AtomicWaker::new(),
-            register_lock: std::sync::Mutex::new(()),
         });
         Arc::new(Self {
             next_id: AtomicU32::new(1),
@@ -223,36 +335,24 @@ impl CorrelationTracker {
 
             let slot = Self::slot_index(id);
             let slot_ref = &self.pending[slot];
-            // Claim the slot through the transient WRITING state so we can
-            // publish this request's full id *before* the slot becomes
-            // observable as WAITING. A concurrent `complete()` acquires the
-            // WAITING state and is therefore guaranteed to see the id we store
-            // here, letting it reject a mismatched (aliased) response.
+            // Claim the slot atomically via `(0, SLOT_EMPTY) -> (id, SLOT_RESERVED)`
+            // so the new full 32-bit id is visible before waking any stale waker
+            // and publishing `(id, SLOT_WAITING)`. No mutex is needed because
+            // `register_if_owner` requires `(expected_id, SLOT_WAITING)`.
             if slot_ref
                 .state
-                .compare_exchange(
-                    SLOT_EMPTY,
-                    SLOT_WRITING,
+                .compare_exchange_packed(
+                    PACKED_EMPTY,
+                    pack_slot_state(id, SLOT_RESERVED),
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 )
                 .is_ok()
             {
-                {
-                    // R-10: under the registration gate, wake any waker a stale
-                    // waiter left on this slot and install the new id before
-                    // publishing WAITING. A concurrent waiter's
-                    // register_if_owner takes the same gate, so it cannot observe
-                    // a half-installed id or overwrite a waker for the previous
-                    // generation.
-                    let _gate = slot_ref
-                        .register_lock
-                        .lock()
-                        .expect("register_lock poisoned");
-                    slot_ref.waker.wake();
-                    slot_ref.id.store(id, Ordering::Release);
-                }
-                slot_ref.state.store(SLOT_WAITING, Ordering::Release);
+                slot_ref.waker.wake();
+                slot_ref
+                    .state
+                    .store_packed(pack_slot_state(id, SLOT_WAITING), Ordering::Release);
                 #[cfg(feature = "trace-correlation")]
                 trace!(
                     "CorrelationTracker: Allocated correlation_id {} in slot {}",
@@ -272,40 +372,52 @@ impl CorrelationTracker {
         Err(NoFreeSlots)
     }
 
-    /// Claim exclusive (WRITING) ownership of `correlation_id`'s slot for
-    /// publishing a completion, verifying the full id so a stale or delayed
-    /// completion for a recycled id (`id` and `id + 8192*k` share a slot
-    /// index) cannot complete a *different* in-flight request. On any
-    /// failure the slot is left exactly as `complete`/`complete_nack` have
-    /// always left it (WAITING restored on an id mismatch, untouched on a
-    /// failed CAS), so this refactor changes no observable behavior.
+    /// Claim exclusive `(correlation_id, SLOT_WRITING)` ownership for
+    /// publishing a completion. Matching both `correlation_id` and
+    /// `SLOT_WAITING` in a single 64-bit CAS guarantees an aliased late reply
+    /// (`old_id % 8192 == cur_id % 8192`) NEVER transiently perturbs the
+    /// current occupant's state (REMOTE-2 / REMOTE-4).
     fn claim_slot_for_completion(&self, correlation_id: u32) -> Option<&PendingResponseSlot> {
         let slot_ref = &self.pending[Self::slot_index(correlation_id)];
-        if slot_ref
-            .state
-            .compare_exchange(
-                SLOT_WAITING,
-                SLOT_WRITING,
+        let expected_waiting = pack_slot_state(correlation_id, SLOT_WAITING);
+        let target_writing = pack_slot_state(correlation_id, SLOT_WRITING);
+        loop {
+            match slot_ref.state.compare_exchange_packed(
+                expected_waiting,
+                target_writing,
                 Ordering::AcqRel,
                 Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return None;
+            ) {
+                Ok(_) => return Some(slot_ref),
+                Err(actual) => {
+                    if unpack_id(actual) == correlation_id
+                        && matches!(unpack_state(actual), SLOT_REGISTERING | SLOT_RESERVED)
+                    {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    return None;
+                }
+            }
         }
-        if slot_ref.id.load(Ordering::Relaxed) != correlation_id {
-            slot_ref.state.store(SLOT_WAITING, Ordering::Release);
-            return None;
-        }
-        Some(slot_ref)
     }
 
     /// Publish a claimed slot's outcome as READY and wake its waiter.
-    fn publish_outcome(slot_ref: &PendingResponseSlot, outcome: CorrelationOutcome) {
+    fn publish_outcome(
+        slot_ref: &PendingResponseSlot,
+        correlation_id: u32,
+        outcome: CorrelationOutcome,
+    ) {
+        // SAFETY: Caller acquired exclusive `(correlation_id, SLOT_WRITING)`
+        // ownership via `claim_slot_for_completion`; no reader, canceller, or
+        // allocator may access `response` until `(correlation_id, SLOT_READY)`
+        // is published with `Release` below.
         unsafe {
             (*slot_ref.response.get()).write(outcome);
         }
-        slot_ref.state.store(SLOT_READY, Ordering::Release);
+        slot_ref
+            .state
+            .store_packed(pack_slot_state(correlation_id, SLOT_READY), Ordering::Release);
         slot_ref.waker.wake();
     }
 
@@ -334,7 +446,7 @@ impl CorrelationTracker {
             return false;
         };
         let Some(response) = response.take() else {
-            slot_ref.state.store(SLOT_EMPTY, Ordering::Release);
+            slot_ref.state.store_packed(PACKED_EMPTY, Ordering::Release);
             slot_ref.waker.wake();
             return false;
         };
@@ -342,7 +454,7 @@ impl CorrelationTracker {
             Some(peer) => CorrelationOutcome::Attributed(response, Arc::clone(peer)),
             None => CorrelationOutcome::Response(response),
         };
-        Self::publish_outcome(slot_ref, outcome);
+        Self::publish_outcome(slot_ref, correlation_id, outcome);
         true
     }
 
@@ -361,40 +473,36 @@ impl CorrelationTracker {
         let Some(slot_ref) = self.claim_slot_for_completion(correlation_id) else {
             return false;
         };
-        Self::publish_outcome(slot_ref, CorrelationOutcome::Nack(reason));
+        Self::publish_outcome(slot_ref, correlation_id, CorrelationOutcome::Nack(reason));
         true
     }
 
-    /// Cancel a pending request (used when send fails).
+    /// Cancel a pending request (used when send fails or guard drops).
     ///
-    /// Mirrors [`complete`](Self::complete): the slot's stored full
-    /// correlation id is verified before the slot is released. `id` and
-    /// `id + 8192*k` alias to the same slot index, so a stale cancel for a
-    /// recycled id must not evict (or drop the ready response of) a
-    /// *different* in-flight request occupying the same slot. On a mismatch
-    /// the previous state is restored and no waker fires.
+    /// Uses packed `(correlation_id, state)` CAS so a stale cancel for an
+    /// aliased recycled id never touches a successor occupant's state.
     pub(crate) fn cancel(&self, correlation_id: u32) {
         let slot = Self::slot_index(correlation_id);
         let slot_ref = &self.pending[slot];
         loop {
-            let state = slot_ref.state.load(Ordering::Acquire);
+            let current = slot_ref.state.load_packed(Ordering::Acquire);
+            let state = unpack_state(current);
+            let id = unpack_id(current);
+            if state == SLOT_EMPTY || id != correlation_id {
+                return;
+            }
             match state {
                 SLOT_WAITING => {
                     if slot_ref
                         .state
-                        .compare_exchange(
-                            SLOT_WAITING,
-                            SLOT_WRITING,
+                        .compare_exchange_packed(
+                            current,
+                            PACKED_EMPTY,
                             Ordering::AcqRel,
                             Ordering::Acquire,
                         )
                         .is_ok()
                     {
-                        if slot_ref.id.load(Ordering::Relaxed) != correlation_id {
-                            slot_ref.state.store(SLOT_WAITING, Ordering::Release);
-                            return;
-                        }
-                        slot_ref.state.store(SLOT_EMPTY, Ordering::Release);
                         slot_ref.waker.wake();
                         return;
                     }
@@ -402,27 +510,26 @@ impl CorrelationTracker {
                 SLOT_READY => {
                     if slot_ref
                         .state
-                        .compare_exchange(
-                            SLOT_READY,
-                            SLOT_WRITING,
+                        .compare_exchange_packed(
+                            current,
+                            pack_slot_state(correlation_id, SLOT_WRITING),
                             Ordering::AcqRel,
                             Ordering::Acquire,
                         )
                         .is_ok()
                     {
-                        if slot_ref.id.load(Ordering::Relaxed) != correlation_id {
-                            slot_ref.state.store(SLOT_READY, Ordering::Release);
-                            return;
-                        }
+                        // SAFETY: `(correlation_id, SLOT_READY)` -> `(correlation_id,
+                        // SLOT_WRITING)` with `AcqRel` grants exclusive ownership of
+                        // the initialized `CorrelationOutcome` published with `Release`.
                         unsafe {
                             (*slot_ref.response.get()).assume_init_drop();
                         }
-                        slot_ref.state.store(SLOT_EMPTY, Ordering::Release);
+                        slot_ref.state.store_packed(PACKED_EMPTY, Ordering::Release);
                         slot_ref.waker.wake();
                         return;
                     }
                 }
-                SLOT_WRITING => {
+                SLOT_WRITING | SLOT_RESERVED | SLOT_REGISTERING => {
                     std::hint::spin_loop();
                 }
                 _ => return,
@@ -434,14 +541,15 @@ impl CorrelationTracker {
     pub(crate) fn cancel_all(&self) {
         for slot_ref in self.pending.iter() {
             loop {
-                let state = slot_ref.state.load(Ordering::Acquire);
+                let current = slot_ref.state.load_packed(Ordering::Acquire);
+                let state = unpack_state(current);
                 match state {
                     SLOT_WAITING => {
                         if slot_ref
                             .state
-                            .compare_exchange(
-                                SLOT_WAITING,
-                                SLOT_EMPTY,
+                            .compare_exchange_packed(
+                                current,
+                                PACKED_EMPTY,
                                 Ordering::AcqRel,
                                 Ordering::Acquire,
                             )
@@ -452,25 +560,29 @@ impl CorrelationTracker {
                         }
                     }
                     SLOT_READY => {
+                        let id = unpack_id(current);
                         if slot_ref
                             .state
-                            .compare_exchange(
-                                SLOT_READY,
-                                SLOT_WRITING,
+                            .compare_exchange_packed(
+                                current,
+                                pack_slot_state(id, SLOT_WRITING),
                                 Ordering::AcqRel,
                                 Ordering::Acquire,
                             )
                             .is_ok()
                         {
+                            // SAFETY: `(id, SLOT_READY)` -> `(id, SLOT_WRITING)` with
+                            // `AcqRel` grants exclusive ownership of `response` until
+                            // `PACKED_EMPTY` is published with `Release` below.
                             unsafe {
                                 (*slot_ref.response.get()).assume_init_drop();
                             }
-                            slot_ref.state.store(SLOT_EMPTY, Ordering::Release);
+                            slot_ref.state.store_packed(PACKED_EMPTY, Ordering::Release);
                             slot_ref.waker.wake();
                             break;
                         }
                     }
-                    SLOT_WRITING => {
+                    SLOT_WRITING | SLOT_RESERVED | SLOT_REGISTERING => {
                         std::hint::spin_loop();
                     }
                     _ => break,
@@ -503,15 +615,12 @@ impl CorrelationTracker {
                 }
                 ReadyTake::NotReady => {}
             }
-            let state = slot_ref.state.load(Ordering::Acquire);
-            if state == SLOT_EMPTY {
+            let packed = slot_ref.state.load_packed(Ordering::Acquire);
+            if unpack_state(packed) == SLOT_EMPTY || unpack_id(packed) != correlation_id {
                 return std::task::Poll::Ready(Err(crate::GossipError::ConnectionDropped));
             }
 
-            // R-10: register only while we still own the slot. register_if_owner
-            // atomically (id-check + register) under the per-slot gate, so a
-            // stale waiter whose id was recycled cannot overwrite the current
-            // owner's waker. If recycled, terminate instead of parking.
+            // R-10: lock-free ownership-checked waker registration.
             if !Self::register_if_owner(slot_ref, cx.waker(), correlation_id) {
                 return std::task::Poll::Ready(Err(crate::GossipError::ConnectionDropped));
             }
@@ -525,8 +634,8 @@ impl CorrelationTracker {
                 }
                 ReadyTake::NotReady => {}
             }
-            let state = slot_ref.state.load(Ordering::Acquire);
-            if state == SLOT_EMPTY {
+            let packed = slot_ref.state.load_packed(Ordering::Acquire);
+            if unpack_state(packed) == SLOT_EMPTY || unpack_id(packed) != correlation_id {
                 return std::task::Poll::Ready(Err(crate::GossipError::ConnectionDropped));
             }
 
@@ -536,37 +645,49 @@ impl CorrelationTracker {
         match tokio::time::timeout(timeout, wait_fut).await {
             Ok(result) => result,
             Err(_) => {
-                // R-10: enter WRITING and verify the full id before evicting, so a
-                // timeout cannot evict an innocent aliased WAITING request that
-                // recycled this slot after cancel_all. On id mismatch restore
-                // WAITING and fall through (the slot belongs to a different
-                // request now).
-                if slot_ref
-                    .state
-                    .compare_exchange(
-                        SLOT_WAITING,
-                        SLOT_WRITING,
+                // Single packed CAS matching BOTH `correlation_id` AND
+                // `SLOT_WAITING`: an aliased late arrival can never perturb
+                // this transition, and if our exact id is transiently in
+                // `SLOT_WRITING` (publication in progress), yield briefly until
+                // it becomes `SLOT_READY` or `SLOT_EMPTY` — never hanging in
+                // `wait_for_response_no_timeout` and never leaking our slot.
+                let expected_waiting = pack_slot_state(correlation_id, SLOT_WAITING);
+                let mut spins = 0u32;
+                loop {
+                    match slot_ref.state.compare_exchange_packed(
+                        expected_waiting,
+                        PACKED_EMPTY,
                         Ordering::AcqRel,
                         Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    if slot_ref.id.load(Ordering::Acquire) != correlation_id {
-                        slot_ref.state.store(SLOT_WAITING, Ordering::Release);
-                    } else {
-                        slot_ref.state.store(SLOT_EMPTY, Ordering::Release);
-                        return Err(crate::GossipError::Timeout);
+                    ) {
+                        Ok(_) => return Err(crate::GossipError::Timeout),
+                        Err(actual) => {
+                            let state = unpack_state(actual);
+                            let id = unpack_id(actual);
+                            if state == SLOT_EMPTY || id != correlation_id {
+                                return Err(crate::GossipError::ConnectionDropped);
+                            }
+                            match state {
+                                SLOT_READY => match Self::try_take_ready(slot_ref, correlation_id) {
+                                    ReadyTake::Taken(outcome) => return outcome.into_result(),
+                                    ReadyTake::ForeignReady => {
+                                        return Err(crate::GossipError::ConnectionDropped);
+                                    }
+                                    ReadyTake::NotReady => continue,
+                                },
+                                SLOT_WRITING | SLOT_RESERVED | SLOT_REGISTERING => {
+                                    if spins < 64 {
+                                        spins += 1;
+                                        std::hint::spin_loop();
+                                    } else {
+                                        tokio::task::yield_now().await;
+                                    }
+                                }
+                                SLOT_WAITING => continue,
+                                _ => return Err(crate::GossipError::Timeout),
+                            }
+                        }
                     }
-                }
-                match Self::try_take_ready(slot_ref, correlation_id) {
-                    ReadyTake::Taken(outcome) => return outcome.into_result(),
-                    ReadyTake::ForeignReady => return Err(crate::GossipError::ConnectionDropped),
-                    ReadyTake::NotReady => {}
-                }
-                match slot_ref.state.load(Ordering::Acquire) {
-                    SLOT_WRITING => self.wait_for_response_no_timeout(correlation_id).await,
-                    SLOT_EMPTY => Err(crate::GossipError::ConnectionDropped),
-                    _ => Err(crate::GossipError::Timeout),
                 }
             }
         }
@@ -600,14 +721,10 @@ impl CorrelationTracker {
                 }
                 ReadyTake::NotReady => {}
             }
-            let state = slot_ref.state.load(Ordering::Acquire);
-            if state == SLOT_EMPTY {
+            let packed = slot_ref.state.load_packed(Ordering::Acquire);
+            if unpack_state(packed) == SLOT_EMPTY || unpack_id(packed) != correlation_id {
                 return std::task::Poll::Ready(Err(crate::GossipError::ConnectionDropped));
             }
-            // R-10: register only while we still own the slot. register_if_owner
-            // atomically (id-check + register) under the per-slot gate, so a
-            // stale waiter whose id was recycled cannot overwrite the current
-            // owner's waker. If recycled, terminate instead of parking.
             if !Self::register_if_owner(slot_ref, cx.waker(), correlation_id) {
                 return std::task::Poll::Ready(Err(crate::GossipError::ConnectionDropped));
             }
@@ -620,8 +737,8 @@ impl CorrelationTracker {
                 }
                 ReadyTake::NotReady => {}
             }
-            let state = slot_ref.state.load(Ordering::Acquire);
-            if state == SLOT_EMPTY {
+            let packed = slot_ref.state.load_packed(Ordering::Acquire);
+            if unpack_state(packed) == SLOT_EMPTY || unpack_id(packed) != correlation_id {
                 return std::task::Poll::Ready(Err(crate::GossipError::ConnectionDropped));
             }
             std::task::Poll::Pending
@@ -925,7 +1042,7 @@ mod correlation_tests {
             "aliased WAITING entry must survive a stale waiter (R-10)"
         );
         assert_eq!(
-            slot_ref.id.load(Ordering::Acquire),
+            slot_ref.state.load_id(Ordering::Acquire),
             id,
             "the slot must still belong to id, not the stale waiter"
         );
@@ -1111,5 +1228,114 @@ mod correlation_tests {
             !reused,
             "cancel_all published EMPTY before dropping the old payload"
         );
+    }
+
+    /// REMOTE-5 (fail-first): dropping a `CorrelationTracker` while a slot is
+    /// still `SLOT_READY` must drop the stored `CorrelationOutcome` (both its
+    /// `AlignedBytes` payload and its attributed `Arc<PeerId>`), never leak it.
+    #[test]
+    fn qa_remote5_pending_response_slot_drop_frees_ready_outcome() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct DropCountedPayload {
+            bytes: [u8; 32],
+            drops: Arc<AtomicUsize>,
+        }
+        impl AsRef<[u8]> for DropCountedPayload {
+            fn as_ref(&self) -> &[u8] {
+                let offset = self.bytes.as_ptr().align_offset(16);
+                &self.bytes[offset..offset + 16]
+            }
+        }
+        impl Drop for DropCountedPayload {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let peer_id = Arc::new(crate::KeyPair::new_for_testing("corr-drop-peer").peer_id());
+        let tracker = CorrelationTracker::new();
+        let id = tracker.allocate().expect("slot should allocate").disarm();
+        let payload = bytes::Bytes::from_owner(DropCountedPayload {
+            bytes: [7u8; 32],
+            drops: Arc::clone(&drops),
+        });
+        let mut response = Some(crate::AlignedBytes::from_bytes(payload).unwrap());
+        assert!(tracker.complete_attributed(id, &mut response, Some(&peer_id)));
+        assert!(response.is_none());
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(Arc::strong_count(&peer_id), 2);
+
+        drop(tracker);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "dropping CorrelationTracker must drop READY AlignedBytes payload (REMOTE-5)"
+        );
+        assert_eq!(
+            Arc::strong_count(&peer_id),
+            1,
+            "dropping CorrelationTracker must release READY Arc<PeerId> (REMOTE-5)"
+        );
+    }
+
+    /// REMOTE-2 / REMOTE-4: concurrent aliased `complete(old_id)` / `cancel(old_id)`
+    /// arriving while `wait_for_response(cur_id, timeout)` times out must never
+    /// cause `wait_for_response` to hang forever or leak `cur_id`'s slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn qa_remote2_aliased_late_reply_never_causes_timeout_hang_or_slot_leak() {
+        use std::sync::atomic::AtomicBool;
+
+        let tracker = CorrelationTracker::new();
+        let guard = tracker.allocate().expect("slot should allocate");
+        let cur_id = guard.id();
+        let slot = CorrelationTracker::slot_index(cur_id);
+        guard.disarm();
+        let aliased_id = cur_id + PENDING_RESPONSES_SIZE as u32;
+        assert_eq!(CorrelationTracker::slot_index(aliased_id), slot);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let hammer_tracker = Arc::clone(&tracker);
+        let hammer_stop = Arc::clone(&stop);
+        let hammer = std::thread::spawn(move || {
+            while !hammer_stop.load(Ordering::Relaxed) {
+                let _ = hammer_tracker.complete_nack(
+                    aliased_id,
+                    crate::framing::AskNackReason::HandlerError,
+                );
+                hammer_tracker.cancel(aliased_id);
+            }
+        });
+
+        let mut id = cur_id;
+        for round in 0..40 {
+            if round > 0 {
+                tracker.next_id.store(cur_id, Ordering::Release);
+                id = tracker
+                    .allocate()
+                    .expect("slot must have been freed by prior timeout")
+                    .disarm();
+                assert_eq!(id, cur_id);
+            }
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tracker.wait_for_response(id, std::time::Duration::from_millis(1)),
+            )
+            .await
+            .expect("wait_for_response must not hang when racing aliased completions (REMOTE-2)");
+            assert!(
+                matches!(res, Err(crate::GossipError::Timeout)),
+                "expected Timeout, got {res:?}"
+            );
+            assert_eq!(
+                tracker.pending[slot].state.load(Ordering::Acquire),
+                SLOT_EMPTY,
+                "timed-out slot must be EMPTY, never leaked (round {round}, REMOTE-2)"
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        hammer.join().unwrap();
     }
 }

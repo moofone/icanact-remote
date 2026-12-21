@@ -1,5 +1,6 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::{Future, poll_fn};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{
     Arc, Mutex,
@@ -17,6 +18,55 @@ use tokio::task::{AbortHandle, JoinHandle};
 use crate::ask_responder::TryReplyError;
 use crate::{AskResponder, GossipError, RemoteConnection, Result};
 
+struct PerDestinationBudget {
+    counts: Mutex<HashMap<SocketAddr, usize>>,
+    limit: usize,
+}
+
+impl PerDestinationBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            counts: Mutex::new(HashMap::new()),
+            limit: limit.max(1),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, addr: SocketAddr) -> Option<PerDestinationPermit> {
+        let mut counts = self.counts.lock().unwrap_or_else(|err| err.into_inner());
+        let count = counts.entry(addr).or_insert(0);
+        if *count >= self.limit {
+            return None;
+        }
+        *count += 1;
+        Some(PerDestinationPermit {
+            budget: Arc::clone(self),
+            addr,
+        })
+    }
+}
+
+struct PerDestinationPermit {
+    budget: Arc<PerDestinationBudget>,
+    addr: SocketAddr,
+}
+
+impl Drop for PerDestinationPermit {
+    fn drop(&mut self) {
+        let mut counts = self
+            .budget
+            .counts
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(count) = counts.get_mut(&self.addr) {
+            if *count <= 1 {
+                counts.remove(&self.addr);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 struct ForwardTask {
     destination: RemoteConnection,
     actor_id: u64,
@@ -27,6 +77,7 @@ struct ForwardTask {
     timeout_reply: Option<Bytes>,
     error_reply: Option<Bytes>,
     _permit: Option<OwnedSemaphorePermit>,
+    _dest_permit: Option<PerDestinationPermit>,
 }
 
 #[derive(Clone, Copy)]
@@ -163,6 +214,7 @@ struct AskForwarderInner {
     abort_handles: Vec<AbortHandle>,
     joins: Mutex<Vec<JoinHandle<()>>>,
     permits: Arc<Semaphore>,
+    dest_budget: Arc<PerDestinationBudget>,
 }
 
 const MAX_INFLIGHT_PER_WORKER: usize = 16;
@@ -201,8 +253,13 @@ impl AskForwarder {
         let workers = workers.max(1);
         let capacity = capacity.max(128);
         let max_inflight = capacity.clamp(1, MAX_INFLIGHT_PER_WORKER);
-        let permit_limit = capacity.saturating_add(MAX_INFLIGHT_PER_WORKER);
+        const MAX_SEMAPHORE_PERMITS: usize = usize::MAX >> 3;
+        let permit_limit = workers
+            .saturating_mul(capacity.saturating_add(max_inflight))
+            .min(MAX_SEMAPHORE_PERMITS);
         let permits = Arc::new(Semaphore::new(permit_limit));
+        let per_dest_admitted_limit = ((permit_limit * 3) / 4).max(max_inflight);
+        let dest_budget = Arc::new(PerDestinationBudget::new(per_dest_admitted_limit));
         let control = Arc::new(WorkerControl {
             closed: AtomicBool::new(false),
             remaining: AtomicUsize::new(workers),
@@ -262,6 +319,7 @@ impl AskForwarder {
             abort_handles,
             joins: Mutex::new(joins),
             permits,
+            dest_budget,
         });
 
         Self { inner }
@@ -404,6 +462,7 @@ impl AskForwarder {
             timeout_reply: None,
             error_reply: None,
             _permit: None,
+            _dest_permit: None,
         })
     }
 
@@ -432,6 +491,7 @@ impl AskForwarder {
             timeout_reply: Some(timeout_reply),
             error_reply: Some(error_reply),
             _permit: None,
+            _dest_permit: None,
         })
     }
 
@@ -459,6 +519,7 @@ impl AskForwarder {
             timeout_reply: Some(timeout_reply),
             error_reply: Some(error_reply),
             _permit: None,
+            _dest_permit: None,
         })
     }
 
@@ -469,29 +530,56 @@ impl AskForwarder {
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         if self.inner.control.closed.load(Ordering::Acquire) {
+            let _ = task
+                .responder
+                .try_nack(crate::framing::AskNackReason::HandlerError);
             return Err(GossipError::Shutdown);
         }
-        let permit = self
-            .inner
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| GossipError::WriteQueueFull)?;
+        let Ok(permit) = self.inner.permits.clone().try_acquire_owned() else {
+            let _ = task
+                .responder
+                .try_nack(crate::framing::AskNackReason::Backpressure);
+            return Err(GossipError::WriteQueueFull);
+        };
+        let Some(dest_permit) = self.inner.dest_budget.try_acquire(task.destination.addr) else {
+            let _ = task
+                .responder
+                .try_nack(crate::framing::AskNackReason::Backpressure);
+            return Err(GossipError::WriteQueueFull);
+        };
         task._permit = Some(permit);
+        task._dest_permit = Some(dest_permit);
         // Count before sending so a worker that runs immediately cannot
         // publish completion before admission is visible to shutdown.
         self.inner.control.admitted.fetch_add(1, Ordering::AcqRel);
         let worker_count = self.inner.workers.len();
-        let worker_idx = self.inner.next_worker.fetch_add(1, Ordering::Relaxed) % worker_count;
-        match self.inner.workers[worker_idx].try_send(task) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                self.inner.control.admitted.fetch_sub(1, Ordering::AcqRel);
-                Err(match err {
-                    mpsc::error::TrySendError::Full(_) => GossipError::WriteQueueFull,
-                    mpsc::error::TrySendError::Closed(_) => GossipError::Shutdown,
-                })
+        let start_idx = self.inner.next_worker.fetch_add(1, Ordering::Relaxed) % worker_count;
+        let mut pending_task = task;
+        let mut any_full = false;
+        for offset in 0..worker_count {
+            let worker_idx = (start_idx + offset) % worker_count;
+            match self.inner.workers[worker_idx].try_send(pending_task) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::error::TrySendError::Full(returned)) => {
+                    any_full = true;
+                    pending_task = returned;
+                }
+                Err(mpsc::error::TrySendError::Closed(returned)) => {
+                    pending_task = returned;
+                }
             }
+        }
+        self.inner.control.admitted.fetch_sub(1, Ordering::AcqRel);
+        if any_full {
+            let _ = pending_task
+                .responder
+                .try_nack(crate::framing::AskNackReason::Backpressure);
+            Err(GossipError::WriteQueueFull)
+        } else {
+            let _ = pending_task
+                .responder
+                .try_nack(crate::framing::AskNackReason::HandlerError);
+            Err(GossipError::Shutdown)
         }
     }
 }
@@ -805,6 +893,8 @@ async fn run_forward_worker(
 ) {
     let mut inflight = FuturesUnordered::new();
     let mut waiting: VecDeque<ForwardTask> = VecDeque::new();
+    let mut dest_inflight: HashMap<SocketAddr, usize> = HashMap::new();
+    let max_inflight_per_destination = (max_inflight / 2).max(1);
     let mut rx_closed = false;
 
     loop {
@@ -838,7 +928,9 @@ async fn run_forward_worker(
         dispatch_waiting(
             &mut waiting,
             &mut inflight,
+            &mut dest_inflight,
             max_inflight,
+            max_inflight_per_destination,
             worker_observer.as_deref(),
             &control,
         );
@@ -866,7 +958,14 @@ async fn run_forward_worker(
                     None => rx_closed = true,
                 }
             }
-            Some(completed) = inflight.next(), if !inflight.is_empty() => {
+            Some((dest_addr, completed)) = inflight.next(), if !inflight.is_empty() => {
+                if let Some(count) = dest_inflight.get_mut(&dest_addr) {
+                    if *count <= 1 {
+                        dest_inflight.remove(&dest_addr);
+                    } else {
+                        *count -= 1;
+                    }
+                }
                 match completed {
                     Some(outcome) => {
                         handle_completed_forward(outcome, worker_observer.as_deref(), &control);
@@ -928,16 +1027,25 @@ fn expire_waiting(
 fn dispatch_waiting(
     waiting: &mut VecDeque<ForwardTask>,
     inflight: &mut FuturesUnordered<
-        std::pin::Pin<Box<dyn std::future::Future<Output = Option<ForwardOutcome>> + Send>>,
+        std::pin::Pin<
+            Box<dyn std::future::Future<Output = (SocketAddr, Option<ForwardOutcome>)> + Send>,
+        >,
     >,
+    dest_inflight: &mut HashMap<SocketAddr, usize>,
     max_inflight: usize,
+    max_inflight_per_destination: usize,
     observer: Option<&dyn AskForwardObserver>,
     control: &WorkerControl,
 ) {
-    while inflight.len() < max_inflight {
-        let Some(task) = waiting.pop_front() else {
-            break;
-        };
+    let mut index = 0usize;
+    while inflight.len() < max_inflight && index < waiting.len() {
+        let dest_addr = waiting[index].destination.addr;
+        let current_for_dest = dest_inflight.get(&dest_addr).copied().unwrap_or(0);
+        if current_for_dest >= max_inflight_per_destination {
+            index += 1;
+            continue;
+        }
+        let task = waiting.remove(index).expect("index in range");
         if task
             .deadline
             .is_some_and(|deadline| deadline <= Instant::now())
@@ -945,7 +1053,8 @@ fn dispatch_waiting(
             complete_expired_queued(task, observer, control);
             continue;
         }
-        inflight.push(Box::pin(run_forward_task_isolated(task)));
+        *dest_inflight.entry(dest_addr).or_insert(0) += 1;
+        inflight.push(Box::pin(run_forward_task_isolated(dest_addr, task)));
     }
 }
 
@@ -961,7 +1070,9 @@ fn complete_expired_queued(
             ForwardOutcome::ReplyUndeliverable
         }
     } else {
-        drop(task.responder);
+        let _ = task
+            .responder
+            .try_nack(crate::framing::AskNackReason::HandlerError);
         ForwardOutcome::Timeout
     };
     handle_completed_forward(outcome, observer, control);
@@ -972,13 +1083,16 @@ fn complete_expired_queued(
 /// in the awaited forward chain unwinds the whole worker; every subsequent send
 /// to that worker's channel then maps to `GossipError::Shutdown`, permanently
 /// losing `1/workers` of forwarding capacity per panic. Returns `None` when the
-/// forward panicked (its responder is dropped, so the caller fails/times out as
-/// it would for any transport error).
-async fn run_forward_task_isolated(task: ForwardTask) -> Option<ForwardOutcome> {
-    std::panic::AssertUnwindSafe(run_forward_task(task))
+/// forward panicked (its responder drops and emits an AskNack via `AskReplyGuard`).
+async fn run_forward_task_isolated(
+    dest_addr: SocketAddr,
+    task: ForwardTask,
+) -> (SocketAddr, Option<ForwardOutcome>) {
+    let outcome = std::panic::AssertUnwindSafe(run_forward_task(task))
         .catch_unwind()
         .await
-        .ok()
+        .ok();
+    (dest_addr, outcome)
 }
 
 /// Runs the forward and delivers its reply before resolving. Delivery is
@@ -1017,10 +1131,11 @@ async fn run_forward_task(task: ForwardTask) -> ForwardOutcome {
     match response {
         Ok(reply) => deliver_result_reply(task, reply, ForwardOutcome::Success).await,
         Err(GossipError::Timeout) => terminal_timeout(task),
-        Err(_) => {
+        Err(err) => {
             if let Some(reply) = task.error_reply.clone() {
                 deliver_result_reply(task, reply, ForwardOutcome::Error).await
             } else {
+                let _ = task.responder.try_nack(err.ask_nack_reason());
                 ForwardOutcome::Error
             }
         }
@@ -1035,6 +1150,9 @@ fn terminal_timeout(task: ForwardTask) -> ForwardOutcome {
             ForwardOutcome::ReplyUndeliverable
         }
     } else {
+        let _ = task
+            .responder
+            .try_nack(crate::framing::AskNackReason::HandlerError);
         ForwardOutcome::Timeout
     }
 }
@@ -1094,7 +1212,10 @@ fn try_deliver_terminal_reply(responder: AskResponder, reply: Bytes) -> bool {
     match responder.try_reply_bytes_with_fallback(reply) {
         Ok(()) => true,
         Err(TryReplyError::ClaimUnavailable(_)) => false,
-        Err(TryReplyError::Enqueue(_)) => false,
+        Err(TryReplyError::Enqueue(fallback)) => {
+            let _ = fallback.try_nack(crate::framing::AskNackReason::Backpressure);
+            false
+        }
     }
 }
 
@@ -2056,6 +2177,400 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        source.shutdown().await;
+        sink.shutdown().await;
+    }
+
+    /// REMOTE-4 (fail-first): global permits must scale with `workers`.
+    #[tokio::test]
+    async fn qa_remote4_multi_worker_permits_scale_with_workers() {
+        let forwarder = AskForwarder::new(4, 128);
+        assert_eq!(
+            forwarder.inner.permits.available_permits(),
+            4 * (128 + MAX_INFLIGHT_PER_WORKER),
+            "global permits must scale with worker count instead of capping all workers to 144"
+        );
+        forwarder.shutdown(Duration::from_secs(1)).await.unwrap();
+    }
+
+    /// REMOTE-2 (fail-first): when `try_forward_actor_ask_no_timeout` fails
+    /// downstream, the forwarder must emit an `AskNack` instead of silently
+    /// dropping the responder.
+    #[tokio::test(flavor = "current_thread")]
+    async fn qa_remote2_no_timeout_downstream_failure_emits_ask_nack() {
+        let (destination, source, sink) = test_destination().await;
+        // Tear down the destination registries so the downstream ask fails immediately.
+        sink.shutdown().await;
+        source.shutdown().await;
+
+        let (io, mut peer) = tokio::io::duplex(4096);
+        let (writer, task, _) = LockFreeStreamHandle::new(
+            io,
+            test_addr(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+        let writer = Arc::new(writer);
+        let forwarder = AskForwarder::new(1, 128);
+        let responder =
+            AskResponder::from_stream_handle(77, writer.clone(), Arc::new(AtomicBool::new(false)));
+
+        forwarder
+            .try_forward_actor_ask_no_timeout(
+                destination,
+                1,
+                1,
+                Bytes::from_static(b"fail-downstream"),
+                responder,
+            )
+            .expect("task should be admitted");
+
+        let mut frame = [0u8; crate::framing::ASK_RESPONSE_FRAME_HEADER_LEN];
+        tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut frame))
+            .await
+            .expect("downstream failure on no-timeout forward must emit an AskNack")
+            .expect("peer read must succeed");
+        let ctrl = crate::framing::decode_control(frame[..4].try_into().unwrap()).unwrap();
+        assert_eq!(ctrl.kind, crate::framing::WireKind::Response);
+        assert_eq!(u32::from_be_bytes(frame[4..8].try_into().unwrap()), 77);
+        assert!(
+            crate::framing::ask_nack_reason(&frame[4..]).is_some(),
+            "expected a decodable AskNack frame"
+        );
+
+        let _ = forwarder.shutdown(Duration::from_secs(1)).await;
+        writer.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// REMOTE-2 (fail-first): when `try_deliver_terminal_reply` hits a saturated
+    /// ordinary write queue, it must emit a best-effort `AskNack(Backpressure)`
+    /// over the reserved immediate lane rather than silently dropping the responder.
+    #[tokio::test]
+    async fn qa_remote2_full_queue_terminal_reply_emits_backpressure_nack() {
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let buffer_config = BufferConfig::default().with_write_queue_capacity(128);
+        let (stream_handle, task, _) = LockFreeStreamHandle::new(
+            client,
+            test_addr(),
+            ChannelId::TellAsk,
+            buffer_config,
+            None,
+            None,
+        );
+        let stream_handle = Arc::new(stream_handle);
+
+        let mut filled = 0u32;
+        loop {
+            let used = Arc::new(AtomicBool::new(false));
+            let filler =
+                AskResponder::from_stream_handle(3_000 + filled, stream_handle.clone(), used);
+            match filler.try_reply_bytes(Bytes::from_static(b"filler")) {
+                Ok(()) => filled += 1,
+                Err(_) => break,
+            }
+            assert!(filled < 4096);
+        }
+
+        let responder = AskResponder::from_stream_handle(
+            88,
+            stream_handle.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(
+            !try_deliver_terminal_reply(responder, Bytes::from_static(b"timeout-reply")),
+            "terminal reply must still report undeliverable when ordinary queue is full"
+        );
+
+        let expected_nack =
+            crate::framing::write_ask_nack_header(88, crate::framing::AskNackReason::Backpressure);
+        let written = read_all_available(&mut peer, 200, 5).await;
+        assert!(
+            written
+                .windows(expected_nack.len())
+                .any(|w| w == expected_nack),
+            "terminal reply rejection on full ordinary queue must emit AskNack(Backpressure)"
+        );
+
+        stream_handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    struct EchoResponds;
+
+    impl crate::registry::ActorMessageHandler for EchoResponds {
+        fn handle_actor_message(
+            &self,
+            _actor_id: u64,
+            _type_hash: u32,
+            payload: crate::AlignedBytes,
+            _correlation_id: Option<u32>,
+        ) -> crate::registry::ActorMessageFuture<'_> {
+            let reply = Bytes::copy_from_slice(payload.as_ref());
+            Box::pin(async move { Ok(Some(reply.into())) })
+        }
+    }
+
+    async fn test_echo_destination(
+        seed: &str,
+    ) -> (
+        RemoteConnection,
+        crate::GossipRegistryHandle,
+        crate::GossipRegistryHandle,
+    ) {
+        let config = crate::GossipConfig {
+            gossip_interval: Duration::from_secs(3_600),
+            ..Default::default()
+        };
+        let source = crate::GossipRegistryHandle::new_with_transport_stack(
+            "127.0.0.1:0".parse().unwrap(),
+            crate::KeyPair::new_for_testing(format!("{seed}-source")).to_secret_key(),
+            Some(config.clone()),
+            crate::BuilderTlsBootstrap,
+        )
+        .await
+        .expect("source registry");
+        let sink = crate::GossipRegistryHandle::new_with_transport_stack(
+            "127.0.0.1:0".parse().unwrap(),
+            crate::KeyPair::new_for_testing(format!("{seed}-sink")).to_secret_key(),
+            Some(config),
+            crate::BuilderTlsBootstrap,
+        )
+        .await
+        .expect("sink registry");
+        sink.registry
+            .set_actor_message_handler(Arc::new(EchoResponds))
+            .await;
+        source
+            .add_peer(&sink.registry.peer_id)
+            .await
+            .connect(&sink.registry.bind_addr)
+            .await
+            .expect("connect source to echo sink");
+
+        let destination = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(peer) = source.lookup_peer(&sink.registry.peer_id).await
+                    && let Some(connection) = peer.connection_ref()
+                {
+                    break connection;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("source must publish its echo destination connection");
+        (destination, source, sink)
+    }
+
+    /// REMOTE-4 (fail-first): one stalled destination must not monopolize 100%
+    /// of a worker's inflight slots and starve a healthy peer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn qa_remote4_stalled_destination_cannot_starve_healthy_destination() {
+        let (stalled_dest, stalled_src, stalled_sink) = test_destination().await;
+        let (healthy_dest, healthy_src, healthy_sink) = test_echo_destination("healthy-dest").await;
+
+        let (io, mut peer) = tokio::io::duplex(64 * 1024);
+        let (writer, writer_task, _) = LockFreeStreamHandle::new(
+            io,
+            test_addr(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+        let writer = Arc::new(writer);
+        let forwarder = AskForwarder::new(1, 128);
+
+        // Flood more than MAX_INFLIGHT_PER_WORKER asks to the stalled peer.
+        for id in 1..=24u32 {
+            forwarder
+                .try_forward_actor_ask_no_timeout(
+                    stalled_dest.clone(),
+                    1,
+                    1,
+                    Bytes::from_static(b"stalled"),
+                    AskResponder::from_stream_handle(
+                        id,
+                        writer.clone(),
+                        Arc::new(AtomicBool::new(false)),
+                    ),
+                )
+                .expect("stalled ask admitted");
+        }
+
+        // Now send an ask to the healthy peer — it must complete promptly!
+        forwarder
+            .try_forward_actor_ask_no_timeout(
+                healthy_dest,
+                1,
+                1,
+                Bytes::from_static(b"healthy-ping"),
+                AskResponder::from_stream_handle(
+                    999,
+                    writer.clone(),
+                    Arc::new(AtomicBool::new(false)),
+                ),
+            )
+            .expect("healthy ask admitted");
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 4096];
+        let found = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let n = peer.read(&mut buf).await.expect("peer read");
+                assert!(n > 0, "unexpected EOF waiting for healthy reply");
+                received.extend_from_slice(&buf[..n]);
+                if received
+                    .windows(b"healthy-ping".len())
+                    .any(|w| w == b"healthy-ping")
+                {
+                    break true;
+                }
+            }
+        })
+        .await;
+        assert!(
+            found.is_ok(),
+            "healthy peer was starved by stalled destination monopolizing all inflight slots"
+        );
+
+        let _ = forwarder.shutdown(Duration::ZERO).await;
+        writer.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
+        stalled_src.shutdown().await;
+        stalled_sink.shutdown().await;
+        healthy_src.shutdown().await;
+        healthy_sink.shutdown().await;
+    }
+
+    /// REMOTE-4 (fail-first): if one worker exits independently while
+    /// `control.closed` is still false, admission starting on that closed worker
+    /// must continue scanning to a live worker; only when ALL workers are closed
+    /// should admission fail with `GossipError::Shutdown`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn qa_remote4_admission_skips_closed_worker_to_live_worker_and_errors_when_all_closed() {
+        let (destination, source, sink) = test_echo_destination("skip-closed-worker").await;
+        let (io, mut peer) = tokio::io::duplex(64 * 1024);
+        let (writer, writer_task, _) = LockFreeStreamHandle::new(
+            io,
+            test_addr(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+        let writer = Arc::new(writer);
+        let forwarder = AskForwarder::new(2, 128);
+
+        // Independently terminate worker 0 while keeping control.closed == false
+        // and worker 1 alive.
+        forwarder.inner.abort_handles[0].abort();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !forwarder.inner.workers[0].is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker 0 receiver must close after abort");
+        assert!(
+            !forwarder.inner.workers[1].is_closed(),
+            "worker 1 must remain live"
+        );
+
+        // Start round-robin on closed worker 0: admission must skip worker 0
+        // and land on live worker 1.
+        forwarder.inner.next_worker.store(0, Ordering::Release);
+        forwarder
+            .try_forward_actor_ask_no_timeout(
+                destination.clone(),
+                1,
+                1,
+                Bytes::from_static(b"routed-to-live-worker"),
+                AskResponder::from_stream_handle(
+                    901,
+                    writer.clone(),
+                    Arc::new(AtomicBool::new(false)),
+                ),
+            )
+            .expect("admission must skip closed worker 0 and succeed on live worker 1");
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 4096];
+        let found_reply = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let n = peer.read(&mut buf).await.expect("peer read");
+                assert!(n > 0, "unexpected EOF waiting for live-worker reply");
+                received.extend_from_slice(&buf[..n]);
+                if received
+                    .windows(b"routed-to-live-worker".len())
+                    .any(|w| w == b"routed-to-live-worker")
+                {
+                    break true;
+                }
+            }
+        })
+        .await;
+        assert!(
+            found_reply.is_ok(),
+            "task routed past closed worker 0 must complete on live worker 1"
+        );
+
+        // Now terminate worker 1 as well: with all workers closed, admission
+        // must return GossipError::Shutdown and emit AskNack(HandlerError).
+        forwarder.inner.abort_handles[1].abort();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !forwarder.inner.workers[1].is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker 1 receiver must close after abort");
+
+        let err = forwarder
+            .try_forward_actor_ask_no_timeout(
+                destination,
+                1,
+                1,
+                Bytes::from_static(b"all-closed"),
+                AskResponder::from_stream_handle(
+                    902,
+                    writer.clone(),
+                    Arc::new(AtomicBool::new(false)),
+                ),
+            )
+            .expect_err("admission must return Shutdown when every worker is closed");
+        assert!(
+            matches!(err, GossipError::Shutdown),
+            "expected Shutdown when all workers are closed, got {err:?}"
+        );
+
+        let expected_nack =
+            crate::framing::write_ask_nack_header(902, crate::framing::AskNackReason::HandlerError);
+        let found_nack = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if received
+                    .windows(expected_nack.len())
+                    .any(|w| w == expected_nack)
+                {
+                    break true;
+                }
+                let n = peer.read(&mut buf).await.expect("peer read");
+                assert!(n > 0, "unexpected EOF waiting for Shutdown NACK");
+                received.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await;
+        assert!(
+            found_nack.is_ok(),
+            "all-closed admission failure must emit AskNack(HandlerError)"
+        );
+
+        let _ = forwarder.shutdown(Duration::ZERO).await;
+        writer.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
         source.shutdown().await;
         sink.shutdown().await;
     }
