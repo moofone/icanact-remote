@@ -227,13 +227,40 @@ impl ServerControl {
     }
 }
 
+struct GossipRegistryHandleInner {
+    registry: Arc<GossipRegistry>,
+    server_handle: Option<tokio::task::JoinHandle<()>>,
+    server_control: ServerControl,
+    timer_handle: Option<tokio::task::JoinHandle<()>>,
+    monitor_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for GossipRegistryHandleInner {
+    fn drop(&mut self) {
+        // Owner drop must break handler -> client/router/pubsub -> registry cycles
+        // even when the caller never awaits `shutdown()`. Aborting the accept/
+        // timer/monitor tasks alone leaves those strong refs installed.
+        self.registry.begin_drop_retirement();
+        // Aborting the accept loop drops the `JoinSet` that owns every accepted
+        // connection task, which aborts them. Nothing here blocks; deterministic
+        // joining is reserved for `shutdown_and_wait`.
+        self.server_control.advance(ServerPhase::Closing);
+        if let Some(handle) = self.server_handle.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.timer_handle.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.monitor_handle.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Main API for the gossip registry with vector clocks and separated locks
 pub struct GossipRegistryHandle<T = crate::BuilderTlsBootstrap> {
     pub registry: Arc<GossipRegistry>,
-    _server_handle: Option<tokio::task::JoinHandle<()>>,
-    _server_control: ServerControl,
-    _timer_handle: Option<tokio::task::JoinHandle<()>>,
-    _monitor_handle: Option<tokio::task::JoinHandle<()>>,
+    inner: GossipRegistryHandleInner,
     _marker: PhantomData<fn() -> T>,
 }
 
@@ -248,33 +275,12 @@ pub struct GossipClient<T = ()> {
     _marker: PhantomData<fn() -> T>,
 }
 
-impl<T> Drop for GossipRegistryHandle<T> {
-    fn drop(&mut self) {
-        // Owner drop must break handler -> client/router/pubsub -> registry cycles
-        // even when the caller never awaits `shutdown()`. Aborting the accept/
-        // timer/monitor tasks alone leaves those strong refs installed.
-        self.registry.begin_drop_retirement();
-        // Aborting the accept loop drops the `JoinSet` that owns every accepted
-        // connection task, which aborts them. Nothing here blocks; deterministic
-        // joining is reserved for `shutdown_and_wait`.
-        self._server_control.advance(ServerPhase::Closing);
-        if let Some(handle) = self._server_handle.take() {
-            handle.abort();
-        }
-        if let Some(handle) = self._timer_handle.take() {
-            handle.abort();
-        }
-        if let Some(handle) = self._monitor_handle.take() {
-            handle.abort();
-        }
-    }
-}
-
 impl<T> GossipRegistryHandle<T> {
     /// Accepted-connection tasks still owned by the accept loop.
     #[cfg(test)]
     fn tracked_setup_tasks(&self) -> usize {
-        self._server_control
+        self.inner
+            .server_control
             .tracked_setup_tasks
             .load(Ordering::Relaxed)
     }
@@ -417,11 +423,14 @@ impl<T> GossipRegistryHandle<T> {
         );
 
         Ok(Self {
+            inner: GossipRegistryHandleInner {
+                registry: Arc::clone(&registry),
+                server_handle: Some(server_handle),
+                server_control,
+                timer_handle: Some(timer_handle),
+                monitor_handle,
+            },
             registry,
-            _server_handle: Some(server_handle),
-            _server_control: server_control,
-            _timer_handle: Some(timer_handle),
-            _monitor_handle: monitor_handle,
             _marker: PhantomData,
         })
     }
@@ -765,13 +774,13 @@ impl<T> GossipRegistryHandle<T> {
 
         // Stop accepting; accepted connections stay owned by the accept loop so
         // the orderly close below can finish them.
-        self._server_control.advance(ServerPhase::Draining);
+        self.inner.server_control.advance(ServerPhase::Draining);
 
         // Cancel background tasks.
-        if let Some(handle) = self._timer_handle.as_ref() {
+        if let Some(handle) = self.inner.timer_handle.as_ref() {
             handle.abort();
         }
-        if let Some(handle) = self._monitor_handle.as_ref() {
+        if let Some(handle) = self.inner.monitor_handle.as_ref() {
             handle.abort();
         }
 
@@ -781,7 +790,7 @@ impl<T> GossipRegistryHandle<T> {
         // Hand the remaining accepted-connection tasks to the accept loop to
         // cancel and join. This does not wait for it (`&self` cannot join the
         // server task); `shutdown_and_wait` is the deterministic form.
-        self._server_control.advance(ServerPhase::Closing);
+        self.inner.server_control.advance(ServerPhase::Closing);
     }
 
     /// Shutdown and wait for owned task handles to observe cancellation.
@@ -793,16 +802,16 @@ impl<T> GossipRegistryHandle<T> {
 
         // Stop accepting. Accepted-connection tasks remain owned by the accept
         // loop so the registry's orderly close below can finish them.
-        self._server_control.advance(ServerPhase::Draining);
+        self.inner.server_control.advance(ServerPhase::Draining);
 
         // Aborted, then joined to termination: a timeout that dropped the
         // handle would detach a task that has not yet observed cancellation
         // (warned about after 1s, never abandoned).
-        if let Some(handle) = self._timer_handle.take() {
+        if let Some(handle) = self.inner.timer_handle.take() {
             handle.abort();
             crate::registry::join_retired_task(handle).await;
         }
-        if let Some(handle) = self._monitor_handle.take() {
+        if let Some(handle) = self.inner.monitor_handle.take() {
             handle.abort();
             crate::registry::join_retired_task(handle).await;
         }
@@ -815,8 +824,8 @@ impl<T> GossipRegistryHandle<T> {
         // at its next await point, and returning earlier would report success
         // while a setup task (and the stream and handshake permit it owns) is
         // still alive.
-        self._server_control.advance(ServerPhase::Closing);
-        if let Some(handle) = self._server_handle.take() {
+        self.inner.server_control.advance(ServerPhase::Closing);
+        if let Some(handle) = self.inner.server_handle.take() {
             if let Err(err) = handle.await
                 && err.is_panic()
             {
@@ -831,20 +840,10 @@ impl<T> GossipRegistryHandle<T> {
     /// the type parameter is `PhantomData` only. Use this when you need to store handles
     /// constructed with different bootstrap types in the same field or container.
     pub fn forget_bootstrap(self) -> GossipRegistryHandle {
-        // Use ManuallyDrop to suppress T's Drop impl while we move the fields
-        // to a new GossipRegistryHandle with a different (erased) type parameter.
-        // SAFETY: every field is moved into the returned handle which takes
-        // ownership and whose Drop impl will run normally.
-        let this = std::mem::ManuallyDrop::new(self);
-        unsafe {
-            GossipRegistryHandle {
-                registry: std::ptr::read(&this.registry),
-                _server_handle: std::ptr::read(&this._server_handle),
-                _server_control: std::ptr::read(&this._server_control),
-                _timer_handle: std::ptr::read(&this._timer_handle),
-                _monitor_handle: std::ptr::read(&this._monitor_handle),
-                _marker: PhantomData,
-            }
+        GossipRegistryHandle {
+            registry: self.registry,
+            inner: self.inner,
+            _marker: PhantomData,
         }
     }
 }
@@ -1961,7 +1960,7 @@ mod tests {
         // This fixture schedules the competing ownership command itself. The
         // periodic gossip/supervisor task must not dial the synthetic addresses
         // or retire its incumbent while the asserted tie-break runs.
-        if let Some(timer) = handle._timer_handle.take() {
+        if let Some(timer) = handle.inner.timer_handle.take() {
             timer.abort();
             let result = timer.await;
             assert!(result.unwrap_err().is_cancelled());
@@ -4810,7 +4809,8 @@ async fn send_peer_list_gossip_round(registry: Arc<GossipRegistry>, immediate: b
     for task in tasks {
         let registry_clone = registry.clone();
         sends.spawn(async move {
-            if let Err(err) = send_gossip_message_zero_copy(task, registry_clone).await {
+            let mut task = task;
+            if let Err(err) = send_gossip_message_zero_copy(&mut task, registry_clone).await {
                 warn!(error = %err, immediate, "peer list gossip send failed");
             }
         });
@@ -4846,13 +4846,15 @@ async fn run_periodic_gossip_round(registry: &Arc<GossipRegistry>) {
     let mut sends = tokio::task::JoinSet::new();
     for task in tasks {
         let registry_clone = registry.clone();
-        let peer_addr = task.peer_addr;
         let sent_sequence = task.current_sequence;
         sends.spawn(async move {
-            // Send the message using zero-copy persistent connections
-            let outcome = send_gossip_message_zero_copy(task, registry_clone).await;
+            // Send the message using zero-copy persistent connections; if DNS
+            // refresh migrates `task.peer_addr` to `new_addr`, record that
+            // migrated address in `GossipResult` rather than the orphaned old one.
+            let mut task = task;
+            let outcome = send_gossip_message_zero_copy(&mut task, registry_clone).await;
             GossipResult {
-                peer_addr,
+                peer_addr: task.peer_addr,
                 sent_sequence,
                 outcome: gossip_send_outcome_to_result(outcome),
             }
@@ -5190,26 +5192,18 @@ async fn handle_connection(
                 }
             };
 
-            registry.set_peer_capabilities(peer_addr, capabilities);
-            // REMOTE-3: the role is bound to the TLS-authenticated identity.
-            let client_only_session = peer_node_id.and_then(|node_id| {
-                registry.note_remote_role(&node_id.to_peer_id(), capabilities.remote_client_only)
-            });
-            if let Some(node_id) = registry.lookup_node_id(&peer_addr).await {
-                registry
-                    .associate_peer_capabilities_with_node(peer_addr, node_id)
-                    .await;
-            }
-
+            // REMOTE-3 / REMOTE-4: defer publishing peer capabilities and remote
+            // client-only role until `handle_incoming_connection_tls_with_capabilities`
+            // confirms authenticated identity, address arbitration, and tie-break acceptance.
             let registry_weak = Arc::downgrade(&registry);
-            let registry_for_release = client_only_session.map(|_| Arc::clone(&registry));
-            match handle_incoming_connection_tls(
+            match handle_incoming_connection_tls_with_capabilities(
                 tls_stream,
                 peer_addr,
                 registry,
                 Some(registry_weak),
                 peer_node_id,
                 Some(handshake_permit),
+                Some(capabilities),
             )
             .await
             {
@@ -5219,15 +5213,6 @@ async fn handle_connection(
                 ConnectionCloseOutcome::DroppedByTieBreaker => {
                     debug!(peer = %peer_addr, "stream connection dropped by tie-breaker");
                 }
-            }
-            // Session over: drop the client-only peer's dial state, fenced by
-            // this exact session's receipt (REMOTE-4).
-            if let (Some(registry), Some(session), Some(node_id)) =
-                (registry_for_release, client_only_session, peer_node_id)
-            {
-                registry
-                    .release_client_only_session(&node_id.to_peer_id(), session)
-                    .await;
             }
         }
     }
@@ -5249,6 +5234,30 @@ fn inbound_tls_sender_is_authenticated(
 /// Handle an incoming TLS connection - processes all messages over encrypted stream
 #[allow(dead_code)]
 async fn handle_incoming_connection_tls<S>(
+    stream: S,
+    peer_addr: SocketAddr,
+    registry: Arc<GossipRegistry>,
+    registry_weak: Option<std::sync::Weak<GossipRegistry>>,
+    peer_node_id: Option<crate::GossipNodeId>,
+    handshake_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> ConnectionCloseOutcome
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    handle_incoming_connection_tls_with_capabilities(
+        stream,
+        peer_addr,
+        registry,
+        registry_weak,
+        peer_node_id,
+        handshake_permit,
+        None,
+    )
+    .await
+}
+
+#[allow(dead_code)]
+async fn handle_incoming_connection_tls_with_capabilities<S>(
     mut stream: S,
     peer_addr: SocketAddr,
     registry: Arc<GossipRegistry>,
@@ -5259,6 +5268,7 @@ async fn handle_incoming_connection_tls<S>(
     // the lifetime of the established connection. `None` for non-admission
     // call paths (tests).
     mut handshake_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    inbound_capabilities: Option<crate::handshake::PeerCapabilities>,
 ) -> ConnectionCloseOutcome
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -5514,6 +5524,25 @@ where
     }
     let node_id_opt = Some(sender_node_id_from_message);
 
+    // REMOTE-5 / C-06b: cap active unallowlisted inbound connections before
+    // allocating a per-peer session / correlation tracker so Sybil peers
+    // cannot exhaust memory.
+    if registry.config.inbound_peer_allowlist.is_none()
+        && !registry.connection_pool.is_required_peer(&peer_id)
+        && !registry.connection_pool.has_connection_by_peer_id(&peer_id)
+    {
+        let active_cap = registry.config.max_pooled_connections.max(1);
+        if registry.connection_pool.connection_count() >= active_cap {
+            warn!(
+                peer_addr = %peer_addr,
+                peer_id = %peer_id,
+                active_cap,
+                "rejecting unallowlisted inbound connection at active connection cap"
+            );
+            return ConnectionCloseOutcome::Normal { node_id: None };
+        }
+    }
+
     // Prefer the sender's advertised bind address only after validation. If it
     // is rejected, preserve any configured stable address instead of letting an
     // ephemeral TCP source address replace the peer's dial target.
@@ -5655,14 +5684,6 @@ where
         }
         peer_state_addr = effective_addr;
 
-        associate_inbound_capabilities_after_claim(
-            &registry,
-            peer_addr,
-            node_id,
-            Some(effective_addr),
-        )
-        .await;
-
         if effective_addr != peer_addr {
             let mut gossip_state = registry.gossip_state.lock().await;
             if let Some(peer_info) = gossip_state.peers.get_mut(&effective_addr) {
@@ -5692,8 +5713,11 @@ where
             }
         }
 
-        // Notify peer discovery that a connection is established (incoming)
-        registry.mark_peer_connected(effective_addr).await;
+        // Notify peer discovery that a connection is established (incoming),
+        // skipping client-only peers which must never occupy a discovery slot.
+        if !inbound_capabilities.is_some_and(|caps| caps.remote_client_only) {
+            registry.mark_peer_connected(effective_addr).await;
+        }
         // Attribute liveness to the address arbitration accepted and retain
         // the raw TCP source in `PeerInfo::peer_address`. Creating a separate
         // PeerInfo at the ephemeral source would let the first FullSync
@@ -5724,7 +5748,7 @@ where
     });
 
     // Register the TLS stream with the connection pool before handling the first message so responses work
-    let (response_correlation, response_connection) = {
+    let (response_correlation, response_connection, client_only_session) = {
         let buffer_config = crate::connection_pool::BufferConfig::default()
             .with_ask_window(registry.config.ask_window);
         let correlation_tracker = registry
@@ -5809,9 +5833,11 @@ where
         // even after addr_to_peer_id mapping is migrated from ephemeral to bind address
         connection.embedded_peer_id = Some(peer_id.clone());
         connection.authenticated_peer_id = Some(peer_id.clone());
-        connection.peer_capabilities = registry
-            .peer_capabilities
-            .read_sync(&peer_addr, |_, caps| *caps);
+        connection.peer_capabilities = inbound_capabilities.or_else(|| {
+            registry
+                .peer_capabilities
+                .read_sync(&peer_addr, |_, caps| *caps)
+        });
         connection.remote_boot_id = connection.peer_capabilities.map(|caps| caps.remote_boot_id);
 
         let connection_arc = Arc::new(connection);
@@ -6188,6 +6214,38 @@ where
             return ConnectionCloseOutcome::DroppedByTieBreaker;
         }
 
+        // REMOTE-3 / REMOTE-4: publish capabilities and client-only role ONLY
+        // after identity, claim arbitration, and tie-break acceptance, and
+        // BEFORE `mark_peer_connected_if_live` so discovery slot accounting
+        // observes the peer's client-only role.
+        let client_only_session = if let Some(caps) = inbound_capabilities {
+            registry.set_peer_capabilities(peer_state_addr, caps);
+            if peer_addr != peer_state_addr {
+                registry.set_peer_capabilities(peer_addr, caps);
+            }
+            if let Some(node_id) = node_id_opt {
+                associate_inbound_capabilities_after_claim(
+                    &registry,
+                    peer_addr,
+                    node_id,
+                    Some(peer_state_addr),
+                )
+                .await;
+            }
+            registry.note_remote_role(&peer_id, caps.remote_client_only)
+        } else {
+            if let Some(node_id) = node_id_opt {
+                associate_inbound_capabilities_after_claim(
+                    &registry,
+                    peer_addr,
+                    node_id,
+                    Some(peer_state_addr),
+                )
+                .await;
+            }
+            None
+        };
+
         // Guaranteed POST-publication discovery mark. The earlier
         // `mark_peer_connected`/`mark_inbound_connection_observed` call
         // above (right after the first frame identifies `node_id`) runs
@@ -6290,7 +6348,11 @@ where
             peer_addr = %peer_addr,
             "Added incoming TLS connection to pool for bidirectional communication"
         );
-        (connection_arc.correlation.clone(), connection_arc)
+        (
+            connection_arc.correlation.clone(),
+            connection_arc,
+            client_only_session,
+        )
     };
 
     let mut streaming_state = crate::protocol::StreamingState::new();
@@ -6317,6 +6379,19 @@ where
         // path (no first-frame state to hand; it falls back to a fresh state
         // and exits via the connection close).
         streaming_state_handoff.ready.notify_one();
+        if peer_addr != peer_state_addr
+            && !registry
+                .connection_pool
+                .connections_by_addr
+                .contains_sync(&peer_addr)
+        {
+            registry.clear_peer_capabilities(&peer_addr);
+        }
+        if let Some(session) = client_only_session {
+            registry
+                .release_client_only_session(&peer_id, session)
+                .await;
+        }
         return ConnectionCloseOutcome::Normal { node_id: None };
     }
 
@@ -6347,6 +6422,19 @@ where
     } else {
         warn!(peer_addr = %peer_addr, sender_node_id = %sender_node_id,
             "📤 Incoming TLS connection handler loop exited - peer may need reconnection");
+    }
+    if peer_addr != peer_state_addr
+        && !registry
+            .connection_pool
+            .connections_by_addr
+            .contains_sync(&peer_addr)
+    {
+        registry.clear_peer_capabilities(&peer_addr);
+    }
+    if let Some(session) = client_only_session {
+        registry
+            .release_client_only_session(&peer_id, session)
+            .await;
     }
     ConnectionCloseOutcome::Normal {
         node_id: Some(sender_node_id),
@@ -6687,6 +6775,30 @@ pub(crate) async fn handle_response_message(
     payload: crate::AlignedBytes,
     response_correlation: Option<&crate::connection_pool::CorrelationTracker>,
 ) {
+    let authenticated_peer_id = response_correlation.and_then(|tracker| {
+        registry
+            .connection_pool
+            .peer_id_for_correlation_tracker(tracker)
+    });
+    handle_response_message_with_peer(
+        registry,
+        peer_addr,
+        correlation_id,
+        payload,
+        response_correlation,
+        authenticated_peer_id.as_ref(),
+    )
+    .await;
+}
+
+pub(crate) async fn handle_response_message_with_peer(
+    registry: &Arc<GossipRegistry>,
+    peer_addr: SocketAddr,
+    correlation_id: u32,
+    payload: crate::AlignedBytes,
+    response_correlation: Option<&crate::connection_pool::CorrelationTracker>,
+    authenticated_peer_id: Option<&crate::PeerId>,
+) {
     let mut payload = Some(payload);
 
     if let Some(correlation) = response_correlation {
@@ -6697,17 +6809,32 @@ pub(crate) async fn handle_response_message(
 
     let pool = &registry.connection_pool;
 
-    // First, try to deliver via connection's embedded correlation tracker
-    if let Some(conn) = pool.get_connection_by_addr(&peer_addr) {
-        if let Some(ref correlation) = conn.correlation {
-            if correlation.complete(correlation_id, &mut payload) {
-                return;
-            }
+    // First, try to deliver via connection's embedded correlation tracker —
+    // never crossing to a different authenticated peer occupying `peer_addr`.
+    let addr_conn = pool.get_connection_by_addr(&peer_addr);
+    if let Some(ref conn) = addr_conn {
+        let identity_ok = match authenticated_peer_id {
+            Some(authed) => pool.connection_identity_matches_peer(conn, authed),
+            None => true,
+        };
+        if identity_ok
+            && let Some(ref correlation) = conn.correlation
+            && correlation.complete(correlation_id, &mut payload)
+        {
+            return;
         }
     }
 
-    // FALLBACK: Use shared correlation tracker by peer_id.
-    if let Some(peer_id) = pool.get_peer_id_by_addr(&peer_addr) {
+    // FALLBACK: Use shared correlation tracker by authenticated peer_id (never
+    // falling back to a foreign peer's addr_to_peer_id row).
+    let fallback_peer_id = match authenticated_peer_id {
+        Some(authed) => Some(authed.clone()),
+        None => addr_conn
+            .as_ref()
+            .and_then(|conn| conn.authenticated_peer_id.clone())
+            .or_else(|| pool.get_peer_id_by_addr(&peer_addr)),
+    };
+    if let Some(peer_id) = fallback_peer_id {
         if let Some(correlation) = pool.get_shared_correlation_tracker(&peer_id) {
             if correlation.complete(correlation_id, &mut payload) {
                 return;
@@ -6733,6 +6860,30 @@ pub(crate) async fn handle_response_nack_message(
     reason: crate::framing::AskNackReason,
     response_correlation: Option<&crate::connection_pool::CorrelationTracker>,
 ) {
+    let authenticated_peer_id = response_correlation.and_then(|tracker| {
+        registry
+            .connection_pool
+            .peer_id_for_correlation_tracker(tracker)
+    });
+    handle_response_nack_message_with_peer(
+        registry,
+        peer_addr,
+        correlation_id,
+        reason,
+        response_correlation,
+        authenticated_peer_id.as_ref(),
+    )
+    .await;
+}
+
+pub(crate) async fn handle_response_nack_message_with_peer(
+    registry: &Arc<GossipRegistry>,
+    peer_addr: SocketAddr,
+    correlation_id: u32,
+    reason: crate::framing::AskNackReason,
+    response_correlation: Option<&crate::connection_pool::CorrelationTracker>,
+    authenticated_peer_id: Option<&crate::PeerId>,
+) {
     if let Some(correlation) = response_correlation {
         if correlation.complete_nack(correlation_id, reason) {
             return;
@@ -6741,15 +6892,28 @@ pub(crate) async fn handle_response_nack_message(
 
     let pool = &registry.connection_pool;
 
-    if let Some(conn) = pool.get_connection_by_addr(&peer_addr) {
-        if let Some(ref correlation) = conn.correlation {
-            if correlation.complete_nack(correlation_id, reason) {
-                return;
-            }
+    let addr_conn = pool.get_connection_by_addr(&peer_addr);
+    if let Some(ref conn) = addr_conn {
+        let identity_ok = match authenticated_peer_id {
+            Some(authed) => pool.connection_identity_matches_peer(conn, authed),
+            None => true,
+        };
+        if identity_ok
+            && let Some(ref correlation) = conn.correlation
+            && correlation.complete_nack(correlation_id, reason)
+        {
+            return;
         }
     }
 
-    if let Some(peer_id) = pool.get_peer_id_by_addr(&peer_addr) {
+    let fallback_peer_id = match authenticated_peer_id {
+        Some(authed) => Some(authed.clone()),
+        None => addr_conn
+            .as_ref()
+            .and_then(|conn| conn.authenticated_peer_id.clone())
+            .or_else(|| pool.get_peer_id_by_addr(&peer_addr)),
+    };
+    if let Some(peer_id) = fallback_peer_id {
         if let Some(correlation) = pool.get_shared_correlation_tracker(&peer_id) {
             if correlation.complete_nack(correlation_id, reason) {
                 return;
@@ -7118,7 +7282,8 @@ where
     }
     let decoded = crate::framing::decode_control(control)
         .ok_or_else(|| invalid_v5_frame("unknown wire kind"))?;
-    if decoded.body_len == 0 || decoded.body_len > max_message_size {
+    let empty_allowed = decoded.kind == crate::framing::WireKind::RawTell;
+    if (!empty_allowed && decoded.body_len == 0) || decoded.body_len > max_message_size {
         return Err(GossipError::MessageTooLarge {
             size: decoded.body_len,
             max: max_message_size,
@@ -7178,6 +7343,89 @@ mod framing_tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn first_frame_reader_accepts_zero_byte_raw_tell() {
+        let control = framing::try_encode_control(framing::WireKind::RawTell, 0)
+            .expect("zero-byte RawTell control word must encode");
+        let parsed = read_frame(control.to_vec()).await;
+        match parsed {
+            MessageReadResult::Raw(bytes) => assert!(bytes.is_empty()),
+            other => panic!("expected empty RawTell, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_response_message_with_peer_never_falls_back_to_foreign_peer() {
+        let registry = std::sync::Arc::new(crate::registry::GossipRegistry::<()>::new(
+            "127.0.0.1:41020".parse().unwrap(),
+            crate::GossipConfig {
+                key_pair: Some(crate::KeyPair::new_for_testing("r4-resp-local")),
+                ..Default::default()
+            },
+        ));
+        let peer_a = crate::KeyPair::new_for_testing("r4-resp-peer-a").peer_id();
+        let peer_b = crate::KeyPair::new_for_testing("r4-resp-peer-b").peer_id();
+        let shared_addr: SocketAddr = "127.0.0.1:41021".parse().unwrap();
+
+        let tracker_b = registry
+            .connection_pool
+            .get_or_create_correlation_tracker(&peer_b);
+        let slot_b = tracker_b.allocate().expect("allocate ask slot for peer B");
+        let corr_id = slot_b.id();
+        let mut foreign_conn = crate::connection_pool::LockFreeConnection::new(
+            shared_addr,
+            crate::connection_pool::ConnectionDirection::Outbound,
+        );
+        foreign_conn.authenticated_peer_id = Some(peer_b.clone());
+        foreign_conn.embedded_peer_id = Some(peer_b.clone());
+        foreign_conn.correlation = Some(tracker_b.clone());
+        let _ = registry
+            .connection_pool
+            .connections_by_addr
+            .upsert_sync(shared_addr, std::sync::Arc::new(foreign_conn));
+        registry
+            .connection_pool
+            .add_addr_to_peer_id(shared_addr, peer_b.clone());
+
+        // Response authenticated as peer_a must NOT deliver to peer_b occupying shared_addr.
+        let tracker_a = registry
+            .connection_pool
+            .get_or_create_correlation_tracker(&peer_a);
+        let aligned_pool = std::sync::Arc::new(crate::AlignedBytesPool::default());
+        super::handle_response_message_with_peer(
+            &registry,
+            shared_addr,
+            corr_id,
+            crate::AlignedBytes::from_pooled_slice(b"forged", aligned_pool.clone()),
+            Some(&tracker_a),
+            Some(&peer_a),
+        )
+        .await;
+
+        // Same for NACKs.
+        super::handle_response_nack_message_with_peer(
+            &registry,
+            shared_addr,
+            corr_id,
+            framing::AskNackReason::NoDispatcher,
+            Some(&tracker_a),
+            Some(&peer_a),
+        )
+        .await;
+
+        // Peer B's correlation slot must still be unclaimed and completable by Peer B.
+        let mut legit = Some(crate::AlignedBytes::from_pooled_slice(
+            b"legit",
+            aligned_pool,
+        ));
+        assert!(
+            tracker_b.complete(corr_id, &mut legit),
+            "peer_a response/NACK must never complete or NACK peer_b's in-flight ask via addr fallback"
+        );
+        drop(slot_b);
+        registry.shutdown().await;
     }
 
     fn parse_with_routes(
@@ -7751,7 +7999,7 @@ mod gossip_send_outcome_tests {
 
 /// Zero-copy gossip message sender - eliminates bottlenecks in serialization and connection handling
 async fn send_gossip_message_zero_copy(
-    mut task: GossipTask,
+    task: &mut GossipTask,
     registry: Arc<GossipRegistry>,
 ) -> Result<()> {
     let mut conn = registry

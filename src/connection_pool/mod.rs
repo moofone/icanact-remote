@@ -33,29 +33,47 @@ use tracing::{debug, error, info, warn};
 /// re-entry into publication is safe.
 struct DisconnectDeliveryState {
     generation: AtomicU64,
+    waiters: AtomicUsize,
+    wait_sync: OnceLock<(std::sync::Mutex<()>, std::sync::Condvar)>,
 }
 
 impl DisconnectDeliveryState {
     const fn new() -> Self {
         Self {
             generation: AtomicU64::new(0),
+            waiters: AtomicUsize::new(0),
+            wait_sync: OnceLock::new(),
         }
     }
 
+    fn sync_pair(&self) -> &(std::sync::Mutex<()>, std::sync::Condvar) {
+        self.wait_sync
+            .get_or_init(|| (std::sync::Mutex::new(()), std::sync::Condvar::new()))
+    }
+
+    #[cfg(test)]
     fn try_arm(&'static self) -> Option<DisconnectDeliveryClaim> {
+        Self::try_arm_ref(DisconnectDeliveryStateRef::Static(self))
+    }
+
+    fn try_arm_arc(self: &Arc<Self>) -> Option<DisconnectDeliveryClaim> {
+        Self::try_arm_ref(DisconnectDeliveryStateRef::Arc(Arc::clone(self)))
+    }
+
+    fn try_arm_ref(state: DisconnectDeliveryStateRef) -> Option<DisconnectDeliveryClaim> {
         loop {
-            let current = self.generation.load(Ordering::Acquire);
+            let current = state.generation.load(Ordering::Acquire);
             if current & 3 != 0 {
                 return None;
             }
             let armed = current.wrapping_add(1);
-            if self
+            if state
                 .generation
                 .compare_exchange(current, armed, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
                 return Some(DisconnectDeliveryClaim {
-                    state: self,
+                    state,
                     armed,
                     entered: false,
                 });
@@ -63,41 +81,81 @@ impl DisconnectDeliveryState {
         }
     }
 
+    #[cfg(test)]
     fn begin(&'static self) -> DisconnectPublicationGuard {
+        Self::begin_ref(DisconnectDeliveryStateRef::Static(self))
+    }
+
+    fn begin_arc(self: &Arc<Self>) -> DisconnectPublicationGuard {
+        Self::begin_ref(DisconnectDeliveryStateRef::Arc(Arc::clone(self)))
+    }
+
+    fn begin_ref(state: DisconnectDeliveryStateRef) -> DisconnectPublicationGuard {
         loop {
-            let current = self.generation.load(Ordering::Acquire);
+            let current = state.generation.load(Ordering::Acquire);
             match current & 3 {
                 0 => {
                     // Idle -> Publishing. The generation changes before the
                     // pool slot is touched, so a notifier cannot arm against
                     // the old slot during this publication's commit window.
                     let publishing = current.wrapping_add(3);
-                    if self
+                    if state
                         .generation
                         .compare_exchange(current, publishing, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
-                        return DisconnectPublicationGuard {
-                            state: self,
-                            owned: true,
-                        };
+                        return DisconnectPublicationGuard { state, owned: true };
                     }
                 }
                 1 => {
                     // Armed -> Publishing supersedes the stale callback.
                     let publishing = current.wrapping_add(2);
-                    if self
+                    if state
                         .generation
                         .compare_exchange(current, publishing, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
-                        return DisconnectPublicationGuard {
-                            state: self,
-                            owned: true,
-                        };
+                        return DisconnectPublicationGuard { state, owned: true };
                     }
                 }
-                _ => std::thread::yield_now(),
+                _ => {
+                    let (lock, cvar) = state.sync_pair();
+                    state.waiters.fetch_add(1, Ordering::AcqRel);
+                    let mut guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while (state.generation.load(Ordering::Acquire) & 3) >= 2 {
+                        guard = cvar
+                            .wait(guard)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    drop(guard);
+                    state.waiters.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        }
+    }
+
+    /// Non-blocking supersede of any armed claim without entering `Publishing`.
+    /// Used so per-pool publication never blocks on another pool while legacy
+    /// global-claim tests remain linearized against publication.
+    fn supersede_if_armed(&self) {
+        loop {
+            let current = self.generation.load(Ordering::Acquire);
+            if current & 3 != 1 {
+                return;
+            }
+            if self
+                .generation
+                .compare_exchange(
+                    current,
+                    current.wrapping_add(3),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return;
             }
         }
     }
@@ -111,13 +169,55 @@ impl DisconnectDeliveryState {
             Ordering::Release,
             Ordering::Relaxed,
         );
+        if self.waiters.load(Ordering::Acquire) > 0 {
+            let (lock, cvar) = self.sync_pair();
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cvar.notify_all();
+        }
+    }
+}
+
+enum DisconnectDeliveryStateRef {
+    #[cfg(test)]
+    Static(&'static DisconnectDeliveryState),
+    Arc(Arc<DisconnectDeliveryState>),
+}
+
+impl std::ops::Deref for DisconnectDeliveryStateRef {
+    type Target = DisconnectDeliveryState;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            #[cfg(test)]
+            Self::Static(state) => state,
+            Self::Arc(state) => state,
+        }
     }
 }
 
 static DISCONNECT_DELIVERY_STATE: DisconnectDeliveryState = DisconnectDeliveryState::new();
+static POOL_DISCONNECT_DELIVERY_STATES: OnceLock<SccHashMap<usize, Arc<DisconnectDeliveryState>>> =
+    OnceLock::new();
+
+fn pool_disconnect_delivery_state(pool_key: usize) -> Arc<DisconnectDeliveryState> {
+    POOL_DISCONNECT_DELIVERY_STATES
+        .get_or_init(SccHashMap::default)
+        .entry_sync(pool_key)
+        .or_insert_with(|| Arc::new(DisconnectDeliveryState::new()))
+        .get()
+        .clone()
+}
+
+pub(crate) fn remove_pool_disconnect_delivery_state(pool_key: usize) {
+    if let Some(states) = POOL_DISCONNECT_DELIVERY_STATES.get() {
+        let _ = states.remove_sync(&pool_key);
+    }
+}
 
 pub(crate) struct DisconnectDeliveryClaim {
-    state: &'static DisconnectDeliveryState,
+    state: DisconnectDeliveryStateRef,
     armed: u64,
     entered: bool,
 }
@@ -156,7 +256,7 @@ impl Drop for DisconnectDeliveryClaim {
 }
 
 pub(crate) struct DisconnectPublicationGuard {
-    state: &'static DisconnectDeliveryState,
+    state: DisconnectDeliveryStateRef,
     owned: bool,
 }
 
@@ -168,12 +268,24 @@ impl Drop for DisconnectPublicationGuard {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn try_arm_disconnect_delivery() -> Option<DisconnectDeliveryClaim> {
     DISCONNECT_DELIVERY_STATE.try_arm()
 }
 
+pub(crate) fn try_arm_pool_disconnect_delivery(pool_key: usize) -> Option<DisconnectDeliveryClaim> {
+    pool_disconnect_delivery_state(pool_key).try_arm_arc()
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn begin_disconnect_publication() -> DisconnectPublicationGuard {
     DISCONNECT_DELIVERY_STATE.begin()
+}
+
+pub(crate) fn begin_pool_disconnect_publication(pool_key: usize) -> DisconnectPublicationGuard {
+    DISCONNECT_DELIVERY_STATE.supersede_if_armed();
+    pool_disconnect_delivery_state(pool_key).begin_arc()
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -364,6 +476,109 @@ mod disconnect_delivery_tests {
                 .read_sync(&addr, |_, current| Arc::ptr_eq(current, &connection))
                 .unwrap_or(false)
         );
+    }
+
+    #[test]
+    fn publish_current_peer_connection_refuses_mismatched_authenticated_peer_and_resets_timeout_streak()
+     {
+        let pool = ConnectionPool::<()>::new(4, Duration::from_secs(1));
+        let peer_a = crate::KeyPair::new_for_testing("r4-pub-peer-a").peer_id();
+        let peer_b = crate::KeyPair::new_for_testing("r4-pub-peer-b").peer_id();
+        let addr: SocketAddr = "127.0.0.1:41010".parse().unwrap();
+
+        let mut foreign = LockFreeConnection::new(addr, ConnectionDirection::Outbound);
+        foreign.authenticated_peer_id = Some(peer_b.clone());
+        foreign.embedded_peer_id = Some(peer_a.clone());
+        assert!(
+            !pool.publish_current_peer_connection(&peer_a, Arc::new(foreign)),
+            "publish_current_peer_connection must refuse mismatched authenticated_peer_id"
+        );
+        assert!(pool.peer_current_connection_snapshot(&peer_a).is_none());
+
+        // Seed consecutive_ask_timeouts and verify publishing a valid new session resets it.
+        let session = pool.get_or_create_peer_session(&peer_a);
+        assert_eq!(session.record_ask_timeout(), 1);
+        assert_eq!(session.record_ask_timeout(), 2);
+
+        let mut valid = LockFreeConnection::new(addr, ConnectionDirection::Outbound);
+        valid.authenticated_peer_id = Some(peer_a.clone());
+        valid.embedded_peer_id = Some(peer_a.clone());
+        assert!(pool.publish_current_peer_connection(&peer_a, Arc::new(valid)));
+        assert_eq!(
+            session
+                .consecutive_ask_timeouts
+                .load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "publishing a fresh current_connection must reset consecutive_ask_timeouts"
+        );
+    }
+
+    #[test]
+    fn connection_identity_matches_peer_prefers_authenticated_over_stale_embedded() {
+        let pool = ConnectionPool::<()>::new(4, Duration::from_secs(1));
+        let peer_a = crate::KeyPair::new_for_testing("r4-id-peer-a").peer_id();
+        let peer_b = crate::KeyPair::new_for_testing("r4-id-peer-b").peer_id();
+        let addr: SocketAddr = "127.0.0.1:41011".parse().unwrap();
+
+        let mut conn = LockFreeConnection::new(addr, ConnectionDirection::Outbound);
+        conn.embedded_peer_id = Some(peer_a.clone());
+        conn.authenticated_peer_id = Some(peer_b.clone());
+
+        assert!(
+            !pool.connection_identity_matches_peer(&conn, &peer_a),
+            "stale embedded_peer_id must not override a mismatched authenticated_peer_id"
+        );
+        assert!(pool.connection_identity_matches_peer(&conn, &peer_b));
+    }
+
+    #[test]
+    fn peer_current_connection_snapshot_rejects_foreign_peer_at_configured_addr() {
+        let pool = ConnectionPool::<()>::new(4, Duration::from_secs(1));
+        let peer_a = crate::KeyPair::new_for_testing("r4-snap-peer-a").peer_id();
+        let peer_b = crate::KeyPair::new_for_testing("r4-snap-peer-b").peer_id();
+        let addr: SocketAddr = "127.0.0.1:41012".parse().unwrap();
+
+        pool.set_configured_peer_addr(&peer_a, addr);
+        let mut foreign = LockFreeConnection::new(addr, ConnectionDirection::Outbound);
+        foreign.authenticated_peer_id = Some(peer_b.clone());
+        foreign.embedded_peer_id = Some(peer_b);
+        let _ = pool
+            .connections_by_addr
+            .upsert_sync(addr, Arc::new(foreign));
+
+        assert!(
+            pool.peer_current_connection_snapshot(&peer_a).is_none(),
+            "peer_current_connection_snapshot must not return another peer's connection at configured addr"
+        );
+    }
+
+    #[test]
+    fn idle_peer_sessions_are_lru_capped_for_sybil_resistance() {
+        let pool = ConnectionPool::<()>::new(4, Duration::from_secs(1));
+        let cap = pool.max_idle_peer_sessions();
+        for i in 0..(cap + 32) {
+            let p = crate::KeyPair::new_for_testing(format!("r4-sybil-{i}")).peer_id();
+            let _ = pool.get_or_create_peer_session(&p);
+        }
+        pool.prune_idle_peer_sessions();
+        assert!(
+            pool.peer_sessions.len() <= cap,
+            "idle peer_sessions ({}) must stay bounded at <= {}",
+            pool.peer_sessions.len(),
+            cap
+        );
+    }
+
+    #[test]
+    fn per_pool_disconnect_delivery_states_are_isolated() {
+        let pool_a = ConnectionPool::<()>::new(4, Duration::from_secs(1));
+        let pool_b = ConnectionPool::<()>::new(4, Duration::from_secs(1));
+        let _pub_a = pool_a.begin_disconnect_publication();
+        // Pool B must be able to arm and enter without blocking on Pool A's publication.
+        let claim_b = pool_b
+            .try_arm_disconnect_delivery()
+            .expect("pool B must arm independently of pool A");
+        assert!(claim_b.enter());
     }
 }
 

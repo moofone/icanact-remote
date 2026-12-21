@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rand::Rng;
 use tracing::{debug, warn};
@@ -211,6 +211,9 @@ pub struct PeerDiscovery {
     additional_self_addr: Option<SocketAddr>,
     /// The sole peer-discovery state map.
     peer_states: HashMap<SocketAddr, PeerState>,
+    /// Monotonic timestamps for `Pending`/`Failed` states so NTP wall-clock
+    /// steps cannot freeze retry backoff or prematurely purge entries.
+    state_instants: HashMap<SocketAddr, Instant>,
     /// Monotonic source for `PeerState::Pending::claim_generation`. Plain
     /// `u64`, not an atomic: `PeerDiscovery` lives behind `GossipState`'s
     /// single `Mutex`, never accessed concurrently.
@@ -225,6 +228,7 @@ impl PeerDiscovery {
             local_addr,
             additional_self_addr: None,
             peer_states: HashMap::new(),
+            state_instants: HashMap::new(),
             next_claim_generation: 0,
         }
     }
@@ -313,9 +317,20 @@ impl PeerDiscovery {
                         // Already pending, skip
                         continue;
                     }
-                    PeerState::Failed { .. } => {
-                        // Check if backoff expired
-                        if !state.should_retry(now) {
+                    PeerState::Failed {
+                        retry_delay_seconds,
+                        ..
+                    } => {
+                        // Check if backoff expired using receiver-local monotonic time when available.
+                        let retry_ready = self
+                            .state_instants
+                            .get(&addr)
+                            .map(|since_instant| {
+                                Instant::now().saturating_duration_since(*since_instant)
+                                    >= Duration::from_secs(*retry_delay_seconds)
+                            })
+                            .unwrap_or_else(|| state.should_retry(now));
+                        if !retry_ready {
                             debug!(
                                 addr = %addr,
                                 backoff_secs = state.backoff_seconds(),
@@ -362,6 +377,7 @@ impl PeerDiscovery {
                     claim_generation: self.next_claim_generation,
                 },
             );
+            self.state_instants.insert(*addr, Instant::now());
         }
 
         candidates
@@ -382,6 +398,21 @@ impl PeerDiscovery {
     /// Uses unified peer_states for state lookup.
     pub fn should_retry(&self, addr: &SocketAddr) -> bool {
         match self.peer_states.get(addr) {
+            Some(PeerState::Failed {
+                retry_delay_seconds,
+                ..
+            }) => self
+                .state_instants
+                .get(addr)
+                .map(|since_instant| {
+                    Instant::now().saturating_duration_since(*since_instant)
+                        >= Duration::from_secs(*retry_delay_seconds)
+                })
+                .unwrap_or_else(|| {
+                    self.peer_states
+                        .get(addr)
+                        .is_none_or(|state| state.should_retry(current_timestamp()))
+                }),
             Some(state) => state.should_retry(current_timestamp()),
             None => true, // No state record, can try
         }
@@ -412,6 +443,7 @@ impl PeerDiscovery {
 
         if let Some((_, evicted_addr)) = oldest {
             self.peer_states.remove(&evicted_addr);
+            self.state_instants.remove(&evicted_addr);
             warn!(
                 addr = %evicted_addr,
                 failed_cap,
@@ -451,6 +483,7 @@ impl PeerDiscovery {
                 "peer exceeded max failures, removing from discovery"
             );
             self.peer_states.remove(&addr);
+            self.state_instants.remove(&addr);
         } else {
             self.make_room_for_failed_peer(addr);
             let retry_delay_seconds =
@@ -463,6 +496,7 @@ impl PeerDiscovery {
                     retry_delay_seconds,
                 },
             );
+            self.state_instants.insert(addr, Instant::now());
         }
 
         should_remove
@@ -474,6 +508,7 @@ impl PeerDiscovery {
     /// operation that replaces any previous state.
     pub fn on_peer_connected(&mut self, addr: SocketAddr) {
         self.peer_states.insert(addr, PeerState::Connected);
+        self.state_instants.remove(&addr);
     }
 
     /// Record a peer disconnection
@@ -481,6 +516,7 @@ impl PeerDiscovery {
     /// Atomically removes peer from tracking.
     pub fn on_peer_disconnected(&mut self, addr: SocketAddr) {
         self.peer_states.remove(&addr);
+        self.state_instants.remove(&addr);
     }
 
     /// Get the current number of connected peers
@@ -525,8 +561,10 @@ impl PeerDiscovery {
                     retry_delay_seconds,
                 },
             );
+            self.state_instants.insert(*addr, Instant::now());
         } else {
             self.peer_states.remove(addr);
+            self.state_instants.remove(addr);
         }
     }
 
@@ -595,12 +633,91 @@ impl PeerDiscovery {
     pub(crate) fn restore_peer_state(&mut self, addr: SocketAddr, state: Option<PeerState>) {
         match state {
             Some(state) => {
+                let is_timed = !state.is_connected();
                 self.peer_states.insert(addr, state);
+                if is_timed {
+                    self.state_instants.entry(addr).or_insert_with(Instant::now);
+                } else {
+                    self.state_instants.remove(&addr);
+                }
             }
             None => {
                 self.peer_states.remove(&addr);
+                self.state_instants.remove(&addr);
             }
         }
+    }
+
+    /// Expire pending/failed peers using the local monotonic clock so NTP
+    /// wall-clock steps cannot purge live retries or freeze expiry.
+    pub(crate) fn cleanup_expired_monotonic(
+        &mut self,
+        now_instant: Instant,
+    ) -> PeerDiscoveryCleanupStats {
+        let mut stats = PeerDiscoveryCleanupStats::default();
+        let pending_ttl = self.config.pending_ttl;
+        let fail_ttl = self.config.fail_ttl;
+        let now_wall = current_timestamp();
+
+        let mut to_remove = Vec::new();
+        let mut expired_retries = Vec::new();
+
+        for (addr, state) in self.peer_states.iter() {
+            let elapsed = self
+                .state_instants
+                .get(addr)
+                .map(|since| now_instant.saturating_duration_since(*since));
+            match state {
+                PeerState::Pending {
+                    since,
+                    attempts,
+                    previous_retry_delay_seconds,
+                    ..
+                } if !pending_ttl.is_zero()
+                    && elapsed.map_or_else(
+                        || now_wall.saturating_sub(*since) > pending_ttl.as_secs(),
+                        |age| age > pending_ttl,
+                    ) =>
+                {
+                    stats.pending_removed += 1;
+                    if *attempts == 0 {
+                        to_remove.push(*addr);
+                    } else {
+                        expired_retries.push((*addr, *attempts, *previous_retry_delay_seconds));
+                    }
+                }
+                PeerState::Failed { since, .. }
+                    if !fail_ttl.is_zero()
+                        && elapsed.map_or_else(
+                            || now_wall.saturating_sub(*since) > fail_ttl.as_secs(),
+                            |age| age > fail_ttl,
+                        ) =>
+                {
+                    to_remove.push(*addr);
+                    stats.failed_removed += 1;
+                }
+                _ => {}
+            }
+        }
+
+        for addr in &to_remove {
+            self.peer_states.remove(addr);
+            self.state_instants.remove(addr);
+        }
+        for (addr, attempts, retry_delay_seconds) in expired_retries {
+            self.make_room_for_failed_peer(addr);
+            self.peer_states.insert(
+                addr,
+                PeerState::Failed {
+                    since: now_wall,
+                    attempts,
+                    retry_delay_seconds,
+                },
+            );
+            self.state_instants.insert(addr, now_instant);
+        }
+
+        stats
     }
 
     /// Expire pending/failed peers while retaining retry history.
@@ -637,8 +754,10 @@ impl PeerDiscovery {
             }
         }
 
+        let now_instant = Instant::now();
         for addr in &to_remove {
             self.peer_states.remove(addr);
+            self.state_instants.remove(addr);
         }
         for (addr, attempts, retry_delay_seconds) in expired_retries {
             self.make_room_for_failed_peer(addr);
@@ -650,6 +769,7 @@ impl PeerDiscovery {
                     retry_delay_seconds,
                 },
             );
+            self.state_instants.insert(addr, now_instant);
         }
 
         stats
@@ -1634,6 +1754,7 @@ mod tests {
                             retry_delay_seconds,
                         },
                     );
+                    discovery.state_instants.remove(&peer);
                 }
                 let regossip = discovery.on_peer_list_gossip(&gossip_for_peer());
                 assert_eq!(
