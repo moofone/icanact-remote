@@ -335,3 +335,25 @@ async fn tls_first_frame_reader_accepts_zero_byte_raw_tell() {
     assert_eq!(decoded.kind, framing::WireKind::RawTell);
     assert_eq!(decoded.body_len, 0);
 }
+
+/// Compile-time visibility regression check: `GossipRegistryHandle::registry`
+/// must remain `pub` to external crates (while `GossipClient::registry` remains
+/// intentionally private, matching `main`).
+#[test]
+fn gossip_registry_handle_registry_field_remains_public() {
+    fn _assert_handle_registry_is_public(
+        handle: &icanact_remote::GossipRegistryHandle,
+    ) -> (
+        &std::sync::Arc<GossipRegistry>,
+        icanact_remote::GossipClient<icanact_remote::BuilderTlsBootstrap>,
+    ) {
+        (&handle.registry, handle.client())
+    }
+    let _ = _assert_handle_registry_is_public
+        as fn(
+            &icanact_remote::GossipRegistryHandle,
+        ) -> (
+            &std::sync::Arc<GossipRegistry>,
+            icanact_remote::GossipClient<icanact_remote::BuilderTlsBootstrap>,
+        );
+}

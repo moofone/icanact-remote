@@ -227,6 +227,24 @@ impl ServerControl {
     }
 }
 
+/// Main API for the gossip registry with vector clocks and separated locks
+pub struct GossipRegistryHandle<T = crate::BuilderTlsBootstrap> {
+    pub registry: Arc<GossipRegistry>,
+    inner: GossipRegistryHandleInner,
+    _marker: PhantomData<fn() -> T>,
+}
+
+/// Cloneable client view for performing peer lookups and sending messages via the underlying
+/// registry/connection pool.
+///
+/// This intentionally does **not** own server/task lifetimes; it is safe to clone and use from
+/// service handlers (e.g. feature-gated relay protocols).
+#[derive(Clone)]
+pub struct GossipClient<T = ()> {
+    registry: Arc<GossipRegistry>,
+    _marker: PhantomData<fn() -> T>,
+}
+
 struct GossipRegistryHandleInner {
     registry: Arc<GossipRegistry>,
     server_handle: Option<tokio::task::JoinHandle<()>>,
@@ -255,24 +273,6 @@ impl Drop for GossipRegistryHandleInner {
             handle.abort();
         }
     }
-}
-
-/// Main API for the gossip registry with vector clocks and separated locks
-pub struct GossipRegistryHandle<T = crate::BuilderTlsBootstrap> {
-    pub registry: Arc<GossipRegistry>,
-    inner: GossipRegistryHandleInner,
-    _marker: PhantomData<fn() -> T>,
-}
-
-/// Cloneable client view for performing peer lookups and sending messages via the underlying
-/// registry/connection pool.
-///
-/// This intentionally does **not** own server/task lifetimes; it is safe to clone and use from
-/// service handlers (e.g. feature-gated relay protocols).
-#[derive(Clone)]
-pub struct GossipClient<T = ()> {
-    registry: Arc<GossipRegistry>,
-    _marker: PhantomData<fn() -> T>,
 }
 
 impl<T> GossipRegistryHandle<T> {
