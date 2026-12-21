@@ -6545,10 +6545,45 @@ impl LockFreeStreamHandle {
             .await
     }
 
+    /// Enqueue an `io_task`-originated terminal ask response or NACK without
+    /// ever awaiting `write_queue.push().await`. Tries `immediate_write_queue`
+    /// first, then non-blocking `write_queue`. If BOTH queues are saturated,
+    /// fail closed by retiring the connection via `signal_shutdown()` rather
+    /// than silently dropping the terminal outcome and stranding the remote
+    /// caller until timeout.
+    fn enqueue_critical_reply_or_retire(&self, payload: WritePayload) -> Result<()> {
+        match self.submit_payload(
+            &self.immediate_write_queue,
+            payload,
+            WriteCommand::ImmediatePayload,
+        )? {
+            None => Ok(()),
+            Some(WriteCommand::ImmediatePayload(payload)) => {
+                match self.enqueue_write_nonblocking(payload) {
+                    Ok(()) => Ok(()),
+                    Err(GossipError::WriteQueueFull) => {
+                        warn!(
+                            peer = %self.addr,
+                            "both immediate_write_queue and write_queue full for terminal ask reply/NACK; retiring connection"
+                        );
+                        self.signal_shutdown();
+                        Err(GossipError::WriteQueueFull)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Some(_) => {
+                self.signal_shutdown();
+                Err(GossipError::WriteQueueFull)
+            }
+        }
+    }
+
     /// Non-blocking ask NACK enqueue for `io_task`-originated protocol replies.
     /// Routes through `immediate_write_queue` first (with non-blocking fallback
-    /// to `write_queue`) so `io_task` never self-deadlocks awaiting
-    /// `write_queue.push().await`.
+    /// to `write_queue`, retiring the connection if both queues are full) so
+    /// `io_task` never self-deadlocks awaiting `write_queue.push().await` and
+    /// never silently drops a terminal NACK.
     pub(crate) fn try_write_ask_nack_immediate(
         &self,
         correlation_id: u32,
@@ -6556,18 +6591,12 @@ impl LockFreeStreamHandle {
     ) -> Result<()> {
         let header = crate::framing::write_ask_nack_header(correlation_id, reason);
         let frame = bytes::Bytes::copy_from_slice(&header);
-        match self.enqueue_immediate_write_nonblocking(WritePayload::TrustedFrame(frame.clone())) {
-            Ok(()) => Ok(()),
-            Err(GossipError::WriteQueueFull) => {
-                self.enqueue_write_nonblocking(WritePayload::TrustedFrame(frame))
-            }
-            Err(e) => Err(e),
-        }
+        self.enqueue_critical_reply_or_retire(WritePayload::TrustedFrame(frame))
     }
 
     /// Non-blocking inline response enqueue for `io_task`-originated protocol
     /// replies (`immediate_write_queue` first, non-blocking `write_queue`
-    /// fallback).
+    /// fallback, fail-closed retirement if both queues are full).
     pub(crate) fn try_write_inline_response_immediate(
         &self,
         correlation_id: u32,
@@ -6578,25 +6607,16 @@ impl LockFreeStreamHandle {
             correlation_id,
             payload.len(),
         )?;
-        match self.enqueue_immediate_write_nonblocking(WritePayload::HeaderInline {
+        self.enqueue_critical_reply_or_retire(WritePayload::HeaderInline {
             header,
             header_len: 16,
-            payload: payload.clone(),
-        }) {
-            Ok(()) => Ok(()),
-            Err(GossipError::WriteQueueFull) => {
-                self.enqueue_write_nonblocking(WritePayload::HeaderInline {
-                    header,
-                    header_len: 16,
-                    payload,
-                })
-            }
-            Err(e) => Err(e),
-        }
+            payload,
+        })
     }
 
     /// Non-blocking pooled inline response enqueue for `io_task`-originated
-    /// protocol replies (`immediate_write_queue` first, non-blocking fallback).
+    /// protocol replies (`immediate_write_queue` first, non-blocking fallback,
+    /// fail-closed retirement if both queues are full).
     pub(crate) fn try_write_pooled_response_immediate(
         &self,
         correlation_id: u32,
@@ -6610,24 +6630,13 @@ impl LockFreeStreamHandle {
             payload_len,
         )?;
         let prefix_len = prefix.map(|p| p.len() as u8).unwrap_or(0);
-        let cmd = WritePayload::HeaderInlinePooled {
+        self.enqueue_critical_reply_or_retire(WritePayload::HeaderInlinePooled {
             header,
             header_len: 16,
             prefix,
             prefix_len,
             payload,
-        };
-        match self.submit_payload(
-            &self.immediate_write_queue,
-            cmd,
-            WriteCommand::ImmediatePayload,
-        )? {
-            None => Ok(()),
-            Some(WriteCommand::ImmediatePayload(payload)) => {
-                self.enqueue_write_nonblocking(payload)
-            }
-            Some(_) => Err(GossipError::WriteQueueFull),
-        }
+        })
     }
 
     pub async fn write_bytes_control(&self, data: bytes::Bytes) -> Result<()> {

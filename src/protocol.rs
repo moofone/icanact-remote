@@ -4396,6 +4396,177 @@ mod tests {
         writer_task.abort();
     }
 
+    /// PR #265 [P1]: When BOTH `immediate_write_queue` and `write_queue` are
+    /// full during a protocol reply or ask NACK, the connection must be
+    /// deterministically retired instead of silently dropping the terminal
+    /// outcome while leaving the remote peer open to hang until timeout.
+    #[tokio::test(flavor = "current_thread")]
+    async fn qa_r3_double_full_write_queues_retire_connection_instead_of_dropping_reply_or_nack() {
+        struct ReplyKindHandler;
+        impl crate::registry::ActorMessageHandlerSync for ReplyKindHandler {
+            fn handle_actor_message_sync(
+                &self,
+                actor_id: u64,
+                _type_hash: u32,
+                _payload: crate::AlignedBytes,
+                _correlation_id: Option<u32>,
+            ) -> Result<Option<crate::registry::ActorResponse>> {
+                match actor_id {
+                    1 => Ok(Some(crate::registry::ActorResponse::Bytes(
+                        bytes::Bytes::from_static(b"ok"),
+                    ))),
+                    2 => {
+                        let payload =
+                            crate::typed::PooledPayload::try_from_pooled_bytes(2, |buf| {
+                                buf.extend_from_slice(b"ok");
+                            })
+                            .expect("test pooled payload");
+                        Ok(Some(crate::registry::ActorResponse::Pooled {
+                            payload,
+                            prefix: None,
+                            payload_len: 2,
+                        }))
+                    }
+                    _ => Err(GossipError::ActorNotFound(format!("actor-{actor_id}"))),
+                }
+            }
+        }
+
+        async fn run_case(port: u16, msg: MessageReadResult) {
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            let config = crate::GossipConfig {
+                key_pair: Some(crate::KeyPair::new_for_testing(format!(
+                    "qa-r3-double-full-{port}"
+                ))),
+                ..Default::default()
+            };
+            let registry = Arc::new(crate::registry::GossipRegistry::<()>::new(addr, config));
+            registry
+                .set_actor_message_handler_sync(Arc::new(ReplyKindHandler))
+                .await;
+
+            let (io, _peer_io) = tokio::io::duplex(4096);
+            let (stream_handle, writer_task, _) = crate::connection_pool::LockFreeStreamHandle::new(
+                io,
+                addr,
+                crate::connection_pool::ChannelId::Global,
+                crate::connection_pool::BufferConfig::default().with_write_queue_capacity(128),
+                None,
+                None,
+            );
+            let stream_handle = Arc::new(stream_handle);
+            let mut conn = crate::connection_pool::LockFreeConnection::new(
+                addr,
+                crate::connection_pool::ConnectionDirection::Inbound,
+            );
+            conn.stream_handle = Some(stream_handle.clone());
+            conn.set_state(crate::connection_pool::ConnectionState::Connected);
+            let peer_id =
+                crate::KeyPair::new_for_testing(format!("qa-r3-double-full-peer-{port}")).peer_id();
+            registry
+                .connection_pool
+                .add_connection_by_peer_id(peer_id, addr, Arc::new(conn));
+
+            // Saturate BOTH `write_queue` and `immediate_write_queue` before
+            // the current-thread writer task is polled.
+            let pad_header = crate::framing::write_gossip_frame_prefix(4);
+            let mut pad = Vec::with_capacity(pad_header.len() + 4);
+            pad.extend_from_slice(&pad_header);
+            pad.extend_from_slice(b"pads");
+            let pad = bytes::Bytes::from(pad);
+            while stream_handle.write_bytes_nonblocking(pad.clone()).is_ok() {}
+            // Fill `immediate_write_queue` to its exact capacity (128) without
+            // triggering overflow yet.
+            for imm_id in 1..=128u32 {
+                stream_handle
+                    .try_write_ask_nack_immediate(
+                        imm_id,
+                        crate::framing::AskNackReason::Backpressure,
+                    )
+                    .expect("128 immediate entries fit within immediate_write_queue capacity");
+            }
+            // Connection must still be live (WriteQueueFull, NOT Shutdown) right
+            // before the overflowing terminal reply/NACK arrives.
+            assert!(
+                matches!(
+                    stream_handle.write_bytes_nonblocking(pad.clone()),
+                    Err(GossipError::WriteQueueFull)
+                ),
+                "connection must still be live with write_queue full before overflow"
+            );
+
+            let mut streaming_state = StreamingState::new();
+            let mut fut = Box::pin(process_read_result_with_instance(
+                msg,
+                &mut streaming_state,
+                &registry,
+                addr,
+                addr,
+                None,
+                None,
+                None,
+                None,
+            ));
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            let polled = fut.as_mut().poll(&mut cx);
+            assert!(
+                matches!(polled, std::task::Poll::Ready(Ok(()))),
+                "reply/NACK on double-full queues must not suspend io_task, got {polled:?}"
+            );
+            drop(fut);
+
+            // Both queues were saturated, so the connection must be retired
+            // rather than silently dropping the reply while staying open.
+            tokio::time::timeout(std::time::Duration::from_millis(500), writer_task)
+                .await
+                .expect(
+                    "double-full queue overflow on terminal reply/NACK must deterministically retire the connection",
+                )
+                .expect("retired writer task exits cleanly");
+        }
+
+        let pool = Arc::new(crate::AlignedBytesPool::default());
+        // 1) DirectAsk NACK path
+        run_case(
+            49351,
+            MessageReadResult::DirectAsk {
+                correlation_id: 9101,
+                request_id: 1,
+                payload: crate::AlignedBytes::from_pooled_slice(b"req", pool.clone()),
+            },
+        )
+        .await;
+        // 2) Inline Bytes response path
+        run_case(
+            49352,
+            MessageReadResult::Actor {
+                msg_type: crate::MessageType::ActorAsk as u8,
+                correlation_id: 9102,
+                actor_id: 1,
+                type_hash: 1,
+                request_id: None,
+                schema_hash: None,
+                payload: crate::AlignedBytes::from_pooled_slice(b"req", pool.clone()),
+            },
+        )
+        .await;
+        // 3) Inline Pooled response path
+        run_case(
+            49353,
+            MessageReadResult::Actor {
+                msg_type: crate::MessageType::ActorAsk as u8,
+                correlation_id: 9103,
+                actor_id: 2,
+                type_hash: 1,
+                request_id: None,
+                schema_hash: None,
+                payload: crate::AlignedBytes::from_pooled_slice(b"req", pool),
+            },
+        )
+        .await;
+    }
+
     /// C-06c: starting a large V5 stream must cap initial allocation at 64 KiB
     /// instead of eagerly allocating/zero-filling the full declared size, and
     /// grow cleanly while preserving 16-byte payload alignment on completion.
