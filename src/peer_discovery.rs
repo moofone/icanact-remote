@@ -179,6 +179,15 @@ pub struct PeerDiscoveryCleanupStats {
     pub failed_removed: usize,
 }
 
+/// Snapshot of a single peer's discovery state together with its local
+/// monotonic timestamp, captured before a speculative inbound claim so a
+/// rejected candidate restores pending/failed retry age exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeerDiscoveryStateSnapshot {
+    pub(crate) state: Option<PeerState>,
+    pub(crate) state_instant: Option<Instant>,
+}
+
 /// Peer Discovery Manager
 ///
 /// Manages peer discovery through gossip, implementing:
@@ -625,18 +634,36 @@ impl PeerDiscovery {
         self.peer_states.get(addr)
     }
 
+    /// Capture both the discovery state and its local monotonic timestamp
+    /// before a speculative inbound claim.
+    pub(crate) fn capture_peer_state(&self, addr: &SocketAddr) -> PeerDiscoveryStateSnapshot {
+        PeerDiscoveryStateSnapshot {
+            state: self.peer_states.get(addr).copied(),
+            state_instant: self.state_instants.get(addr).copied(),
+        }
+    }
+
     /// Restore the state captured before a speculative inbound claim.
     ///
     /// Address ownership arbitration happens before the connection tie-break;
     /// a candidate that loses that later tie-break must put discovery back
-    /// exactly as it found it, including pending/failed retry state.
-    pub(crate) fn restore_peer_state(&mut self, addr: SocketAddr, state: Option<PeerState>) {
-        match state {
+    /// exactly as it found it, including pending/failed retry state and its
+    /// original monotonic timestamp.
+    pub(crate) fn restore_peer_state(
+        &mut self,
+        addr: SocketAddr,
+        snapshot: PeerDiscoveryStateSnapshot,
+    ) {
+        match snapshot.state {
             Some(state) => {
                 let is_timed = !state.is_connected();
                 self.peer_states.insert(addr, state);
                 if is_timed {
-                    self.state_instants.entry(addr).or_insert_with(Instant::now);
+                    if let Some(instant) = snapshot.state_instant {
+                        self.state_instants.insert(addr, instant);
+                    } else {
+                        self.state_instants.remove(&addr);
+                    }
                 } else {
                     self.state_instants.remove(&addr);
                 }
@@ -1824,5 +1851,53 @@ mod tests {
         let stats = discovery.cleanup_expired(now + 2);
         assert_eq!(stats.failed_removed, 1);
         assert!(discovery.get_peer_state(&failed_peer).is_none());
+    }
+
+    #[test]
+    fn restore_peer_state_preserves_captured_failed_monotonic_instant() {
+        let local = test_addr(8080);
+        let mut discovery = PeerDiscovery::new(
+            local,
+            PeerDiscoveryConfig {
+                allow_loopback_discovery: true,
+                ..Default::default()
+            },
+        );
+        let peer = test_addr(9201);
+
+        assert!(!discovery.on_peer_failure(peer));
+        let older_instant = Instant::now()
+            .checked_sub(Duration::from_secs(5))
+            .expect("5s subtraction from Instant::now must succeed");
+        discovery.state_instants.insert(peer, older_instant);
+        assert!(
+            discovery.should_retry(&peer),
+            "sanity: 5s-old Failed peer with 2s backoff should be ready to retry"
+        );
+
+        let captured = discovery.capture_peer_state(&peer);
+
+        // Transitioning to Pending writes a fresh Instant::now() into state_instants.
+        let selected = discovery.on_peer_list_gossip(&[create_peer_gossip(&peer.to_string())]);
+        assert_eq!(selected, vec![peer]);
+        assert!(
+            discovery
+                .state_instants
+                .get(&peer)
+                .is_some_and(|ts| *ts > older_instant),
+            "sanity: pending transition must overwrite state_instants with a newer timestamp"
+        );
+
+        // Restoring the captured Failed state must restore the original older monotonic Instant.
+        discovery.restore_peer_state(peer, captured);
+        assert_eq!(
+            discovery.state_instants.get(&peer),
+            Some(&older_instant),
+            "restore_peer_state must restore the captured Failed state's original monotonic Instant"
+        );
+        assert!(
+            discovery.should_retry(&peer),
+            "restored Failed peer must keep its elapsed backoff age instead of resetting"
+        );
     }
 }

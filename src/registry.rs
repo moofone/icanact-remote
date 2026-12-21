@@ -2982,7 +2982,7 @@ pub(crate) struct InboundClaimProjectionSnapshot {
     /// peers that admitted/removed actors while the candidate was in flight.
     actor_admission_peer_by_name: HashMap<String, Option<PeerId>>,
     known_peer: Option<PeerInfo>,
-    discovery_state: Option<crate::peer_discovery::PeerState>,
+    discovery_state: Option<crate::peer_discovery::PeerDiscoveryStateSnapshot>,
     known_actor_locations: Vec<(String, Option<RemoteActorLocation>)>,
     peer_capabilities: Vec<(SocketAddr, Option<PeerCapabilities>)>,
     capability_addr_to_node: Vec<(SocketAddr, Option<GossipNodeId>)>,
@@ -4505,7 +4505,7 @@ impl<T: 'static> GossipRegistry<T> {
                 state
                     .peer_discovery
                     .as_ref()
-                    .and_then(|discovery| discovery.get_peer_state(&addr).copied()),
+                    .map(|discovery| discovery.capture_peer_state(&addr)),
                 actor_names,
                 admissions,
             )
@@ -4721,8 +4721,10 @@ impl<T: 'static> GossipRegistry<T> {
                     state.known_peers.pop(&addr);
                 }
             }
-            if let Some(discovery) = state.peer_discovery.as_mut() {
-                discovery.restore_peer_state(addr, snapshot.discovery_state);
+            if let (Some(discovery), Some(discovery_snapshot)) =
+                (state.peer_discovery.as_mut(), snapshot.discovery_state)
+            {
+                discovery.restore_peer_state(addr, discovery_snapshot);
             }
             // Restored while still holding the gossip lock so the actor table
             // and admission state change together. The `None` arm only

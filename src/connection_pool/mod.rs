@@ -580,6 +580,133 @@ mod disconnect_delivery_tests {
             .expect("pool B must arm independently of pool A");
         assert!(claim_b.enter());
     }
+
+    #[tokio::test]
+    async fn evict_lru_victim_instance_retires_superseded_stale_connection_without_disturbing_active_session()
+     {
+        let pool = ConnectionPool::<()>::new(2, Duration::from_secs(1));
+        let peer_id = crate::KeyPair::new_for_testing("r4-lru-superseded-peer").peer_id();
+        let old_addr: SocketAddr = "127.0.0.1:41201".parse().unwrap();
+        let new_addr: SocketAddr = "127.0.0.1:41202".parse().unwrap();
+
+        let shared_tracker = pool.get_or_create_correlation_tracker(&peer_id);
+        let active_ask_slot = shared_tracker
+            .allocate()
+            .expect("allocate active ask slot on shared tracker");
+        let active_corr_id = active_ask_slot.id();
+
+        let (old_io, _old_peer_io) = tokio::io::duplex(1024);
+        let (old_handle, _old_w, _old_r) = super::LockFreeStreamHandle::new(
+            old_io,
+            old_addr,
+            super::ChannelId::Global,
+            super::BufferConfig::default(),
+            None,
+            None,
+        );
+        let old_handle = Arc::new(old_handle);
+        let mut stale_conn = LockFreeConnection::new(old_addr, ConnectionDirection::Outbound);
+        stale_conn.authenticated_peer_id = Some(peer_id.clone());
+        stale_conn.embedded_peer_id = Some(peer_id.clone());
+        stale_conn.stream_handle = Some(old_handle.clone());
+        stale_conn.correlation = Some(shared_tracker.clone());
+        stale_conn.set_state(super::ConnectionState::Connected);
+        stale_conn
+            .last_used
+            .store(1, std::sync::atomic::Ordering::Release);
+        let stale_conn = Arc::new(stale_conn);
+        pool.count_in_new_instance(old_handle.instance_id());
+        let _ = pool
+            .connections_by_addr
+            .upsert_sync(old_addr, stale_conn.clone());
+        let _ = pool.addr_to_peer_id.upsert_sync(old_addr, peer_id.clone());
+
+        // Publish a newer active session for the SAME peer at `new_addr`, superseding
+        // `stale_conn` in `peer_sessions` / `connections_by_peer`.
+        let (new_io, _new_peer_io) = tokio::io::duplex(1024);
+        let (new_handle, _new_w, _new_r) = super::LockFreeStreamHandle::new(
+            new_io,
+            new_addr,
+            super::ChannelId::Global,
+            super::BufferConfig::default(),
+            None,
+            None,
+        );
+        let new_handle = Arc::new(new_handle);
+        let mut active_conn = LockFreeConnection::new(new_addr, ConnectionDirection::Outbound);
+        active_conn.authenticated_peer_id = Some(peer_id.clone());
+        active_conn.embedded_peer_id = Some(peer_id.clone());
+        active_conn.stream_handle = Some(new_handle.clone());
+        active_conn.correlation = Some(shared_tracker.clone());
+        active_conn.set_state(super::ConnectionState::Connected);
+        active_conn
+            .last_used
+            .store(100, std::sync::atomic::Ordering::Release);
+        let active_conn = Arc::new(active_conn);
+        pool.add_connection_by_peer_id(peer_id.clone(), new_addr, active_conn.clone());
+
+        let (victim_addr, victim_conn) = pool
+            .select_lru_eviction_victim_instance()
+            .expect("stale old_addr must be selected as LRU victim");
+        assert_eq!(victim_addr, old_addr);
+        assert!(Arc::ptr_eq(&victim_conn, &stale_conn));
+
+        assert!(
+            pool.evict_lru_victim_instance(victim_addr, &victim_conn),
+            "evicting a superseded stale victim must retire it and return true"
+        );
+        assert!(
+            pool.connections_by_addr
+                .read_sync(&old_addr, |_, _| ())
+                .is_none(),
+            "stale superseded victim must be removed from connections_by_addr"
+        );
+        assert!(
+            pool.addr_to_peer_id
+                .read_sync(&old_addr, |_, _| ())
+                .is_none(),
+            "stale superseded victim addr_to_peer_id entry must be removed"
+        );
+        assert!(
+            old_handle
+                .exit_flag
+                .load(std::sync::atomic::Ordering::Acquire),
+            "stale superseded victim stream must be signaled to shut down"
+        );
+        assert_eq!(
+            stale_conn.get_state(),
+            super::ConnectionState::Disconnected,
+            "stale superseded victim must be marked Disconnected"
+        );
+
+        // Newer active session at `new_addr` MUST remain completely intact.
+        let current = pool
+            .get_connection_by_peer_id(&peer_id)
+            .expect("newer active session must remain indexed for peer");
+        assert!(Arc::ptr_eq(&current, &active_conn));
+        assert!(
+            pool.connections_by_addr
+                .read_sync(&new_addr, |_, c| Arc::ptr_eq(c, &active_conn))
+                .unwrap_or(false),
+            "newer active session must remain indexed at new_addr"
+        );
+        assert!(
+            !new_handle
+                .exit_flag
+                .load(std::sync::atomic::Ordering::Acquire),
+            "newer active session stream must not be shut down"
+        );
+        let aligned_pool = Arc::new(crate::AlignedBytesPool::default());
+        let mut reply = Some(crate::AlignedBytes::from_pooled_slice(
+            b"alive",
+            aligned_pool,
+        ));
+        assert!(
+            shared_tracker.complete(active_corr_id, &mut reply),
+            "evicting a superseded stale connection must not cancel the active session's shared correlation tracker"
+        );
+        drop(active_ask_slot);
+    }
 }
 
 #[cfg(test)]

@@ -3825,28 +3825,47 @@ impl<T> ConnectionPool<T> {
         addr: SocketAddr,
         victim: &Arc<LockFreeConnection>,
     ) -> bool {
-        if let Some(peer_id) = victim
+        let victim_peer_id = victim
             .authenticated_peer_id
             .as_ref()
-            .or(victim.embedded_peer_id.as_ref())
-        {
-            return self.disconnect_connection_instance(peer_id, victim);
-        }
+            .or(victim.embedded_peer_id.as_ref());
+        let superseded = if let Some(peer_id) = victim_peer_id {
+            if self.disconnect_connection_instance(peer_id, victim) {
+                return true;
+            }
+            // The peer's primary session slot is already owned by a newer
+            // connection instance, so `disconnect_connection_instance`
+            // declined without removing this stale alias from
+            // `connections_by_addr`. Fall through to retire only this exact
+            // superseded instance at `addr`, preserving the newer active
+            // session and its shared correlation tracker.
+            true
+        } else {
+            false
+        };
         let removed = self
             .connections_by_addr
             .remove_if_sync(&addr, |current| Arc::ptr_eq(current, victim))
             .is_some();
         if removed {
             if !self.address_has_successor(addr, victim) {
-                let _ = self
-                    .addr_to_peer_id
-                    .remove_if_sync(&addr, |_| !self.connections_by_addr.contains_sync(&addr));
-                if !self.connections_by_addr.contains_sync(&addr) {
+                let _ = self.addr_to_peer_id.remove_if_sync(&addr, |owner| {
+                    !self.connections_by_addr.contains_sync(&addr)
+                        && victim_peer_id.is_none_or(|peer_id| owner == peer_id)
+                });
+                if !self.connections_by_addr.contains_sync(&addr)
+                    && !self.addr_to_peer_id.contains_sync(&addr)
+                {
                     self.clear_capabilities_for_addr(&addr);
                 }
             }
             self.release_counted_connection(victim);
-            victim.abort_tasks();
+            victim.set_state(ConnectionState::Disconnected);
+            if superseded {
+                victim.abort_tasks_keep_correlation();
+            } else {
+                victim.abort_tasks();
+            }
             self.mark_routing_changed();
         }
         removed
