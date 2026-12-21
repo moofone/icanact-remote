@@ -651,12 +651,34 @@ impl ImmediateReplyFallback {
         budget: &crate::ReplyDeliveryBudget,
         max_reply_bytes: usize,
     ) -> std::result::Result<crate::ReplyLease, crate::ReplyLeaseAdmissionError> {
-        self.resolved = true;
         let responder = self
             .responder
             .take()
             .expect("ImmediateReplyFallback responder must be present");
-        crate::reply_lease::reserve_for_responder(responder, budget, max_reply_bytes, true)
+        match crate::reply_lease::reserve_for_responder(responder, budget, max_reply_bytes, true) {
+            Ok(lease) => {
+                self.resolved = true;
+                Ok(lease)
+            }
+            Err(crate::ReplyLeaseAdmissionError::FallbackUnavailable { fallback }) => {
+                // Ownership of the claimed responder transferred into the
+                // returned fallback (`resolved == false`), which retains retry
+                // ownership and emits `AskNack(Backpressure)` if dropped.
+                self.resolved = true;
+                Err(crate::ReplyLeaseAdmissionError::FallbackUnavailable { fallback })
+            }
+            Err(crate::ReplyLeaseAdmissionError::Unavailable { responder, error }) => {
+                // Keep `self.resolved == false` and restore `responder` so
+                // dropping the returned fallback still emits `AskNack(Backpressure)`.
+                self.responder = Some(responder);
+                self.error = error;
+                Err(crate::ReplyLeaseAdmissionError::FallbackUnavailable { fallback: self })
+            }
+            Err(crate::ReplyLeaseAdmissionError::ClaimUnavailable(error)) => {
+                self.resolved = true;
+                Err(crate::ReplyLeaseAdmissionError::ClaimUnavailable(error))
+            }
+        }
     }
 }
 
@@ -835,12 +857,20 @@ impl AskResponder {
             .sink
             .validate_nonblocking_payload(self.correlation_id, response.len())?;
         claim_reply(&self.used)?;
-        self.notify_observer(&response);
+        let observed = if self.reply_observer.is_some() && !self.observer_notified {
+            Some(response.clone())
+        } else {
+            None
+        };
         self.sink.try_send_response_bytes_with_header(
             self.correlation_id,
             prevalidated_header,
             response,
-        )
+        )?;
+        if let Some(observed) = observed {
+            self.notify_observer(&observed);
+        }
+        Ok(())
     }
 
     /// Try the ordinary nonblocking queue, distinguishing a claim already
@@ -907,12 +937,20 @@ impl AskResponder {
             .sink
             .validate_nonblocking_payload(self.correlation_id, response.len())?;
         claim_reply(&self.used)?;
-        self.notify_observer(&response);
+        let observed = if self.reply_observer.is_some() && !self.observer_notified {
+            Some(response.clone())
+        } else {
+            None
+        };
         self.sink.try_send_response_bytes_immediate_with_header(
             self.correlation_id,
             prevalidated_header,
             response,
-        )
+        )?;
+        if let Some(observed) = observed {
+            self.notify_observer(&observed);
+        }
+        Ok(())
     }
 
     /// Try the reserved immediate queue, distinguishing a claim already held
@@ -1124,31 +1162,45 @@ mod tests {
         assert_eq!(context.authenticated_peer_id(), Some(&peer_id));
     }
 
-    #[test]
-    fn legacy_owned_reply_observer_remains_source_compatible_and_one_shot() {
+    #[tokio::test]
+    async fn legacy_owned_reply_observer_remains_source_compatible_and_one_shot() {
         let writer = Arc::new(ResponseWriter::new("127.0.0.1:12349".parse().unwrap()));
+        let (io, _peer) = tokio::io::duplex(4096);
+        let (handle, writer_task, _reader_task) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:12349".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+        let handle = Arc::new(handle);
+        writer.bind_stream_handle(Arc::clone(&handle));
+
         let observer = Arc::new(RecordingReplyObserver::default());
         let context = AskContext::from_writer(14, &writer, None)
             .with_reply_observer(Arc::clone(&observer) as Arc<dyn AskReplyObserver>);
 
-        // The writer has no bound stream, so the transport enqueue fails after
-        // the claim. The observer must still record the response: a caller may
-        // need the bytes to replay a side effect whose direct reply was lost.
         let first_result = context
             .responder()
             .try_reply_bytes(Bytes::from_static(b"reply"));
-        assert!(first_result.is_err());
+        assert!(first_result.is_ok());
 
         let duplicate_result = context
             .responder()
             .try_reply_bytes(Bytes::from_static(b"again"));
         assert!(is_duplicate(&duplicate_result));
 
-        let payloads = observer
-            .payloads
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(payloads.as_slice(), [Bytes::from_static(b"reply")]);
+        {
+            let payloads = observer
+                .payloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(payloads.as_slice(), [Bytes::from_static(b"reply")]);
+        }
+
+        handle.shutdown();
+        let _ = writer_task.await;
     }
 
     #[tokio::test]
@@ -1804,5 +1856,201 @@ mod size_gate_tests {
 
         stream_handle.shutdown();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
+    }
+
+    /// REMOTE-2 (fail-first): failed nonblocking enqueues in `try_reply_bytes`
+    /// and `try_reply_bytes_immediate` must NOT notify the reply observer, while
+    /// successful enqueues notify it once.
+    #[tokio::test]
+    async fn qa_remote2_nonblocking_failed_enqueue_does_not_notify_observer() {
+        let writer = Arc::new(ResponseWriter::new("127.0.0.1:12361".parse().unwrap()));
+
+        // Ordinary nonblocking enqueue failure (unbound writer) -> 0 observer calls.
+        let ordinary_observer = Arc::new(super::tests::RecordingReplyObserver::default());
+        let ordinary_ctx = AskContext::from_writer(51, &writer, None)
+            .with_reply_observer(Arc::clone(&ordinary_observer) as Arc<dyn AskReplyObserver>);
+        assert!(
+            ordinary_ctx
+                .responder()
+                .try_reply_bytes(Bytes::from_static(b"failed-ordinary"))
+                .is_err()
+        );
+        assert!(
+            ordinary_observer
+                .payloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "try_reply_bytes must not notify observer when nonblocking enqueue fails"
+        );
+
+        // Immediate nonblocking enqueue failure (unbound writer) -> 0 observer calls.
+        let immediate_observer = Arc::new(super::tests::RecordingReplyObserver::default());
+        let immediate_ctx = AskContext::from_writer(52, &writer, None)
+            .with_reply_observer(Arc::clone(&immediate_observer) as Arc<dyn AskReplyObserver>);
+        assert!(
+            immediate_ctx
+                .responder()
+                .try_reply_bytes_immediate(Bytes::from_static(b"failed-immediate"))
+                .is_err()
+        );
+        assert!(
+            immediate_observer
+                .payloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "try_reply_bytes_immediate must not notify observer when nonblocking enqueue fails"
+        );
+
+        // Once bound to a live stream, both ordinary and immediate notify once on Ok(()).
+        let (io, _peer) = tokio::io::duplex(4096);
+        let (handle, writer_task, _reader_task) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:12362".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+        let handle = Arc::new(handle);
+        writer.bind_stream_handle(Arc::clone(&handle));
+
+        let ok_ordinary_observer = Arc::new(super::tests::RecordingReplyObserver::default());
+        let ok_ordinary_ctx = AskContext::from_writer(53, &writer, None)
+            .with_reply_observer(Arc::clone(&ok_ordinary_observer) as Arc<dyn AskReplyObserver>);
+        ok_ordinary_ctx
+            .responder()
+            .try_reply_bytes(Bytes::from_static(b"ok-ordinary"))
+            .expect("bound ordinary enqueue must succeed");
+        assert_eq!(
+            ok_ordinary_observer
+                .payloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            [Bytes::from_static(b"ok-ordinary")]
+        );
+
+        let ok_immediate_observer = Arc::new(super::tests::RecordingReplyObserver::default());
+        let ok_immediate_ctx = AskContext::from_writer(54, &writer, None)
+            .with_reply_observer(Arc::clone(&ok_immediate_observer) as Arc<dyn AskReplyObserver>);
+        ok_immediate_ctx
+            .responder()
+            .try_reply_bytes_immediate(Bytes::from_static(b"ok-immediate"))
+            .expect("bound immediate enqueue must succeed");
+        assert_eq!(
+            ok_immediate_observer
+                .payloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            [Bytes::from_static(b"ok-immediate")]
+        );
+
+        handle.shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), writer_task).await;
+    }
+
+    /// REMOTE-2 / REMOTE-5: when `ImmediateReplyFallback::try_into_reply_lease`
+    /// is rejected by the delivery budget, the returned `FallbackUnavailable`
+    /// preserves the fallback so dropping it emits `AskNack(Backpressure)`
+    /// rather than stranding a no-timeout caller.
+    #[tokio::test]
+    async fn qa_remote2_fallback_lease_admission_failure_emits_backpressure_nack_on_drop() {
+        let (io, mut peer) = tokio::io::duplex(64 * 1024);
+        let buffer_config = BufferConfig::default().with_write_queue_capacity(128);
+        let (handle, writer_task, _reader_task) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:12363".parse().unwrap(),
+            ChannelId::TellAsk,
+            buffer_config,
+            None,
+            None,
+        );
+        let handle = Arc::new(handle);
+
+        // Exhaust the 1-job ReplyDeliveryBudget so lease admission rejects the fallback.
+        let budget =
+            crate::ReplyDeliveryBudget::new(1, 32, crate::ReplyPayload::from_static(b"cancelled"))
+                .expect("valid budget");
+        let _held_lease = AskResponder::from_stream_handle(
+            1,
+            Arc::clone(&handle),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .try_reply_lease(&budget, 16)
+        .expect("initial lease should consume the single job permit");
+
+        // Saturate the ordinary write queue so try_reply_bytes_with_fallback
+        // returns an ImmediateReplyFallback on the live stream handle.
+        let mut filled = 0u32;
+        loop {
+            let filler = AskResponder::from_stream_handle(
+                5_000 + filled,
+                Arc::clone(&handle),
+                Arc::new(AtomicBool::new(false)),
+            );
+            match filler.try_reply_bytes(Bytes::from_static(b"fill")) {
+                Ok(()) => filled += 1,
+                Err(_) => break,
+            }
+            assert!(filled < 4096);
+        }
+
+        let responder = AskResponder::from_stream_handle(
+            55,
+            Arc::clone(&handle),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let fallback = match responder.try_reply_bytes_with_fallback(Bytes::from_static(b"reply")) {
+            Err(TryReplyError::Enqueue(fallback)) => fallback,
+            Ok(()) => panic!("saturated ordinary queue must produce a fallback"),
+            Err(TryReplyError::ClaimUnavailable(err)) => {
+                panic!("responder owns claim: {err:?}")
+            }
+        };
+
+        // Lease admission fails because the 1-job budget is exhausted.
+        let admission_err = fallback
+            .try_into_reply_lease(&budget, 16)
+            .expect_err("exhausted delivery budget must reject lease admission");
+        assert!(
+            matches!(
+                admission_err,
+                crate::ReplyLeaseAdmissionError::FallbackUnavailable { .. }
+            ),
+            "rejected claimed fallback must preserve FallbackUnavailable"
+        );
+        // Dropping the rejected admission error drops the returned fallback,
+        // which must emit AskNack(Backpressure) on the reserved immediate lane.
+        drop(admission_err);
+
+        let expected_nack =
+            crate::framing::write_ask_nack_header(55, crate::framing::AskNackReason::Backpressure);
+        let mut received = Vec::new();
+        let mut buf = [0u8; 4096];
+        let found = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let n = peer.read(&mut buf).await.expect("peer read");
+                assert!(n > 0, "unexpected EOF waiting for Backpressure NACK");
+                received.extend_from_slice(&buf[..n]);
+                if received
+                    .windows(expected_nack.len())
+                    .any(|w| w == expected_nack)
+                {
+                    break true;
+                }
+            }
+        })
+        .await;
+        assert!(
+            found.is_ok(),
+            "dropping a fallback after failed lease admission must emit AskNack(Backpressure)"
+        );
+
+        drop(_held_lease);
+        handle.shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), writer_task).await;
     }
 }
