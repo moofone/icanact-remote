@@ -113,6 +113,88 @@ async fn third_party_peer_list_gossip_cannot_set_dns_name_on_active_peer() {
     registry.shutdown().await;
 }
 
+/// REMOTE-3: Third-party `PeerListGossip` must NOT populate an initial `dns_name`
+/// on an existing `known_peers` entry whose `dns_name` is `None`, while the
+/// peer's own authenticated gossip MUST still be allowed to set it.
+#[tokio::test]
+async fn third_party_cannot_populate_initial_dns_name_on_known_peer_while_owner_succeeds() {
+    let mut cfg = test_config("known-peer-initial-dns-auth");
+    cfg.enable_peer_discovery = true;
+    let registry = GossipRegistry::<()>::new(addr(45115), cfg);
+
+    let victim_addr = addr(45116);
+    let victim_peer = peer("known-dns-victim-peer");
+    let attacker_addr = addr(45117);
+
+    // Seed an existing `known_peers` entry with `dns_name: None`.
+    {
+        let mut gossip_state = registry.gossip_state.lock().await;
+        let mut victim_info = icanact_remote::registry::PeerInfo::local(victim_addr);
+        victim_info.node_id = Some(victim_peer.to_node_id());
+        victim_info.dns_name = None;
+        gossip_state.known_peers.put(victim_addr, victim_info);
+    }
+
+    // 1. Third-party attacker attempts to populate initial `dns_name` -> MUST be rejected.
+    let poisoned_gossip = vec![PeerInfoGossip {
+        address: victim_addr.to_string(),
+        peer_address: None,
+        node_id: Some(victim_peer.to_node_id()),
+        dns_name: Some("evil.attacker.invalid:9999".to_string()),
+        last_success: current_timestamp(),
+        last_attempt: current_timestamp(),
+        failures: 0,
+    }];
+    let _ = registry
+        .on_peer_list_gossip(
+            poisoned_gossip,
+            &attacker_addr.to_string(),
+            current_timestamp(),
+        )
+        .await;
+
+    {
+        let gossip_state = registry.gossip_state.lock().await;
+        let known = gossip_state
+            .known_peers
+            .peek(&victim_addr)
+            .expect("victim must remain in known_peers");
+        assert_eq!(
+            known.dns_name, None,
+            "third-party gossip must not populate initial dns_name on existing known_peers entry"
+        );
+    }
+
+    // 2. Victim's own gossip populates `dns_name` -> MUST succeed.
+    let self_gossip = vec![PeerInfoGossip {
+        address: victim_addr.to_string(),
+        peer_address: None,
+        node_id: Some(victim_peer.to_node_id()),
+        dns_name: Some("victim.svc.local:9000".to_string()),
+        last_success: current_timestamp(),
+        last_attempt: current_timestamp(),
+        failures: 0,
+    }];
+    let _ = registry
+        .on_peer_list_gossip(self_gossip, &victim_addr.to_string(), current_timestamp())
+        .await;
+
+    {
+        let gossip_state = registry.gossip_state.lock().await;
+        let known = gossip_state
+            .known_peers
+            .peek(&victim_addr)
+            .expect("victim must remain in known_peers");
+        assert_eq!(
+            known.dns_name.as_deref(),
+            Some("victim.svc.local:9000"),
+            "authenticated self gossip must still be able to set known_peers dns_name"
+        );
+    }
+
+    registry.shutdown().await;
+}
+
 /// REMOTE-5: `removed_actors` tombstone table must be bounded by `enforce_bounds`
 /// (e.g. <= 2 * max_known_actors) during cleanup.
 #[tokio::test]

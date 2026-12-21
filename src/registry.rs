@@ -16214,9 +16214,12 @@ impl<T: 'static> GossipRegistry<T> {
 
             let parsed_sender_addr = sender_addr.parse::<SocketAddr>().ok();
             let sender_is_authenticated_owner =
-                |active_peer: &PeerInfo, addr: SocketAddr| -> bool {
+                |target_peer: &PeerInfo, addr: SocketAddr| -> bool {
                     match authenticated_sender_peer {
-                        Some(sender_peer) => active_peer.node_id == Some(sender_peer.to_node_id()),
+                        Some(sender_peer) => match target_peer.node_id {
+                            Some(target_node_id) => target_node_id == sender_peer.to_node_id(),
+                            None => parsed_sender_addr == Some(addr),
+                        },
                         None => parsed_sender_addr == Some(addr),
                     }
                 };
@@ -16247,16 +16250,41 @@ impl<T: 'static> GossipRegistry<T> {
                                 // Don't overwrite local failure count
                             }
                             if peer_info.dns_name.is_some()
-                                && (existing.dns_name.is_none()
-                                    || sender_is_authenticated_owner(existing, peer_info.address))
+                                && sender_is_authenticated_owner(existing, peer_info.address)
                             {
                                 existing.dns_name = peer_info.dns_name.clone();
                             }
                         } else {
-                            // New peer, add to cache
+                            // New peer, add to cache. Require authenticated owner
+                            // proof before persisting a DNS name into `known_peers`,
+                            // since `known_peers.dns_name` is later copied into active
+                            // `PeerInfo` and used by `refresh_peer_dns`.
+                            let mut known_entry = peer_info.clone();
+                            if known_entry.dns_name.is_some() {
+                                let sender_owns_new_entry = match authenticated_sender_peer {
+                                    Some(sender_peer) => {
+                                        let active_matches = gossip_state
+                                            .peers
+                                            .get(&known_entry.address)
+                                            .is_some_and(|active| {
+                                                active.node_id == Some(sender_peer.to_node_id())
+                                            });
+                                        let addr_and_id_match = parsed_sender_addr
+                                            == Some(known_entry.address)
+                                            && known_entry
+                                                .node_id
+                                                .is_none_or(|id| id == sender_peer.to_node_id());
+                                        active_matches || addr_and_id_match
+                                    }
+                                    None => parsed_sender_addr == Some(known_entry.address),
+                                };
+                                if !sender_owns_new_entry {
+                                    known_entry.dns_name = None;
+                                }
+                            }
                             gossip_state
                                 .known_peers
-                                .put(peer_info.address, peer_info.clone());
+                                .put(known_entry.address, known_entry);
                         }
 
                         // REMOTE-3: never allow an unauthenticated third party to
@@ -43858,5 +43886,125 @@ mod maintenance_queue_tests {
         registry.shutdown().await;
         assert!(registry.actor_state.routing_revision() > before_routing);
         assert!(registry.actor_state.pubsub_routing_revision() > before_pubsub);
+    }
+
+    #[tokio::test]
+    async fn known_peers_initial_dns_name_requires_authenticated_owner() {
+        let mut cfg = r4_config("r4-known-dns-auth");
+        cfg.enable_peer_discovery = true;
+        cfg.allow_loopback_discovery = true;
+        let registry = GossipRegistry::<()>::new(r4_addr(41070), cfg);
+
+        let victim_addr = r4_addr(41071);
+        let victim_peer = r4_peer("r4-dns-victim");
+        let attacker_addr = r4_addr(41072);
+        let attacker_peer = r4_peer("r4-dns-attacker");
+        let new_victim_addr = r4_addr(41073);
+
+        // Seed an existing known_peers entry with `dns_name: None`.
+        {
+            let mut gossip_state = registry.gossip_state.lock().await;
+            let mut victim_info = PeerInfo::local(victim_addr);
+            victim_info.node_id = Some(victim_peer.to_node_id());
+            victim_info.dns_name = None;
+            gossip_state.known_peers.put(victim_addr, victim_info);
+        }
+
+        // 1. Authenticated third-party sender attempts initial DNS write on existing known_peers
+        //    entry -> MUST be rejected.
+        let _ = registry
+            .on_peer_list_gossip_from(
+                vec![PeerInfoGossip {
+                    address: victim_addr.to_string(),
+                    peer_address: None,
+                    node_id: Some(victim_peer.to_node_id()),
+                    dns_name: Some("evil.attacker.invalid:9999".to_string()),
+                    last_success: current_timestamp(),
+                    last_attempt: current_timestamp(),
+                    failures: 0,
+                }],
+                &attacker_addr.to_string(),
+                Some(&attacker_peer),
+                current_timestamp(),
+            )
+            .await;
+
+        assert_eq!(
+            registry
+                .gossip_state
+                .lock()
+                .await
+                .known_peers
+                .peek(&victim_addr)
+                .and_then(|p| p.dns_name.clone()),
+            None,
+            "third-party authenticated sender must not populate initial dns_name on existing known_peers"
+        );
+
+        // 2. Authenticated third-party sender attempts to pre-seed a brand-new known_peers entry
+        //    with a forged dns_name (even claiming its own node_id) -> dns_name MUST be stripped.
+        let _ = registry
+            .on_peer_list_gossip_from(
+                vec![PeerInfoGossip {
+                    address: new_victim_addr.to_string(),
+                    peer_address: None,
+                    node_id: Some(attacker_peer.to_node_id()),
+                    dns_name: Some("forged.new.invalid:9999".to_string()),
+                    last_success: current_timestamp(),
+                    last_attempt: current_timestamp(),
+                    failures: 0,
+                }],
+                &attacker_addr.to_string(),
+                Some(&attacker_peer),
+                current_timestamp(),
+            )
+            .await;
+
+        assert_eq!(
+            registry
+                .gossip_state
+                .lock()
+                .await
+                .known_peers
+                .peek(&new_victim_addr)
+                .and_then(|p| p.dns_name.clone()),
+            None,
+            "third-party authenticated sender must not pre-populate dns_name on a new known_peers entry"
+        );
+
+        // 3. Authenticated owner populates its own initial dns_name (even from an ephemeral port)
+        //    -> MUST succeed.
+        let victim_ephemeral_addr = r4_addr(51071);
+        let _ = registry
+            .on_peer_list_gossip_from(
+                vec![PeerInfoGossip {
+                    address: victim_addr.to_string(),
+                    peer_address: None,
+                    node_id: Some(victim_peer.to_node_id()),
+                    dns_name: Some("victim.svc.local:9000".to_string()),
+                    last_success: current_timestamp(),
+                    last_attempt: current_timestamp(),
+                    failures: 0,
+                }],
+                &victim_ephemeral_addr.to_string(),
+                Some(&victim_peer),
+                current_timestamp(),
+            )
+            .await;
+
+        assert_eq!(
+            registry
+                .gossip_state
+                .lock()
+                .await
+                .known_peers
+                .peek(&victim_addr)
+                .and_then(|p| p.dns_name.clone())
+                .as_deref(),
+            Some("victim.svc.local:9000"),
+            "authenticated owner must be able to populate initial dns_name on its known_peers entry"
+        );
+
+        registry.shutdown().await;
     }
 }
