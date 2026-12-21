@@ -19,6 +19,12 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 
 pub const ALPN_ICANACT_V6: &[u8] = b"icanact-remote-v6";
 
+#[allow(deprecated)]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // Keep the configured ring backend across supported rustls 0.23 versions.
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 pub fn ensure_crypto_provider() {
     // Keep the configured ring backend across supported rustls 0.23 versions.
     #[allow(deprecated)]
@@ -75,7 +81,9 @@ fn make_client_config(
     secret_key: &SecretKey,
     _enable_peer_discovery: bool,
 ) -> Result<ClientConfig> {
-    let mut config = ClientConfig::builder_with_protocol_versions(&[&TLS13])
+    let mut config = ClientConfig::builder_with_provider(ring_provider())
+        .with_protocol_versions(&[&TLS13])
+        .map_err(|e| crate::GossipError::TlsConfigError(format!("TLS client config error: {e}")))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NodeIdServerVerifier::new()))
         .with_client_cert_resolver(Arc::new(resolver::AlwaysResolvesCert::new(secret_key)?));
@@ -95,7 +103,9 @@ fn make_server_config(
     _enable_peer_discovery: bool,
     inbound_allowlist: Option<allowlist::PeerAllowlist>,
 ) -> Result<ServerConfig> {
-    let mut config = ServerConfig::builder_with_protocol_versions(&[&TLS13])
+    let mut config = ServerConfig::builder_with_provider(ring_provider())
+        .with_protocol_versions(&[&TLS13])
+        .map_err(|e| crate::GossipError::TlsConfigError(format!("TLS server config error: {e}")))?
         .with_client_cert_verifier(Arc::new(NodeIdClientVerifier::new(inbound_allowlist)))
         .with_cert_resolver(Arc::new(resolver::AlwaysResolvesCert::new(secret_key)?));
     config.alpn_protocols = vec![ALPN_ICANACT_V6.to_vec()];
@@ -381,5 +391,14 @@ mod tests {
             crate::PeerId::from_public_key(&learned),
             crate::PeerId::from_public_key(&node_id),
         );
+    }
+
+    #[test]
+    fn explicit_ring_provider_builds_client_and_server_configs() {
+        let key = SecretKey::generate();
+        let client = make_client_config(&key, false).expect("ring client config must build");
+        let server = make_server_config(&key, false, None).expect("ring server config must build");
+        assert_eq!(client.alpn_protocols, vec![ALPN_ICANACT_V6.to_vec()]);
+        assert_eq!(server.alpn_protocols, vec![ALPN_ICANACT_V6.to_vec()]);
     }
 }

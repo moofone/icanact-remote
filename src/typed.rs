@@ -905,6 +905,59 @@ mod tests {
                 if message.contains("exceeding the 16-byte payload guarantee")
         ));
     }
+
+    #[test]
+    fn decode_typed_handles_unaligned_slices_small_and_large() {
+        #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, PartialEq)]
+        struct SmallAligned {
+            a: u128,
+            b: u64,
+        }
+        wire_type!(SmallAligned, "typed::SmallAligned");
+
+        #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, PartialEq)]
+        struct LargeAligned {
+            tag: u128,
+            blob: Vec<u8>,
+        }
+        wire_type!(LargeAligned, "typed::LargeAligned");
+
+        // Small payload (<= 256 bytes)
+        let small = SmallAligned {
+            a: 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+            b: 42,
+        };
+        let small_align = std::mem::align_of::<<SmallAligned as rkyv::Archive>::Archived>();
+        assert!(small_align > 1);
+        let small_encoded = encode_typed(&small).expect("encode small");
+        let mut small_buf = vec![0u8; small_encoded.len() + small_align];
+        let small_off = (0..small_align)
+            .find(|off| (small_buf.as_ptr() as usize + off + 16) % small_align != 0)
+            .expect("misaligned offset");
+        small_buf[small_off..small_off + small_encoded.len()].copy_from_slice(&small_encoded);
+        let decoded_small: SmallAligned =
+            decode_typed(&small_buf[small_off..small_off + small_encoded.len()])
+                .expect("decode_typed must succeed on unaligned small slice");
+        assert_eq!(decoded_small, small);
+
+        // Large payload (> 256 bytes)
+        let large = LargeAligned {
+            tag: 999_999,
+            blob: vec![0x5a; 1024],
+        };
+        let large_align = std::mem::align_of::<<LargeAligned as rkyv::Archive>::Archived>();
+        assert!(large_align > 1);
+        let large_encoded = encode_typed(&large).expect("encode large");
+        let mut large_buf = vec![0u8; large_encoded.len() + large_align];
+        let large_off = (0..large_align)
+            .find(|off| (large_buf.as_ptr() as usize + off + 16) % large_align != 0)
+            .expect("misaligned offset");
+        large_buf[large_off..large_off + large_encoded.len()].copy_from_slice(&large_encoded);
+        let decoded_large: LargeAligned =
+            decode_typed(&large_buf[large_off..large_off + large_encoded.len()])
+                .expect("decode_typed must succeed on unaligned large slice");
+        assert_eq!(decoded_large, large);
+    }
 }
 
 /// Zero-copy wrapper for archived payloads that keeps the underlying bytes alive.
@@ -985,10 +1038,36 @@ where
         )));
     }
     let body = &payload[PREFIX_LEN..];
-    let archived = rkyv::access::<T::Archived, rkyv::rancor::Error>(body)?;
+    let required_align = std::mem::align_of::<T::Archived>();
+    if required_align > crate::aligned::PAYLOAD_ALIGNMENT {
+        return Err(GossipError::InvalidConfig(format!(
+            "typed archive alignment for {} requires {required_align} bytes, exceeding the {}-byte payload guarantee",
+            T::TYPE_NAME,
+            crate::aligned::PAYLOAD_ALIGNMENT
+        )));
+    }
     let mut pool = rkyv::de::Pool::new();
     let mut deserializer = rkyv::rancor::Strategy::wrap(&mut pool);
-    Ok(rkyv::Deserialize::deserialize(archived, &mut deserializer)?)
+    if (body.as_ptr() as usize).is_multiple_of(required_align) {
+        let archived = rkyv::access::<T::Archived, rkyv::rancor::Error>(body)?;
+        Ok(rkyv::Deserialize::deserialize(archived, &mut deserializer)?)
+    } else if body.len() <= 256 {
+        #[repr(align(16))]
+        struct StackAligned([u8; 256]);
+        let mut stack_buf = StackAligned([0u8; 256]);
+        let slice = &mut stack_buf.0[..body.len()];
+        slice.copy_from_slice(body);
+        let archived = rkyv::access::<T::Archived, rkyv::rancor::Error>(slice)?;
+        Ok(rkyv::Deserialize::deserialize(archived, &mut deserializer)?)
+    } else {
+        let mut aligned =
+            rkyv::util::AlignedVec::<{ crate::aligned::PAYLOAD_ALIGNMENT }>::with_capacity(
+                body.len(),
+            );
+        aligned.extend_from_slice(body);
+        let archived = rkyv::access::<T::Archived, rkyv::rancor::Error>(&aligned)?;
+        Ok(rkyv::Deserialize::deserialize(archived, &mut deserializer)?)
+    }
 }
 
 /// Decode a typed message into an archived view (zero-copy).

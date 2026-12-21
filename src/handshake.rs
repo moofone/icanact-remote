@@ -246,15 +246,22 @@ impl PeerCapabilities {
     }
 }
 
-async fn read_exact_with_timeout<R>(reader: &mut R, buf: &mut [u8]) -> Result<()>
+async fn read_exact_with_timeout<R>(
+    reader: &mut R,
+    buf: &mut [u8],
+    deadline: tokio::time::Instant,
+) -> Result<()>
 where
     R: AsyncRead + Unpin + Send,
 {
     let mut offset = 0;
     while offset < buf.len() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(GossipError::Timeout);
+        }
         let slice = &mut buf[offset..];
-        let read_future = async { reader.read(slice).await };
-        let bytes_read = match timeout(Duration::from_millis(HELLO_TIMEOUT_MS), read_future).await {
+        let bytes_read = match timeout(remaining, reader.read(slice)).await {
             Ok(Ok(0)) => {
                 return Err(GossipError::Network(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -276,18 +283,26 @@ where
 {
     let serialized = rkyv::to_bytes::<rkyv::rancor::Error>(hello)?;
     let len = serialized.len() as u32;
-    stream.write_all(&len.to_be_bytes()).await?;
-    stream.write_all(&serialized).await?;
-    stream.flush().await?;
-    Ok(())
+    let write_fut = async {
+        stream.write_all(&len.to_be_bytes()).await?;
+        stream.write_all(&serialized).await?;
+        stream.flush().await?;
+        Ok::<(), io::Error>(())
+    };
+    match timeout(Duration::from_millis(HELLO_TIMEOUT_MS), write_fut).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(GossipError::Network(err)),
+        Err(_) => Err(GossipError::Timeout),
+    }
 }
 
 async fn read_hello_message<R>(reader: &mut R) -> Result<Hello>
 where
     R: AsyncRead + Unpin + Send,
 {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(HELLO_TIMEOUT_MS);
     let mut len_buf = [0u8; 4];
-    read_exact_with_timeout(reader, &mut len_buf).await?;
+    read_exact_with_timeout(reader, &mut len_buf, deadline).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
 
     if len == 0 || len > HELLO_MAX_SIZE {
@@ -297,8 +312,9 @@ where
         )));
     }
 
-    let mut buf = vec![0u8; len];
-    read_exact_with_timeout(reader, &mut buf).await?;
+    let mut buf = rkyv::util::AlignedVec::<16>::with_capacity(len);
+    buf.resize(len, 0);
+    read_exact_with_timeout(reader, &mut buf, deadline).await?;
     let hello: Hello = rkyv::from_bytes::<Hello, rkyv::rancor::Error>(&buf)?; // ALLOW_RKYV_FROM_BYTES
     Ok(hello)
 }
@@ -657,5 +673,64 @@ mod tests {
         .expect_err("different present schema hashes must fail");
         assert!(error.to_string().contains("schema hash mismatch"));
         server_task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_hello_message_enforces_single_total_deadline_against_slowloris() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let hello = Hello::new();
+        let serialized = rkyv::to_bytes::<rkyv::rancor::Error>(&hello).unwrap();
+        let mut wire = Vec::with_capacity(4 + serialized.len());
+        wire.extend_from_slice(&(serialized.len() as u32).to_be_bytes());
+        wire.extend_from_slice(&serialized);
+
+        // Drip 1 byte every 1,000ms (< 3,000ms per read, > 3,000ms total).
+        let drip = tokio::spawn(async move {
+            for &byte in &wire {
+                tokio::time::sleep(Duration::from_millis(1_000)).await;
+                if server.write_all(&[byte]).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        let err = read_hello_message(&mut client)
+            .await
+            .expect_err("slowloris byte-dripping peer must hit total Hello deadline");
+        let elapsed = started.elapsed();
+        drip.abort();
+
+        assert!(
+            matches!(err, GossipError::Timeout),
+            "expected GossipError::Timeout, got {err:?}"
+        );
+        assert!(
+            elapsed <= Duration::from_millis(HELLO_TIMEOUT_MS + 100),
+            "total Hello read must time out at ~{HELLO_TIMEOUT_MS}ms, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_hello_message_times_out_when_peer_never_reads() {
+        // Duplex buffer smaller than Hello so write_all blocks indefinitely if unread.
+        let (mut client, _unread_server) = tokio::io::duplex(4);
+        let hello = Hello::new();
+        let started = tokio::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_millis(HELLO_TIMEOUT_MS + 500),
+            send_hello_message(&mut client, &hello),
+        )
+        .await
+        .expect("send_hello_message must enforce its own deadline instead of hanging");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(res, Err(GossipError::Timeout)),
+            "expected GossipError::Timeout, got {res:?}"
+        );
+        assert!(
+            elapsed <= Duration::from_millis(HELLO_TIMEOUT_MS + 100),
+            "send_hello_message took {elapsed:?}"
+        );
     }
 }

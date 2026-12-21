@@ -34,7 +34,7 @@ tracing = "0.1.41"
 
 # TLS and cryptographic dependencies
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
 data-encoding = "2.5"  # For BASE32 DNS encoding
 zeroize = { version = "1.7", features = ["derive"] }  # For secure key handling
 x509-parser = "0.16"  # For parsing X.509 certificates

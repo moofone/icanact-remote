@@ -16,10 +16,15 @@ use crate::{GossipError, PeerId, RegistrationPriority, RemoteActorLocation, Resu
 const CONTROL_PLANE_FALLBACK_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_TTL: u8 = 8;
 const SEEN_MESSAGE_CAPACITY: usize = 16_384;
+const SEEN_MESSAGE_SHARDS: usize = 16;
+const SEEN_MESSAGE_SHARD_CAPACITY: usize = SEEN_MESSAGE_CAPACITY / SEEN_MESSAGE_SHARDS;
 const INTEREST_PREFIX: &str = "icanact/pubsub/interest/v1";
 const FAST_FRAME_MAGIC: &[u8; 4] = b"PSF1";
 const FAST_FRAME_HEADER_LEN: usize = 120;
 const FAST_FRAME_DEST_PEER_LEN: usize = 32;
+/// Upper bound on destination peers per PSF1 frame to prevent memcpy / routing
+/// amplification from a single frame listing up to `u16::MAX` unknown peers.
+const MAX_FAST_FRAME_DESTINATIONS: usize = 1024;
 const FAST_FRAME_POOL_BUFFERS: usize = 4096;
 const FAST_FRAME_POOL_BUFFER_CAPACITY: usize = 4096;
 /// A subscriber must not be able to stall transport ingress.  A full queue
@@ -75,6 +80,54 @@ struct SeenMessageKey {
     msg_id: u128,
 }
 
+struct ShardedSeenMessages {
+    shards: [Mutex<LruCache<SeenMessageKey, ()>>; SEEN_MESSAGE_SHARDS],
+}
+
+impl ShardedSeenMessages {
+    fn new() -> Self {
+        let cap = NonZeroUsize::new(SEEN_MESSAGE_SHARD_CAPACITY)
+            .expect("seen-message shard capacity must be non-zero");
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(LruCache::new(cap))),
+        }
+    }
+
+    #[inline]
+    fn shard_index(origin: &[u8; 32], msg_id: u128) -> usize {
+        let origin_word = u64::from_le_bytes([
+            origin[0], origin[1], origin[2], origin[3], origin[4], origin[5], origin[6], origin[7],
+        ]);
+        let mixed = origin_word ^ (msg_id as u64) ^ ((msg_id >> 64) as u64);
+        (mixed as usize) & (SEEN_MESSAGE_SHARDS - 1)
+    }
+
+    fn accept(&self, origin: &[u8; 32], msg_id: u128) -> bool {
+        let key = SeenMessageKey {
+            origin_peer_id: *origin,
+            msg_id,
+        };
+        let shard = &self.shards[Self::shard_index(origin, msg_id)];
+        let mut seen = shard.lock().unwrap_or_else(|error| {
+            warn!(%error, "pubsub seen-message cache lock poisoned, recovering");
+            error.into_inner()
+        });
+        if seen.get(&key).is_some() {
+            return false;
+        }
+        seen.put(key, ());
+        true
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.lock().unwrap().len())
+            .sum()
+    }
+}
+
 #[derive(Clone)]
 struct HotBorrowedSubscriber {
     key: SubscriberKey,
@@ -117,19 +170,20 @@ where
     T: Send + 'static,
     F: Fn(T) + Send + Sync + 'static,
 {
-    async fn drain<T, F>(mut receiver: mpsc::Receiver<T>, deliver: Arc<F>)
+    async fn drain<T, F>(mut receiver: mpsc::Receiver<T>, deliver: F)
     where
         T: Send + 'static,
         F: Fn(T) + Send + Sync + 'static,
     {
         while let Some(message) = receiver.recv().await {
-            let deliver = Arc::clone(&deliver);
-            let _ = tokio::task::spawn_blocking(move || deliver(message)).await;
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| deliver(message))).is_err()
+            {
+                warn!("pubsub subscriber callback panicked; continuing delivery worker");
+            }
         }
     }
 
     let (sender, receiver) = mpsc::channel(SUBSCRIBER_QUEUE_CAPACITY);
-    let deliver = Arc::new(deliver);
     let abort = runtime.spawn(drain(receiver, deliver)).abort_handle();
     Arc::new(SubscriberWorker { sender, abort })
 }
@@ -487,16 +541,18 @@ pub struct RoutedPubSub {
     /// first writer's update (a subscriber then holds a live
     /// `PubSubSubscription` handle with no map entry — permanent silent
     /// delivery loss — or a dropped subscription keeps its stale entry).
-    /// Holding the guard across `refresh_hot_borrowed_subscriber` also
-    /// linearizes the hot-cache with the map. Readers stay lock-free
-    /// (`ArcSwap::load`); the guard is always released before
-    /// `note_interest`, which locks `interest_state` internally.
+    /// Holding the guard across `refresh_hot_borrowed_subscriber` and
+    /// `note_interest` linearizes the hot-cache and interest-count updates
+    /// with the subscriber maps so out-of-order `note_interest(T, false)`
+    /// cannot race past a concurrent subscribe. Readers stay lock-free
+    /// (`ArcSwap::load`); strict lock ordering is
+    /// `subscriber_write_lock` -> `interest_state` (never reversed).
     subscriber_write_lock: Mutex<()>,
     interest_state: Arc<Mutex<InterestState>>,
     route_groups: ArcSwap<TopicRouteGroups>,
     hot_route_groups: ArcSwapOption<HotRouteGroups>,
     conns: ArcSwap<HashMap<PeerId, crate::RemoteConnection>>,
-    seen_messages: Mutex<LruCache<SeenMessageKey, ()>>,
+    seen_messages: ShardedSeenMessages,
     counters: PubSubIngressCounters,
     next_sub_id: AtomicU64,
     msg_id_epoch: u64,
@@ -642,8 +698,8 @@ impl RoutedPubSub {
         topic_subs.push(SubscriberEntry::new(id, &self.runtime, deliver));
         next.insert(key, Arc::from(topic_subs.into_boxed_slice()));
         self.subscribers.store(Arc::new(next));
-        drop(write_guard);
         self.note_interest(topic_key, true);
+        drop(write_guard);
         self.make_handle(
             SubscriptionKind::Owned {
                 topic_key,
@@ -670,8 +726,8 @@ impl RoutedPubSub {
         self.refresh_hot_borrowed_subscriber(key, &topic_subs);
         next.insert(key, Arc::from(topic_subs.into_boxed_slice()));
         self.borrowed_subscribers.store(Arc::new(next));
-        drop(write_guard);
         self.note_interest(topic_key, true);
+        drop(write_guard);
         self.make_handle(
             SubscriptionKind::Borrowed {
                 topic_key,
@@ -698,8 +754,8 @@ impl RoutedPubSub {
         self.refresh_hot_borrowed_subscriber(key, &topic_subs);
         next.insert(key, Arc::from(topic_subs.into_boxed_slice()));
         self.borrowed_subscribers.store(Arc::new(next));
-        drop(write_guard);
         self.note_interest(topic_key, true);
+        drop(write_guard);
         self.make_handle(
             SubscriptionKind::Borrowed {
                 topic_key,
@@ -782,8 +838,8 @@ impl RoutedPubSub {
             next.insert(key, Arc::from(topic_subs.into_boxed_slice()));
         }
         self.subscribers.store(Arc::new(next));
-        drop(write_guard);
         self.note_interest(topic_key, false);
+        drop(write_guard);
         true
     }
 
@@ -814,8 +870,8 @@ impl RoutedPubSub {
             self.refresh_hot_borrowed_subscriber(key, &[]);
         }
         self.borrowed_subscribers.store(Arc::new(next));
-        drop(write_guard);
         self.note_interest(topic_key, false);
+        drop(write_guard);
         true
     }
 
@@ -851,7 +907,24 @@ impl RoutedPubSub {
     where
         M: crate::WireEncode + crate::WireType,
     {
-        let payload = crate::encode_typed(msg)?;
+        use bytes::Buf;
+        let pooled = crate::typed::encode_typed_pooled(msg)?;
+        let (body, prefix, total_len) = crate::typed::typed_payload_parts::<M>(pooled);
+        let payload = crate::typed::PooledPayload::try_from_pooled_bytes(total_len, |out| {
+            if let Some(prefix) = prefix {
+                out.extend_from_slice(&prefix);
+            }
+            out.extend_from_slice(body.chunk());
+        })
+        .map(crate::typed::PooledPayload::into_remaining_bytes)
+        .unwrap_or_else(|| {
+            let mut buf = Vec::with_capacity(total_len);
+            if let Some(prefix) = prefix {
+                buf.extend_from_slice(&prefix);
+            }
+            buf.extend_from_slice(body.chunk());
+            Bytes::from(buf)
+        });
         self.publish_bytes(topic_key, M::TYPE_HASH, payload, scope, policy)
     }
 
@@ -1148,8 +1221,10 @@ impl RoutedPubSub {
             }
 
             let mut interests: HashMap<TopicKey, HashSet<PeerId>> = HashMap::new();
-            for (name, _) in self.registry.snapshot_known_actors() {
-                if let Some((topic, peer)) = parse_interest_name(&name) {
+            for (name, location) in self.registry.snapshot_known_actors() {
+                if let Some((topic, peer)) = parse_interest_name(&name)
+                    && location.peer_id == peer
+                {
                     interests.entry(topic).or_default().insert(peer);
                 }
             }
@@ -1472,17 +1547,6 @@ impl RoutedPubSub {
         Err(GossipError::ActorNotFound("missing pubsub next-hop".into()))
     }
 
-    fn try_send_next_hop_pooled(
-        &self,
-        next_hop: &PeerId,
-        frame: crate::typed::PooledPayload,
-        prefix: Option<[u8; 16]>,
-        payload_len: usize,
-    ) -> Result<()> {
-        self.lookup_next_hop_conn(next_hop)?
-            .try_pubsub_frame_pooled(frame, prefix, payload_len)
-    }
-
     fn note_interest(&self, topic_key: u64, present: bool) {
         let claim = {
             let mut state = match self.interest_state.lock() {
@@ -1642,13 +1706,39 @@ impl RoutedPubSub {
                 let advertised = registry.advertised_addr();
                 let mut location = RemoteActorLocation::new_with_peer(advertised, peer.clone());
                 location.priority = RegistrationPriority::Immediate;
-                registry
+                match registry
                     .register_actor_with_priority(
                         name.clone(),
-                        location,
+                        location.clone(),
                         RegistrationPriority::Immediate,
                     )
                     .await
+                {
+                    Err(GossipError::ActorAlreadyExists(_))
+                        if !registry
+                            .actor_state
+                            .local_actors
+                            .contains_sync(name.as_str()) =>
+                    {
+                        // Evict any squatted foreign `known_actors[name]` entry
+                        // for our own interest actor name, merging its vector
+                        // clock so our legitimate registration causally
+                        // dominates across the mesh.
+                        let replaced = registry
+                            .register_actor_replacing_known(name.clone(), location)
+                            .await;
+                        if replaced.is_ok()
+                            && let Err(err) = registry.trigger_immediate_gossip().await
+                        {
+                            warn!(
+                                error = %err,
+                                "failed to trigger immediate gossip after pubsub interest reclaim"
+                            );
+                        }
+                        replaced
+                    }
+                    other => other,
+                }
             } else {
                 registry.unregister_actor(&name).await.map(|_| ())
             };
@@ -1868,19 +1958,7 @@ impl RoutedPubSub {
     }
 
     fn accept_seen_bytes(&self, origin: &[u8; 32], msg_id: u128) -> bool {
-        let key = SeenMessageKey {
-            origin_peer_id: *origin,
-            msg_id,
-        };
-        let mut seen = self.seen_messages.lock().unwrap_or_else(|error| {
-            warn!(%error, "pubsub seen-message cache lock poisoned, recovering");
-            error.into_inner()
-        });
-        if seen.get(&key).is_some() {
-            return false;
-        }
-        seen.put(key, ());
-        true
+        self.seen_messages.accept(origin, msg_id)
     }
 }
 
@@ -1989,19 +2067,16 @@ impl RoutedPubSub {
                 return Err(err);
             }
         };
+        let mut seen_dests = HashSet::new();
         let remaining: Vec<PeerId> = decoded
             .destination_peer_iter()
-            .filter(|peer| peer.as_bytes() != local_peer_id)
+            .filter(|peer| peer.as_bytes() != local_peer_id && seen_dests.insert(peer.clone()))
             .collect();
-        let grouped = if let Some(provider) = self.route_provider.load().as_ref() {
-            provider.group_destinations(decoded.topic_key, &remaining)
-        } else {
-            remaining
-                .into_iter()
-                .map(|peer| (peer.clone(), Arc::from(vec![peer].into_boxed_slice())))
-                .collect()
-        };
-        for (next_hop, peers) in grouped {
+        if remaining.is_empty() {
+            return Ok(());
+        }
+
+        let forward_to_conn = |conn: &crate::RemoteConnection, peers: &[PeerId]| {
             let Some((encoded, prefix, payload_len)) = encode_fast_frame_pooled(
                 decoded.topic_key,
                 decoded.type_hash,
@@ -2011,15 +2086,15 @@ impl RoutedPubSub {
                 decoded.hops_remaining.saturating_sub(1),
                 decoded.mode,
                 decoded.metadata,
-                peers.as_ref(),
+                peers,
                 decoded.payload,
             ) else {
                 self.counters
                     .queue_full_drops
                     .fetch_add(1, Ordering::Relaxed);
-                continue;
+                return;
             };
-            match self.try_send_next_hop_pooled(&next_hop, encoded, prefix, payload_len) {
+            match conn.try_pubsub_frame_pooled(encoded, prefix, payload_len) {
                 Ok(()) => {
                     self.counters
                         .forwarded_frames
@@ -2033,6 +2108,26 @@ impl RoutedPubSub {
                 Err(err) => {
                     warn!(error = %err, "failed to forward fast routed pubsub frame");
                 }
+            }
+        };
+
+        if let Some(provider) = self.route_provider.load().as_ref() {
+            let grouped = provider.group_destinations(decoded.topic_key, &remaining);
+            for (next_hop, peers) in grouped {
+                if peers.is_empty() {
+                    continue;
+                }
+                let Ok(conn) = self.lookup_next_hop_conn(&next_hop) else {
+                    continue;
+                };
+                forward_to_conn(&conn, peers.as_ref());
+            }
+        } else {
+            for peer in remaining {
+                let Ok(conn) = self.lookup_next_hop_conn(&peer) else {
+                    continue;
+                };
+                forward_to_conn(&conn, std::slice::from_ref(&peer));
             }
         }
         Ok(())
@@ -2069,6 +2164,9 @@ impl<'a> FastFrameView<'a> {
         let origin_peer_id = frame[40..72].try_into().ok()?;
         let source_peer_id = frame[72..104].try_into().ok()?;
         let destination_count = u16::from_be_bytes(frame[104..106].try_into().ok()?) as usize;
+        if destination_count > MAX_FAST_FRAME_DESTINATIONS {
+            return None;
+        }
         let metadata = PubSubFrameMetadata {
             publisher_enqueued_ns: u64::from_be_bytes(frame[112..120].try_into().ok()?),
         };
@@ -2126,10 +2224,8 @@ fn decode_delivery_mode(mode: u8) -> Option<PubSubDeliveryMode> {
     }
 }
 
-fn new_seen_messages() -> Mutex<LruCache<SeenMessageKey, ()>> {
-    Mutex::new(LruCache::new(
-        NonZeroUsize::new(SEEN_MESSAGE_CAPACITY).expect("seen-message capacity must be non-zero"),
-    ))
+fn new_seen_messages() -> ShardedSeenMessages {
+    ShardedSeenMessages::new()
 }
 
 fn new_msg_id_epoch() -> u64 {
@@ -2227,12 +2323,9 @@ fn encode_fast_pubsub_datagram_pooled(
 }
 
 fn fast_frame_len(destination_peers: &[PeerId], payload: &[u8]) -> usize {
+    let dest_count = destination_peers.len().min(MAX_FAST_FRAME_DESTINATIONS);
     FAST_FRAME_HEADER_LEN
-        .saturating_add(
-            destination_peers
-                .len()
-                .saturating_mul(FAST_FRAME_DEST_PEER_LEN),
-        )
+        .saturating_add(dest_count.saturating_mul(FAST_FRAME_DEST_PEER_LEN))
         .saturating_add(payload.len())
 }
 
@@ -2260,17 +2353,14 @@ fn write_fast_frame(
     out.extend_from_slice(&msg_id.to_be_bytes());
     out.extend_from_slice(origin_peer_id.as_bytes());
     out.extend_from_slice(source_peer_id.as_bytes());
-    // ACTOR_REM_2 R16h: the destination count is a u16. Writing more than
-    // u16::MAX peers would truncate the header count while the body still
-    // carried every peer, so the receiver would parse the tail of the
-    // destination array as payload (silent corruption). Cap the written peers
-    // to what the header can represent so header and body always agree.
-    let dest_count = destination_peers.len().min(u16::MAX as usize);
+    // Cap destination peers to `MAX_FAST_FRAME_DESTINATIONS` (<= u16::MAX) so
+    // header count and body always agree and frames never exceed the ingress cap.
+    let dest_count = destination_peers.len().min(MAX_FAST_FRAME_DESTINATIONS);
     if dest_count != destination_peers.len() {
         warn!(
             total = destination_peers.len(),
             written = dest_count,
-            "fast pubsub frame destination list exceeds u16::MAX; extra destinations dropped"
+            "fast pubsub frame destination list exceeds MAX_FAST_FRAME_DESTINATIONS; extra destinations dropped"
         );
     }
     out.extend_from_slice(&(dest_count as u16).to_be_bytes());
@@ -2976,10 +3066,7 @@ mod tests {
         for msg_id in 1..=SEEN_MESSAGE_CAPACITY as u128 + 1 {
             assert!(pubsub.accept_seen_bytes(&origin, msg_id));
         }
-        assert_eq!(
-            pubsub.seen_messages.lock().unwrap().len(),
-            SEEN_MESSAGE_CAPACITY
-        );
+        assert_eq!(pubsub.seen_messages.len(), SEEN_MESSAGE_CAPACITY);
         assert!(
             pubsub.accept_seen_bytes(&origin, 1),
             "the oldest identity should leave the finite dedup window"
@@ -3271,7 +3358,7 @@ mod tests {
         .expect("unsubscribing must release the callback held by its worker");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slow_subscriber_does_not_block_local_pubsub_ingress() {
         let pubsub = test_pubsub("pubsub-slow-subscriber");
         let topic = topic_key("slow-subscriber");
@@ -4104,22 +4191,34 @@ mod tests {
 
     #[tokio::test]
     async fn audit_red_p1_6_drive_interest_dispatch_retries_after_transient_error() {
-        let pubsub = test_pubsub("p1-6-retry-interest");
+        let mut config = crate::GossipConfig::default();
+        config.key_pair = Some(crate::KeyPair::new_for_testing("p1-6-retry-interest"));
+        // Budget large enough for one actor (~1411B with snapshot envelope)
+        // but too small for a blocker plus the interest actor, causing a
+        // transient MessageTooLarge error.
+        config.max_message_size = 1600;
+        let registry = Arc::new(crate::registry::GossipRegistry::<()>::new(
+            "127.0.0.1:0".parse().unwrap(),
+            config,
+        ));
+        let pubsub = RoutedPubSub::install(registry).await;
         let topic = topic_key("p1-6-transient-error-topic");
         let name = interest_name(topic, &pubsub.local_peer_id);
 
-        // Pre-seed a conflicting entry in known_actors (with a different peer)
-        // so the first register_actor_with_priority fails with ActorAlreadyExists.
-        let other_peer = crate::KeyPair::new_for_testing("p1-6-blocker").peer_id();
-        let stale_loc =
-            RemoteActorLocation::new_with_peer("127.0.0.1:41999".parse().unwrap(), other_peer);
-        let _ = pubsub
+        // Temporarily consume the compact snapshot budget with a blocker actor
+        // so the first register_actor_with_priority fails transiently.
+        let blocker_name = "p".repeat(260);
+        let blocker_loc = RemoteActorLocation::new_with_peer(
+            "127.0.0.1:41999".parse().unwrap(),
+            pubsub.local_peer_id.clone(),
+        );
+        pubsub
             .registry
-            .actor_state
-            .known_actors
-            .upsert_sync(name.clone(), stale_loc);
+            .register_actor(blocker_name.clone(), blocker_loc)
+            .await
+            .expect("blocker actor must fit within compact snapshot budget");
 
-        // Subscribe -> drives interest dispatch; first attempt fails with ActorAlreadyExists.
+        // Subscribe -> drives interest dispatch; first attempt fails transiently.
         pubsub.note_interest(topic, true);
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(
@@ -4128,15 +4227,15 @@ mod tests {
                 .actor_state
                 .local_actors
                 .contains_sync(name.as_str()),
-            "precondition: first registration attempt must fail while stale known_actors entry exists"
+            "precondition: first registration attempt must fail while snapshot budget is transiently full"
         );
 
         // Clear the transient blocker; drive_interest_dispatch must retry and converge!
-        let _ = pubsub
+        pubsub
             .registry
-            .actor_state
-            .known_actors
-            .remove_sync(name.as_str());
+            .unregister_actor(&blocker_name)
+            .await
+            .expect("unregister blocker");
 
         assert!(
             poll_until(
@@ -4151,6 +4250,297 @@ mod tests {
             )
             .await,
             "P1-6: drive_interest_dispatch must retry after transient registry error instead of permanently swallowing it"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_fast_pubsub_frame_rejects_excessive_destination_count() {
+        let pubsub = test_pubsub("pubsub-dest-cap");
+        let source = crate::KeyPair::new_for_testing("pubsub-dest-cap-src").peer_id();
+        let mut frame = Vec::new();
+        let excessive = 1025usize;
+        frame.extend_from_slice(FAST_FRAME_MAGIC);
+        frame.push(1);
+        frame.push(encode_delivery_mode(PubSubDeliveryMode::AtMostOnce));
+        frame.push(4);
+        frame.push(0);
+        frame.extend_from_slice(&topic_key("dest-cap").to_be_bytes());
+        frame.extend_from_slice(&1u64.to_be_bytes());
+        frame.extend_from_slice(&1u128.to_be_bytes());
+        frame.extend_from_slice(source.as_bytes());
+        frame.extend_from_slice(source.as_bytes());
+        frame.extend_from_slice(&(excessive as u16).to_be_bytes());
+        frame.extend_from_slice(&[0u8; 6]);
+        frame.extend_from_slice(&0u64.to_be_bytes());
+        for i in 0..excessive {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            frame.extend_from_slice(&bytes);
+        }
+        frame.extend_from_slice(b"payload");
+
+        let res = pubsub.handle_pubsub_frame_borrowed(&source, &frame);
+        assert!(
+            res.is_err(),
+            "frames exceeding MAX_FAST_FRAME_DESTINATIONS must be rejected"
+        );
+        assert_eq!(pubsub.stats().decode_drops, 1);
+    }
+
+    #[tokio::test]
+    async fn handle_fast_pubsub_frame_skips_encoding_for_unroutable_destinations() {
+        let pubsub = test_pubsub("pubsub-amp-guard");
+        let source = crate::KeyPair::new_for_testing("pubsub-amp-src").peer_id();
+        let unknown_dests: Vec<PeerId> = (0..64)
+            .map(|i| crate::KeyPair::new_for_testing(format!("pubsub-amp-unknown-{i}")).peer_id())
+            .collect();
+        // Payload larger than MAX_POOLED_BYTE_CAPACITY (1 MiB) so any call to
+        // `encode_fast_frame_pooled` increments `oversize_byte_pool_checkouts()`.
+        let large_payload = vec![0x42u8; 1024 * 1024 + 256];
+        let mut frame = Vec::with_capacity(fast_frame_len(&unknown_dests, &large_payload));
+        write_fast_frame(
+            &mut frame,
+            topic_key("amp-guard"),
+            77,
+            99,
+            &source,
+            &source,
+            4,
+            PubSubDeliveryMode::AtMostOnce,
+            PubSubFrameMetadata::default(),
+            &unknown_dests,
+            &large_payload,
+        );
+
+        let before = crate::typed::oversize_byte_pool_checkouts();
+        pubsub
+            .handle_pubsub_frame_borrowed(&source, &frame)
+            .expect("unroutable destinations drop gracefully without error");
+        let after = crate::typed::oversize_byte_pool_checkouts();
+        assert_eq!(
+            after, before,
+            "unroutable next-hops must be filtered BEFORE encode_fast_frame_pooled allocates/copies payload"
+        );
+        assert_eq!(pubsub.stats().forwarded_frames, 0);
+        assert!(pubsub.stats().route_miss_drops > 0);
+    }
+
+    #[tokio::test]
+    async fn refresh_control_plane_ignores_squatted_interest_actor_from_wrong_peer() {
+        let pubsub = test_pubsub("pubsub-squat-route");
+        let victim = crate::KeyPair::new_for_testing("pubsub-squat-victim").peer_id();
+        let attacker = crate::KeyPair::new_for_testing("pubsub-squat-attacker").peer_id();
+        let topic = topic_key("squatted-topic");
+
+        struct RecordingProvider {
+            seen: Mutex<Vec<PeerId>>,
+        }
+        impl PubSubRouteProvider for RecordingProvider {
+            fn group_destinations(
+                &self,
+                _topic_key: u64,
+                destinations: &[PeerId],
+            ) -> HashMap<PeerId, Arc<[PeerId]>> {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .extend(destinations.iter().cloned());
+                HashMap::new()
+            }
+        }
+        let provider = Arc::new(RecordingProvider {
+            seen: Mutex::new(Vec::new()),
+        });
+        pubsub.set_route_provider(provider.clone());
+
+        // Attacker registers victim's interest name with attacker's peer_id.
+        let squatted_loc =
+            RemoteActorLocation::new_with_peer("127.0.0.1:19999".parse().unwrap(), attacker);
+        let _ = pubsub
+            .registry
+            .actor_state
+            .known_actors
+            .upsert_sync(interest_name(topic, &victim), squatted_loc);
+
+        pubsub.refresh_control_plane().await;
+        assert!(
+            provider.seen.lock().unwrap().is_empty(),
+            "interest actor whose <peer_hex> does not match location.peer_id must be ignored"
+        );
+    }
+
+    #[tokio::test]
+    async fn drive_interest_dispatch_reclaims_squatted_local_interest_actor() {
+        let pubsub = test_pubsub("pubsub-squat-reclaim");
+        let topic = topic_key("squatted-local-topic");
+        let name = interest_name(topic, &pubsub.local_peer_id);
+
+        // Attacker squats our own interest name in known_actors.
+        let attacker = crate::KeyPair::new_for_testing("pubsub-squat-local-attacker").peer_id();
+        let squatted_loc =
+            RemoteActorLocation::new_with_peer("127.0.0.1:41998".parse().unwrap(), attacker);
+        let _ = pubsub
+            .registry
+            .actor_state
+            .known_actors
+            .upsert_sync(name.clone(), squatted_loc);
+
+        let _sub = pubsub.subscribe_bytes(topic, 123, |_| {});
+        assert!(
+            poll_until(
+                || async {
+                    pubsub
+                        .registry
+                        .actor_state
+                        .local_actors
+                        .contains_sync(name.as_str())
+                        && !pubsub
+                            .registry
+                            .actor_state
+                            .known_actors
+                            .contains_sync(name.as_str())
+                },
+                Duration::from_secs(2),
+            )
+            .await,
+            "drive_interest_dispatch must evict squatted foreign known_actors entry and register our own interest"
+        );
+    }
+
+    #[tokio::test]
+    async fn panicking_subscriber_callback_does_not_kill_delivery_worker() {
+        let pubsub = test_pubsub("pubsub-panic-survive");
+        let topic = topic_key("panic-survive");
+        let type_hash = 808;
+        let count = Arc::new(AtomicU64::new(0));
+        let count_cb = Arc::clone(&count);
+        let _sub = pubsub.subscribe_bytes(topic, type_hash, move |payload| {
+            if payload.as_ref() == b"boom" {
+                panic!("simulated subscriber panic");
+            }
+            count_cb.fetch_add(1, Ordering::AcqRel);
+        });
+
+        pubsub
+            .publish_bytes(
+                topic,
+                type_hash,
+                Bytes::from_static(b"boom"),
+                PubSubScope::LocalOnly,
+                PubSubDeliveryPolicy::default(),
+            )
+            .unwrap();
+        pubsub
+            .publish_bytes(
+                topic,
+                type_hash,
+                Bytes::from_static(b"after-boom"),
+                PubSubScope::LocalOnly,
+                PubSubDeliveryPolicy::default(),
+            )
+            .unwrap();
+
+        assert!(
+            poll_until(
+                || async { count.load(Ordering::Acquire) == 1 },
+                Duration::from_secs(2)
+            )
+            .await,
+            "worker must survive a panicking callback and deliver subsequent messages"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_typed_delivers_valid_wire_payload() {
+        #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, PartialEq)]
+        struct PubSubPing {
+            seq: u64,
+            nonce: u128,
+        }
+        crate::wire_type!(PubSubPing, "pubsub::PubSubPing");
+
+        let pubsub = test_pubsub("pubsub-typed-pooled");
+        let topic = topic_key("typed-pooled");
+        let received = Arc::new(Mutex::new(None));
+        let received_cb = Arc::clone(&received);
+        let _sub = pubsub.subscribe_bytes(
+            topic,
+            <PubSubPing as crate::WireType>::TYPE_HASH,
+            move |bytes| {
+                let decoded: PubSubPing =
+                    crate::decode_typed(bytes.as_ref()).expect("decode_typed");
+                *received_cb.lock().unwrap() = Some(decoded);
+            },
+        );
+
+        let msg = PubSubPing {
+            seq: 7,
+            nonce: 0xdead_beef_cafe_babe_0123_4567_89ab_cdef,
+        };
+        let stats = pubsub
+            .publish_typed(
+                topic,
+                &msg,
+                PubSubScope::LocalOnly,
+                PubSubDeliveryPolicy::default(),
+            )
+            .expect("publish_typed");
+        assert_eq!(stats.local_delivered, 1);
+
+        assert!(
+            poll_until(
+                || async { received.lock().unwrap().as_ref() == Some(&msg) },
+                Duration::from_secs(2),
+            )
+            .await,
+            "publish_typed must deliver a valid wire payload"
+        );
+    }
+
+    #[test]
+    fn sharded_seen_messages_distributes_across_all_shards() {
+        let pubsub = test_pubsub("pubsub-shard-dist");
+        let origin = *crate::KeyPair::new_for_testing("pubsub-shard-origin")
+            .peer_id()
+            .as_bytes();
+        for msg_id in 1..=(SEEN_MESSAGE_SHARDS as u128 * 4) {
+            assert!(pubsub.accept_seen_bytes(&origin, msg_id));
+            assert!(!pubsub.accept_seen_bytes(&origin, msg_id));
+        }
+        for (idx, shard) in pubsub.seen_messages.shards.iter().enumerate() {
+            let count = shard.lock().unwrap().len();
+            assert_eq!(
+                count, 4,
+                "shard {idx} should receive uniform share of sequential msg_ids"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_subscribe_and_drop_same_topic_keeps_interest_count_exact() {
+        let pubsub = test_pubsub("pubsub-interest-race");
+        let topic = topic_key("shared-race-topic");
+        let type_hash = 909;
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let pubsub = Arc::clone(&pubsub);
+                scope.spawn(move || {
+                    for _ in 0..250 {
+                        let sub_a = pubsub.subscribe_bytes(topic, type_hash, |_| {});
+                        let sub_b = pubsub.subscribe_borrowed_bytes(topic, type_hash, |_| {});
+                        drop(sub_a);
+                        drop(sub_b);
+                    }
+                });
+            }
+        });
+
+        let state = pubsub.interest_state.lock().unwrap();
+        assert_eq!(
+            state.local_counts.get(&topic).copied().unwrap_or(0),
+            0,
+            "local_counts must return to exact 0 after all concurrent subscribers drop"
         );
     }
 }

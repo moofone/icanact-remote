@@ -18,6 +18,23 @@ pub const DEFAULT_ALIGNED_POOL_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 pub type AlignedBuffer = AlignedVec<PAYLOAD_ALIGNMENT>;
 
+/// Canonical 16-byte-aligned backing storage for all zero-length `AlignedBytes`.
+///
+/// Guarantees `(ptr as usize) % PAYLOAD_ALIGNMENT == 0` even when an underlying
+/// `AlignedVec::with_capacity(0)` uses `NonNull::dangling()` (`0x1`) or when a
+/// caller slices an empty range at an odd offset.
+#[repr(align(16))]
+struct EmptyAligned([u8; 0]);
+
+static EMPTY_ALIGNED: EmptyAligned = EmptyAligned([]);
+
+const _: () = assert!(std::mem::align_of::<EmptyAligned>() == PAYLOAD_ALIGNMENT);
+
+#[inline]
+fn empty_aligned_bytes() -> Bytes {
+    Bytes::from_static(&EMPTY_ALIGNED.0)
+}
+
 /// Pooled aligned buffer owner for Bytes::from_owner.
 #[derive(Debug)]
 pub struct PooledAlignedBuffer {
@@ -98,9 +115,21 @@ pub struct AlignedBytes {
 }
 
 impl AlignedBytes {
+    #[inline]
+    fn empty() -> Self {
+        Self {
+            inner: AlignedBytesInner::Bytes(empty_aligned_bytes()),
+            offset: 0,
+            len: 0,
+        }
+    }
+
     pub fn from_bytes(bytes: Bytes) -> Result<Self, GossipError> {
+        if bytes.is_empty() {
+            return Ok(Self::empty());
+        }
         // CRITICAL_PATH: enforce alignment for zero-copy archived access.
-        if (bytes.as_ptr() as usize) % PAYLOAD_ALIGNMENT != 0 {
+        if !(bytes.as_ptr() as usize).is_multiple_of(PAYLOAD_ALIGNMENT) {
             return Err(GossipError::Network(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "misaligned payload buffer",
@@ -115,6 +144,9 @@ impl AlignedBytes {
     }
 
     pub fn from_aligned_vec(vec: AlignedBuffer) -> Self {
+        if vec.is_empty() {
+            return Self::empty();
+        }
         let bytes = Bytes::from_owner(vec);
         // AlignedVec guarantees alignment; treat violation as a bug.
         Self::from_bytes(bytes).expect("aligned buffer must be aligned")
@@ -139,25 +171,15 @@ impl AlignedBytes {
                 "payload range out of bounds",
             )));
         }
-        // R5: an empty view has no bytes to dereference, so there is nothing
-        // to align. When the shared pool is exhausted, `get_buffer` falls
-        // back to `AlignedBuffer::with_capacity(0)`, and rkyv's `AlignedVec`
-        // represents that as `NonNull::dangling()` (address == align_of::<u8>()
-        // == 1), NOT the declared `PAYLOAD_ALIGNMENT`. That is expected,
-        // benign behavior for a zero-length allocation, not a corrupted
-        // buffer, so skip the pointer-alignment check entirely for `len ==
-        // 0` rather than dereferencing (or even forming a pointer to) a
-        // buffer we will never read. The `len > 0` path below is untouched:
-        // the alignment invariant still holds for every real payload.
+        // Canonicalize every zero-length view (whether from an exhausted pool's
+        // `AlignedBuffer::with_capacity(0)` dangling `0x1` pointer or an odd
+        // slice offset) onto the 16-byte-aligned static `EMPTY_ALIGNED`,
+        // immediately releasing `buffer` back to the pool.
         if len == 0 {
-            return Ok(Self {
-                inner: AlignedBytesInner::Pooled(buffer),
-                offset,
-                len: 0,
-            });
+            return Ok(Self::empty());
         }
         let ptr = unsafe { buffer.as_ref().as_ptr().add(offset) };
-        if (ptr as usize) % PAYLOAD_ALIGNMENT != 0 {
+        if !(ptr as usize).is_multiple_of(PAYLOAD_ALIGNMENT) {
             return Err(GossipError::Network(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "misaligned payload buffer",
@@ -176,6 +198,9 @@ impl AlignedBytes {
     }
 
     pub fn into_bytes(self) -> Bytes {
+        if self.len == 0 {
+            return empty_aligned_bytes();
+        }
         match self.inner {
             AlignedBytesInner::Bytes(bytes) => bytes,
             AlignedBytesInner::Pooled(buffer) => {
@@ -206,6 +231,9 @@ impl AlignedBytes {
 
 impl AsRef<[u8]> for AlignedBytes {
     fn as_ref(&self) -> &[u8] {
+        if self.len == 0 {
+            return &EMPTY_ALIGNED.0;
+        }
         match &self.inner {
             AlignedBytesInner::Bytes(bytes) => bytes.as_ref(),
             AlignedBytesInner::Pooled(buffer) => {
@@ -572,5 +600,62 @@ mod tests {
                 "{path} is expected to allocate receive storage via PooledAlignedBuffer::with_len"
             );
         }
+    }
+
+    #[test]
+    fn empty_aligned_bytes_are_always_16_byte_aligned_across_all_constructors() {
+        // 1. AlignedBytes::from_aligned_vec with zero-capacity AlignedBuffer (dangling 0x1).
+        let empty_vec = AlignedBytes::from_aligned_vec(AlignedBuffer::with_capacity(0));
+        assert!(empty_vec.is_empty());
+        assert_eq!(empty_vec.as_ref().as_ptr() as usize % PAYLOAD_ALIGNMENT, 0);
+        let empty_vec_bytes = empty_vec.into_bytes();
+        assert_eq!(empty_vec_bytes.as_ptr() as usize % PAYLOAD_ALIGNMENT, 0);
+        let round_tripped = AlignedBytes::from_bytes(empty_vec_bytes)
+            .expect("empty Bytes from AlignedVec must round-trip through from_bytes");
+        assert_eq!(
+            round_tripped.as_ref().as_ptr() as usize % PAYLOAD_ALIGNMENT,
+            0
+        );
+
+        // 2. Exhausted pool -> PooledAlignedBuffer::with_len(0) -> into_bytes -> from_bytes.
+        let pool = Arc::new(AlignedBytesPool::new(1));
+        let _held = pool.get_buffer(64);
+        let pooled = PooledAlignedBuffer::with_len(0, Arc::clone(&pool));
+        let empty_pooled = AlignedBytes::from_pooled_buffer(pooled);
+        assert_eq!(
+            empty_pooled.as_ref().as_ptr() as usize % PAYLOAD_ALIGNMENT,
+            0
+        );
+        let raw_bytes = empty_pooled.into_bytes();
+        assert_eq!(raw_bytes.as_ptr() as usize % PAYLOAD_ALIGNMENT, 0);
+        let rewrapped = AlignedBytes::from_bytes(raw_bytes)
+            .expect("empty stream Bytes from exhausted pool must not fail from_bytes");
+        assert_eq!(rewrapped.as_ref().as_ptr() as usize % PAYLOAD_ALIGNMENT, 0);
+
+        // 3. Odd-offset zero-length pooled range must still expose a 16-byte-aligned pointer.
+        let non_empty_pooled = PooledAlignedBuffer::with_len(16, Arc::clone(&pool));
+        let odd_empty_range = AlignedBytes::from_pooled_buffer_range(non_empty_pooled, 3, 0)
+            .expect("zero-length range at odd offset must succeed");
+        assert_eq!(
+            odd_empty_range.as_ref().as_ptr() as usize % PAYLOAD_ALIGNMENT,
+            0
+        );
+        assert_eq!(
+            odd_empty_range.into_bytes().as_ptr() as usize % PAYLOAD_ALIGNMENT,
+            0
+        );
+
+        // 4. Odd-offset empty slice on Bytes-backed AlignedBytes must succeed and be aligned.
+        let mut backing = AlignedBuffer::with_capacity(16);
+        backing.resize(16, 0xaa);
+        let aligned = AlignedBytes::from_aligned_vec(backing);
+        let odd_slice = aligned
+            .slice(3..3)
+            .expect("zero-length slice at odd offset must succeed");
+        assert_eq!(odd_slice.as_ref().as_ptr() as usize % PAYLOAD_ALIGNMENT, 0);
+        assert_eq!(
+            odd_slice.into_bytes().as_ptr() as usize % PAYLOAD_ALIGNMENT,
+            0
+        );
     }
 }
