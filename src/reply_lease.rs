@@ -281,8 +281,13 @@ impl ReplyLease {
     /// Publish one response to the existing connection IO owner without
     /// waiting for peer acknowledgement.
     pub fn try_reply_bytes(mut self, payload: ReplyPayload) -> crate::Result<()> {
-        if let Err(error) = self.record.publish(payload.clone()) {
-            drop(payload);
+        let observed = if !self.observer_notified && self.reply_observer.is_some() {
+            Some(payload.clone())
+        } else {
+            None
+        };
+        if let Err(error) = self.record.publish(payload) {
+            drop(observed);
             if matches!(error, crate::GossipError::ConnectionClosed(_)) {
                 // Close won the publication linearization. The claim remains
                 // consumed, but it must not activate a terminal frame or
@@ -293,8 +298,9 @@ impl ReplyLease {
             }
             return Err(error);
         }
-        self.notify_observer(&payload);
-        drop(payload);
+        if let Some(observed) = observed {
+            self.notify_observer(&observed);
+        }
         self.record.activate();
         self.transferred = true;
         Ok(())
@@ -302,8 +308,13 @@ impl ReplyLease {
 
     /// Publish a response and retain the lease until its terminal flush.
     pub async fn reply_bytes(mut self, payload: ReplyPayload) -> crate::Result<()> {
-        if let Err(error) = self.record.publish(payload.clone()) {
-            drop(payload);
+        let observed = if !self.observer_notified && self.reply_observer.is_some() {
+            Some(payload.clone())
+        } else {
+            None
+        };
+        if let Err(error) = self.record.publish(payload) {
+            drop(observed);
             if matches!(error, crate::GossipError::ConnectionClosed(_)) {
                 self.transferred = true;
             } else {
@@ -311,8 +322,9 @@ impl ReplyLease {
             }
             return Err(error);
         }
-        self.notify_observer(&payload);
-        drop(payload);
+        if let Some(observed) = observed {
+            self.notify_observer(&observed);
+        }
         self.record.activate();
         let result = self.record.wait_complete().await;
         self.transferred = true;

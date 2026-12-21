@@ -418,14 +418,15 @@ pub struct RemoteActorRef<T = ()> {
     /// later repairs.
     #[cfg(any(test, feature = "test-helpers", debug_assertions))]
     pub connection: Option<RemoteConnection>,
-    #[cfg(not(any(test, feature = "test-helpers", debug_assertions)))]
-    connection: Option<RemoteConnection>,
     /// Lock-free live slot shared by every clone of this ref. A transport
     /// failure or actor-ask timeout replaces this slot atomically.
     connection_slot: Arc<ArcSwapOption<RemoteConnection>>,
     /// Registry weak reference - doesn't prevent registry shutdown/cleanup
     /// Used for reconnection after DNS changes
     registry: Weak<crate::registry::GossipRegistry>,
+    /// Cached recovery policy (`Copy`) so the hot ask path does zero
+    /// `self.registry.upgrade()` atomic refcount operations.
+    recovery_policy: crate::config::ConnectionRecoveryPolicy,
     recovery_in_flight: Arc<AtomicBool>,
     /// Monotonic completion signal for a recovery attempt. A watch channel is
     /// used instead of a bare Notify so a waiter cannot miss a completion
@@ -520,15 +521,11 @@ impl<T> RemoteActorRef<T> {
         payload: bytes::Bytes,
         timeout: std::time::Duration,
     ) -> crate::Result<bytes::Bytes> {
-        match tokio::time::timeout(
-            timeout,
-            conn.ask_actor_frame(actor_id, type_hash, payload, timeout),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(crate::GossipError::Timeout),
-        }
+        // `conn.ask_actor_frame` already wraps route-bind admission, write-queue
+        // admission, and response wait in a single `tokio::time::timeout`; avoid
+        // allocating a second nested timer wheel entry on every ask.
+        conn.ask_actor_frame(actor_id, type_hash, payload, timeout)
+            .await
     }
 
     #[inline]
@@ -550,6 +547,16 @@ impl<T> RemoteActorRef<T> {
         &self,
         deadline: Option<tokio::time::Instant>,
     ) -> crate::Result<Arc<RemoteConnection>> {
+        // Fast path for steady-state healthy sends (and first caller on a newly
+        // closed slot): avoid touching the shared `watch` subscription entirely.
+        let current = self.current_connection_or_not_listening()?;
+        if !current.is_closed() {
+            return Ok(current);
+        }
+        if !self.recovery_in_flight.load(Ordering::Acquire) {
+            return Ok(current);
+        }
+
         let mut completed = self.recovery_completed.subscribe();
         loop {
             let current = self.current_connection_or_not_listening()?;
@@ -901,9 +908,11 @@ impl<T> RemoteActorRef<T> {
     ) -> tokio::task::JoinHandle<()> {
         let remote = RemoteActorRef::<()> {
             location: self.location.clone(),
-            connection: self.connection.clone(),
+            #[cfg(any(test, feature = "test-helpers", debug_assertions))]
+            connection: None,
             connection_slot: Arc::clone(&self.connection_slot),
             registry: self.registry.clone(),
+            recovery_policy: self.recovery_policy,
             recovery_in_flight: Arc::clone(&self.recovery_in_flight),
             recovery_completed: self.recovery_completed.clone(),
             _marker: PhantomData,
@@ -927,12 +936,15 @@ impl<T> RemoteActorRef<T> {
         registry: Arc<crate::registry::GossipRegistry>,
     ) -> Self {
         let connection = connection.map(RemoteConnection::from_handle);
+        let recovery_policy = registry.config.connection_recovery;
         let (recovery_completed, _) = watch::channel(0);
         Self {
             location,
+            #[cfg(any(test, feature = "test-helpers", debug_assertions))]
             connection: connection.clone(),
             connection_slot: Arc::new(ArcSwapOption::from(connection.map(Arc::new))),
             registry: Arc::downgrade(&registry), // Weak reference - prevents cycle
+            recovery_policy,
             recovery_in_flight: Arc::new(AtomicBool::new(false)),
             recovery_completed,
             _marker: PhantomData,
@@ -963,10 +975,10 @@ impl<T> RemoteActorRef<T> {
         &self,
         conn: &RemoteConnection,
     ) -> Option<ActorAskCancellationGuard> {
-        let registry = self.registry.upgrade()?;
-        if !registry.config.connection_recovery.evict_peer_on_ask_cancel {
+        if !self.recovery_policy.evict_peer_on_ask_cancel {
             return None;
         }
+        let registry = self.registry.upgrade()?;
         Some(ActorAskCancellationGuard {
             registry,
             peer_id: self.location.peer_id.clone(),
@@ -982,8 +994,61 @@ impl<T> RemoteActorRef<T> {
         deadline: tokio::time::Instant,
         failed_conn: &Arc<RemoteConnection>,
     ) -> crate::Result<Option<Arc<RemoteConnection>>> {
-        let policy = registry.config.connection_recovery;
+        let policy = self.recovery_policy;
         debug_assert!(policy.evict_peer_on_ask_timeout);
+
+        let existing_live =
+            |slot: &Option<Arc<RemoteConnection>>| -> Option<Arc<RemoteConnection>> {
+                let live = slot.as_ref()?;
+                if !Arc::ptr_eq(live, failed_conn)
+                    && !Self::is_unhealed_candidate(live, failed_conn)
+                {
+                    Some(Arc::clone(live))
+                } else {
+                    None
+                }
+            };
+
+        // Fast reuse: another concurrent timeout recovery already installed a
+        // healthy replacement for `failed_conn`.
+        if let Some(live) = existing_live(&self.connection_slot.load_full()) {
+            return Ok(policy.retry_actor_ask_once_after_timeout.then_some(live));
+        }
+
+        // Fence concurrent ask-timeout recoveries on this ref via
+        // `recovery_in_flight` + `AmbiguousRecoveryGuard` so N simultaneous
+        // timeouts coalesce onto one redial instead of an N-way dial storm.
+        let _claim = loop {
+            if let Some(claim) = self.claim_ambiguous_ask_recovery() {
+                break claim;
+            }
+            let mut completed = self.recovery_completed.subscribe();
+            if let Some(live) = existing_live(&self.connection_slot.load_full()) {
+                return Ok(policy.retry_actor_ask_once_after_timeout.then_some(live));
+            }
+            if !self.recovery_in_flight.load(Ordering::Acquire) {
+                continue;
+            }
+            let remaining = Self::remaining_until(deadline)?;
+            tokio::time::timeout(remaining, completed.changed())
+                .await
+                .map_err(|_| crate::GossipError::Timeout)?
+                .map_err(|_| crate::GossipError::Shutdown)?;
+            if registry.shutdown.load(Ordering::Acquire) {
+                return Err(crate::GossipError::Shutdown);
+            }
+            if let Some(live) = existing_live(&self.connection_slot.load_full()) {
+                return Ok(policy.retry_actor_ask_once_after_timeout.then_some(live));
+            }
+        };
+
+        if registry.shutdown.load(Ordering::Acquire) {
+            return Err(crate::GossipError::Shutdown);
+        }
+        let expected = self.connection_slot.load_full();
+        if let Some(live) = existing_live(&expected) {
+            return Ok(policy.retry_actor_ask_once_after_timeout.then_some(live));
+        }
 
         let peer_id = &self.location.peer_id;
         // Instance-scoped, not peer-wide: retire exactly the connection
@@ -1019,8 +1084,28 @@ impl<T> RemoteActorRef<T> {
         // above ran, but nothing ever replaced what this ref itself was
         // still caching, so the next call on it hit the identical dead
         // handle again.
-        let fresh = Self::dial_replacement(registry, peer_id, failed_conn, Some(deadline)).await?;
-        let healed = self.install_replacement(registry, Some(failed_conn), fresh)?;
+        let mut fresh =
+            Self::dial_replacement(registry, peer_id, failed_conn, Some(deadline)).await?;
+        let outbound =
+            fresh.inner.direction() == crate::connection_pool::ConnectionDirection::Outbound;
+        if !registry.should_keep_connection(peer_id, outbound) {
+            let wait = registry.config.preferred_inbound_wait;
+            let wait = wait.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            if let Some(preferred) = registry
+                .connection_pool
+                .wait_for_preferred_connection(peer_id, registry, wait)
+                .await
+            {
+                let preferred = RemoteConnection::from_handle(preferred);
+                if !Self::is_unhealed_candidate(&preferred, failed_conn) {
+                    fresh = Arc::new(preferred);
+                }
+            }
+            if fresh.is_closed() {
+                return Err(crate::GossipError::ConnectionClosed(fresh.addr));
+            }
+        }
+        let healed = self.install_replacement(registry, expected.as_ref(), fresh)?;
 
         if !policy.retry_actor_ask_once_after_timeout {
             return Ok(None);
@@ -1113,15 +1198,17 @@ impl<T> RemoteActorRef<T> {
             .current_connection_for_operation(Some(deadline))
             .await?;
         let remaining = Self::remaining_until(deadline)?;
+        let retry_payload = if self.recovery_policy.evict_peer_on_ask_timeout
+            && self.recovery_policy.retry_actor_ask_once_after_timeout
+        {
+            Some(payload.clone())
+        } else {
+            None
+        };
         let mut guard = self.actor_ask_cancellation_guard(&conn);
-        let result = Self::ask_actor_frame_with_deadline(
-            &conn,
-            actor_id,
-            type_hash,
-            payload.clone(),
-            remaining,
-        )
-        .await;
+        let result =
+            Self::ask_actor_frame_with_deadline(&conn, actor_id, type_hash, payload, remaining)
+                .await;
         if let Some(guard) = guard.as_mut() {
             guard.disarm();
         }
@@ -1135,7 +1222,7 @@ impl<T> RemoteActorRef<T> {
                 if registry.shutdown.load(Ordering::Acquire) {
                     return Err(crate::GossipError::Shutdown);
                 }
-                let policy = registry.config.connection_recovery;
+                let policy = self.recovery_policy;
                 if !policy.evict_peer_on_ask_timeout {
                     return Err(crate::GossipError::Timeout);
                 }
@@ -1151,12 +1238,14 @@ impl<T> RemoteActorRef<T> {
                 {
                     Ok(Some(reconnected)) => {
                         let remaining = Self::remaining_until(recovery_deadline)?;
+                        let retry_payload = retry_payload
+                            .expect("retry payload must be retained when timeout retry is enabled");
                         let mut retry_guard = self.actor_ask_cancellation_guard(&reconnected);
                         let retry_result = Self::ask_actor_frame_with_deadline(
                             &reconnected,
                             actor_id,
                             type_hash,
-                            payload,
+                            retry_payload,
                             remaining,
                         )
                         .await;
@@ -1670,5 +1759,103 @@ mod tests {
             .expect("recovery completion must wake a waiter")
             .expect("completion sender must remain alive for the waiter");
         assert!(!in_flight.load(Ordering::Acquire));
+    }
+
+    /// REMOTE-1 / REMOTE-4: N concurrent timeout recoveries on the same
+    /// `RemoteActorRef` must fence on `recovery_in_flight` and coalesce onto a
+    /// single replacement connection instead of launching N parallel redials.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn qa_remote1_concurrent_timeout_recoveries_coalesce_via_fence() {
+        let addr_a: SocketAddr = "127.0.0.1:28495".parse().unwrap();
+        let addr_b: SocketAddr = "127.0.0.1:28496".parse().unwrap();
+        let (key_pair_a, key_pair_b) = ordered_pair("timeout_fence_a", "timeout_fence_b");
+        let peer_id_b = key_pair_b.peer_id();
+        let config = GossipConfig {
+            gossip_interval: Duration::from_secs(300),
+            peer_supervisor_interval: Duration::from_secs(300),
+            connection_recovery: crate::ConnectionRecoveryPolicy {
+                evict_peer_on_ask_timeout: true,
+                evict_peer_on_ask_cancel: false,
+                retry_actor_ask_once_after_timeout: true,
+                consecutive_timeout_threshold: 0,
+            },
+            ..Default::default()
+        };
+
+        let handle_a = GossipRegistryHandle::new_with_transport_stack(
+            addr_a,
+            key_pair_a.to_secret_key(),
+            Some(config.clone()),
+            crate::BuilderTlsBootstrap,
+        )
+        .await
+        .unwrap();
+        let handle_b = GossipRegistryHandle::new_with_transport_stack(
+            addr_b,
+            key_pair_b.to_secret_key(),
+            Some(config),
+            crate::BuilderTlsBootstrap,
+        )
+        .await
+        .unwrap();
+
+        handle_a
+            .add_peer(&peer_id_b)
+            .await
+            .connect(&addr_b)
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(300)).await;
+
+        let remote_actor = handle_a
+            .lookup_peer(&peer_id_b)
+            .await
+            .expect("lookup should succeed");
+        let initial = remote_actor
+            .connection_slot
+            .load_full()
+            .expect("initial connection cached");
+        let initial_id = initial.instance_id().expect("initial instance id");
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let remote = remote_actor.clone();
+            let registry = Arc::clone(&handle_a.registry);
+            let failed = Arc::clone(&initial);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                remote
+                    .recover_connection_after_actor_ask_timeout(&registry, deadline, &failed)
+                    .await
+            }));
+        }
+
+        let mut healed_ids = std::collections::HashSet::new();
+        for task in tasks {
+            let healed = task
+                .await
+                .expect("recovery task panicked")
+                .expect("recovery must succeed")
+                .expect("retry policy yields replacement connection");
+            let id = healed.instance_id().expect("healed instance id");
+            assert_ne!(id, initial_id, "must replace the timed-out instance");
+            healed_ids.insert(id);
+        }
+
+        assert_eq!(
+            healed_ids.len(),
+            1,
+            "all concurrent timeout recoveries must coalesce onto one replacement instance, got {healed_ids:?}"
+        );
+        assert!(
+            !remote_actor.recovery_in_flight.load(Ordering::Acquire),
+            "recovery fence must be released after completion"
+        );
+
+        handle_a.shutdown().await;
+        handle_b.shutdown().await;
     }
 }

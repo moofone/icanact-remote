@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwapOption;
 use bytes::{Buf, Bytes};
@@ -205,6 +205,75 @@ enum AskResponseSink {
 }
 
 impl AskResponseSink {
+    fn validate_nonblocking_payload(
+        &self,
+        correlation_id: u32,
+        payload_len: usize,
+    ) -> Result<Option<[u8; 16]>> {
+        match self {
+            Self::StreamHandle(stream_handle) => {
+                reject_oversize_for_nonblocking_lane(stream_handle, payload_len)?;
+                framing::reject_oversize_for_inline_send(
+                    framing::ASK_RESPONSE_HEADER_LEN,
+                    payload_len,
+                    stream_handle.max_message_size(),
+                )?;
+                let header = framing::try_write_ask_response_header(
+                    crate::MessageType::Response,
+                    correlation_id,
+                    payload_len,
+                )?;
+                Ok(Some(header))
+            }
+            Self::DeferredWriter(writer) => {
+                if let Ok(stream_handle) = writer.stream_handle() {
+                    reject_oversize_for_nonblocking_lane(&stream_handle, payload_len)?;
+                    framing::reject_oversize_for_inline_send(
+                        framing::ASK_RESPONSE_HEADER_LEN,
+                        payload_len,
+                        stream_handle.max_message_size(),
+                    )?;
+                    let header = framing::try_write_ask_response_header(
+                        crate::MessageType::Response,
+                        correlation_id,
+                        payload_len,
+                    )?;
+                    Ok(Some(header))
+                } else {
+                    if payload_len > crate::MAX_STREAM_SIZE {
+                        return Err(GossipError::MessageTooLarge {
+                            size: payload_len,
+                            max: crate::MAX_STREAM_SIZE,
+                        });
+                    }
+                    let _ = framing::try_write_ask_response_header(
+                        crate::MessageType::Response,
+                        correlation_id,
+                        payload_len,
+                    )?;
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    fn try_send_ask_nack(&self, correlation_id: u32, reason: framing::AskNackReason) -> Result<()> {
+        let header = framing::try_write_ask_nack_header(correlation_id, reason)?;
+        let stream_handle = match self {
+            Self::StreamHandle(handle) => Arc::clone(handle),
+            Self::DeferredWriter(writer) => writer.stream_handle()?,
+        };
+        stream_handle
+            .write_header_and_payload_control_inline_immediate_nonblocking(header, 16, Bytes::new())
+            .or_else(|_| {
+                stream_handle.write_header_and_payload_control_inline_nonblocking(
+                    header,
+                    16,
+                    Bytes::new(),
+                )
+            })
+    }
+
     async fn send_response_bytes(&self, correlation_id: u32, payload: Bytes) -> Result<()> {
         match self {
             Self::StreamHandle(stream_handle) => {
@@ -215,6 +284,19 @@ impl AskResponseSink {
             Self::DeferredWriter(writer) => {
                 writer.send_response_bytes(correlation_id, payload).await
             }
+        }
+    }
+
+    fn try_send_response_bytes_with_header(
+        &self,
+        correlation_id: u32,
+        prevalidated_header: Option<[u8; 16]>,
+        payload: Bytes,
+    ) -> Result<()> {
+        match (self, prevalidated_header) {
+            (Self::StreamHandle(stream_handle), Some(header)) => stream_handle
+                .write_header_and_payload_control_inline_nonblocking(header, 16, payload),
+            _ => self.try_send_response_bytes(correlation_id, payload),
         }
     }
 
@@ -231,6 +313,19 @@ impl AskResponseSink {
                     .write_header_and_payload_control_inline_nonblocking(header, 16, payload)
             }
             Self::DeferredWriter(writer) => writer.try_send_response_bytes(correlation_id, payload),
+        }
+    }
+
+    fn try_send_response_bytes_immediate_with_header(
+        &self,
+        correlation_id: u32,
+        prevalidated_header: Option<[u8; 16]>,
+        payload: Bytes,
+    ) -> Result<()> {
+        match (self, prevalidated_header) {
+            (Self::StreamHandle(stream_handle), Some(header)) => stream_handle
+                .write_header_and_payload_control_inline_immediate_nonblocking(header, 16, payload),
+            _ => self.try_send_response_bytes_immediate(correlation_id, payload),
         }
     }
 
@@ -280,6 +375,26 @@ impl AskResponseSink {
     }
 }
 
+/// Shared terminal drop guard held by every clone/sibling `AskResponder` for an
+/// inbound ask. When the LAST responder drops without any reply or NACK having
+/// claimed `used`, emits a best-effort nonblocking `AskNack(HandlerError)` so a
+/// dropped/panicked/cancelled async handler never strands a `no_timeout` caller.
+struct AskReplyGuard {
+    correlation_id: u32,
+    sink: AskResponseSink,
+    used: Arc<AtomicBool>,
+}
+
+impl Drop for AskReplyGuard {
+    fn drop(&mut self) {
+        if self.correlation_id != 0 && !self.used.swap(true, Ordering::AcqRel) {
+            let _ = self
+                .sink
+                .try_send_ask_nack(self.correlation_id, framing::AskNackReason::HandlerError);
+        }
+    }
+}
+
 enum AskContextSink<'a> {
     StreamHandle(&'a Arc<LockFreeStreamHandle>),
     DeferredWriter(&'a Arc<ResponseWriter>),
@@ -296,6 +411,12 @@ pub struct AskContext<'a> {
     /// would otherwise complete an unrelated ask after correlation-id reuse
     /// wraps.
     used: Arc<AtomicBool>,
+    /// Lazily initialized on first `responder()` call so sibling responders
+    /// minted from this context share a single `AskReplyGuard`, and a pre-claim
+    /// validation failure on one responder does not emit an early NACK while
+    /// this context is still alive. Immediate sync paths never call
+    /// `responder()`, leaving this empty with zero allocation and zero NACK.
+    reply_guard: OnceLock<Arc<AskReplyGuard>>,
     reply_observer: Option<Arc<dyn AskReplyObserver>>,
 }
 
@@ -312,6 +433,7 @@ impl<'a> AskContext<'a> {
             authenticated_peer_id,
             sink: AskContextSink::StreamHandle(stream_handle),
             used: Arc::new(AtomicBool::new(false)),
+            reply_guard: OnceLock::new(),
             reply_observer: None,
         }
     }
@@ -337,6 +459,7 @@ impl<'a> AskContext<'a> {
             authenticated_peer_id,
             sink: AskContextSink::DeferredWriter(writer),
             used: Arc::new(AtomicBool::new(false)),
+            reply_guard: OnceLock::new(),
             reply_observer: None,
         }
     }
@@ -364,39 +487,28 @@ impl<'a> AskContext<'a> {
     }
 
     pub fn responder(&self) -> AskResponder {
-        match &self.sink {
+        let sink = match &self.sink {
             AskContextSink::StreamHandle(stream_handle) => {
-                if let Some(observer) = &self.reply_observer {
-                    AskResponder::from_stream_handle_with_observer(
-                        self.correlation_id,
-                        (*stream_handle).clone(),
-                        Arc::clone(&self.used),
-                        Some(Arc::clone(observer)),
-                    )
-                } else {
-                    AskResponder::from_stream_handle(
-                        self.correlation_id,
-                        (*stream_handle).clone(),
-                        Arc::clone(&self.used),
-                    )
-                }
+                AskResponseSink::StreamHandle((*stream_handle).clone())
             }
             AskContextSink::DeferredWriter(writer) => {
-                if let Some(observer) = &self.reply_observer {
-                    AskResponder::from_writer_with_observer(
-                        self.correlation_id,
-                        (*writer).clone(),
-                        Arc::clone(&self.used),
-                        Some(Arc::clone(observer)),
-                    )
-                } else {
-                    AskResponder::from_writer(
-                        self.correlation_id,
-                        (*writer).clone(),
-                        Arc::clone(&self.used),
-                    )
-                }
+                AskResponseSink::DeferredWriter((*writer).clone())
             }
+        };
+        let reply_guard = Arc::clone(self.reply_guard.get_or_init(|| {
+            Arc::new(AskReplyGuard {
+                correlation_id: self.correlation_id,
+                sink: sink.clone(),
+                used: Arc::clone(&self.used),
+            })
+        }));
+        AskResponder {
+            correlation_id: self.correlation_id,
+            sink,
+            used: Arc::clone(&self.used),
+            _reply_guard: reply_guard,
+            reply_observer: self.reply_observer.clone(),
+            observer_notified: false,
         }
     }
 }
@@ -409,6 +521,7 @@ pub struct AskResponder {
     /// Clones share the same `Arc`, so only the first reply across all clones
     /// and sibling responders for this correlation reaches the wire.
     used: Arc<AtomicBool>,
+    _reply_guard: Arc<AskReplyGuard>,
     reply_observer: Option<Arc<dyn AskReplyObserver>>,
     /// Kept with the claimed responder when an immediate enqueue is transferred
     /// into a lease, preventing fallback retry from notifying twice.
@@ -423,13 +536,18 @@ pub struct AskResponder {
 /// guard and a subsequent enqueue attempt was rejected — never when the
 /// claim was already taken by a sibling responder (see [`TryReplyError`]).
 pub struct ImmediateReplyFallback {
-    pub(crate) responder: AskResponder,
+    pub(crate) responder: Option<AskResponder>,
     error: GossipError,
+    resolved: bool,
 }
 
 impl ImmediateReplyFallback {
     pub(crate) fn from_claimed_responder(responder: AskResponder, error: GossipError) -> Self {
-        Self { responder, error }
+        Self {
+            responder: Some(responder),
+            error,
+            resolved: false,
+        }
     }
 
     /// The immediate-enqueue error that selected this fallback path.
@@ -437,39 +555,122 @@ impl ImmediateReplyFallback {
         &self.error
     }
 
+    /// Emit a best-effort nonblocking `AskNack` using this fallback's already-claimed
+    /// single-use ownership.
+    pub(crate) fn try_nack(mut self, reason: framing::AskNackReason) -> Result<()> {
+        self.resolved = true;
+        let responder = self
+            .responder
+            .take()
+            .expect("ImmediateReplyFallback responder must be present");
+        responder
+            .sink
+            .try_send_ask_nack(responder.correlation_id, reason)
+    }
+
     /// Retry through the ordinary nonblocking response queue while retaining
     /// exclusive ownership of the ask correlation.
-    pub fn try_reply_bytes(self, response: Bytes) -> Result<()> {
-        self.responder
+    pub fn try_reply_bytes(mut self, response: Bytes) -> Result<()> {
+        let responder = self
+            .responder
+            .as_mut()
+            .expect("ImmediateReplyFallback responder must be present");
+        let observed = if responder.reply_observer.is_some() && !responder.observer_notified {
+            Some(response.clone())
+        } else {
+            None
+        };
+        let result = responder
             .sink
-            .try_send_response_bytes(self.responder.correlation_id, response)
+            .try_send_response_bytes(responder.correlation_id, response);
+        if result.is_ok() {
+            self.resolved = true;
+            if let Some(observed) = observed {
+                responder.notify_observer(&observed);
+            }
+        }
+        result
     }
 
     /// Retry through the reserved immediate queue while retaining exclusive
     /// ownership of the ask correlation.
-    pub fn try_reply_bytes_immediate(self, response: Bytes) -> Result<()> {
-        self.responder
+    pub fn try_reply_bytes_immediate(mut self, response: Bytes) -> Result<()> {
+        let responder = self
+            .responder
+            .as_mut()
+            .expect("ImmediateReplyFallback responder must be present");
+        let observed = if responder.reply_observer.is_some() && !responder.observer_notified {
+            Some(response.clone())
+        } else {
+            None
+        };
+        let result = responder
             .sink
-            .try_send_response_bytes_immediate(self.responder.correlation_id, response)
+            .try_send_response_bytes_immediate(responder.correlation_id, response);
+        if result.is_ok() {
+            self.resolved = true;
+            if let Some(observed) = observed {
+                responder.notify_observer(&observed);
+            }
+        }
+        result
     }
 
     /// Fall back to the asynchronous response path while retaining exclusive
     /// ownership of the ask correlation.
-    pub async fn reply_bytes(self, response: Bytes) -> Result<()> {
-        self.responder
+    pub async fn reply_bytes(mut self, response: Bytes) -> Result<()> {
+        let responder = self
+            .responder
+            .as_mut()
+            .expect("ImmediateReplyFallback responder must be present");
+        let observed = if responder.reply_observer.is_some()
+            && !responder.observer_notified
+            && response.len() <= crate::MAX_STREAM_SIZE
+        {
+            Some(response.clone())
+        } else {
+            None
+        };
+        let result = responder
             .sink
-            .send_response_bytes(self.responder.correlation_id, response)
-            .await
+            .send_response_bytes(responder.correlation_id, response)
+            .await;
+        if result.is_ok() {
+            self.resolved = true;
+            if let Some(observed) = observed {
+                responder.notify_observer(&observed);
+            }
+        }
+        result
     }
 
     /// Transfer this already-claimed fallback into a bounded transport lease.
     /// The transfer path deliberately does not call `claim_reply` again.
     pub fn try_into_reply_lease(
-        self,
+        mut self,
         budget: &crate::ReplyDeliveryBudget,
         max_reply_bytes: usize,
     ) -> std::result::Result<crate::ReplyLease, crate::ReplyLeaseAdmissionError> {
-        crate::reply_lease::reserve_for_responder(self.responder, budget, max_reply_bytes, true)
+        self.resolved = true;
+        let responder = self
+            .responder
+            .take()
+            .expect("ImmediateReplyFallback responder must be present");
+        crate::reply_lease::reserve_for_responder(responder, budget, max_reply_bytes, true)
+    }
+}
+
+impl Drop for ImmediateReplyFallback {
+    fn drop(&mut self) {
+        if !self.resolved
+            && let Some(responder) = self.responder.take()
+            && responder.correlation_id != 0
+        {
+            let _ = responder.sink.try_send_ask_nack(
+                responder.correlation_id,
+                framing::AskNackReason::Backpressure,
+            );
+        }
     }
 }
 
@@ -523,6 +724,7 @@ impl AskResponder {
         }
     }
 
+    #[cfg(any(test, feature = "test-helpers"))]
     pub(crate) fn from_stream_handle(
         correlation_id: u32,
         stream_handle: Arc<LockFreeStreamHandle>,
@@ -540,21 +742,31 @@ impl AskResponder {
         Self::from_stream_handle(correlation_id, stream_handle, used)
     }
 
+    #[cfg(any(test, feature = "test-helpers"))]
     fn from_stream_handle_with_observer(
         correlation_id: u32,
         stream_handle: Arc<LockFreeStreamHandle>,
         used: Arc<AtomicBool>,
         reply_observer: Option<Arc<dyn AskReplyObserver>>,
     ) -> Self {
+        let sink = AskResponseSink::StreamHandle(stream_handle);
+        let reply_guard = Arc::new(AskReplyGuard {
+            correlation_id,
+            sink: sink.clone(),
+            used: Arc::clone(&used),
+        });
         Self {
             correlation_id,
-            sink: AskResponseSink::StreamHandle(stream_handle),
+            sink,
             used,
+            _reply_guard: reply_guard,
             reply_observer,
             observer_notified: false,
         }
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn from_writer(
         correlation_id: u32,
         writer: Arc<ResponseWriter>,
@@ -563,16 +775,24 @@ impl AskResponder {
         Self::from_writer_with_observer(correlation_id, writer, used, None)
     }
 
+    #[cfg(test)]
     fn from_writer_with_observer(
         correlation_id: u32,
         writer: Arc<ResponseWriter>,
         used: Arc<AtomicBool>,
         reply_observer: Option<Arc<dyn AskReplyObserver>>,
     ) -> Self {
+        let sink = AskResponseSink::DeferredWriter(writer);
+        let reply_guard = Arc::new(AskReplyGuard {
+            correlation_id,
+            sink: sink.clone(),
+            used: Arc::clone(&used),
+        });
         Self {
             correlation_id,
-            sink: AskResponseSink::DeferredWriter(writer),
+            sink,
             used,
+            _reply_guard: reply_guard,
             reply_observer,
             observer_notified: false,
         }
@@ -582,7 +802,19 @@ impl AskResponder {
         self.correlation_id
     }
 
+    /// Emit a best-effort nonblocking `AskNack` if no reply has claimed this ask.
+    pub(crate) fn try_nack(self, reason: framing::AskNackReason) -> Result<()> {
+        claim_reply(&self.used)?;
+        self.sink.try_send_ask_nack(self.correlation_id, reason)
+    }
+
     pub async fn reply(mut self, response: Bytes) -> Result<()> {
+        if response.len() > crate::MAX_STREAM_SIZE {
+            return Err(GossipError::MessageTooLarge {
+                size: response.len(),
+                max: crate::MAX_STREAM_SIZE,
+            });
+        }
         claim_reply(&self.used)?;
         self.notify_observer(&response);
         self.sink
@@ -599,10 +831,16 @@ impl AskResponder {
     /// [`Self::try_reply_bytes_with_fallback`] when the caller needs an
     /// exclusive retry or fallback path.
     pub fn try_reply_bytes(mut self, response: Bytes) -> Result<()> {
+        let prevalidated_header = self
+            .sink
+            .validate_nonblocking_payload(self.correlation_id, response.len())?;
         claim_reply(&self.used)?;
         self.notify_observer(&response);
-        self.sink
-            .try_send_response_bytes(self.correlation_id, response)
+        self.sink.try_send_response_bytes_with_header(
+            self.correlation_id,
+            prevalidated_header,
+            response,
+        )
     }
 
     /// Try the ordinary nonblocking queue, distinguishing a claim already
@@ -616,16 +854,24 @@ impl AskResponder {
         if let Err(error) = claim_reply(&self.used) {
             return Err(TryReplyError::ClaimUnavailable(error));
         }
-        self.notify_observer(&response);
+        let observed = if self.reply_observer.is_some() && !self.observer_notified {
+            Some(response.clone())
+        } else {
+            None
+        };
         match self
             .sink
             .try_send_response_bytes(self.correlation_id, response)
         {
-            Ok(()) => Ok(()),
-            Err(error) => Err(TryReplyError::Enqueue(ImmediateReplyFallback {
-                responder: self,
-                error,
-            })),
+            Ok(()) => {
+                if let Some(observed) = observed {
+                    self.notify_observer(&observed);
+                }
+                Ok(())
+            }
+            Err(error) => Err(TryReplyError::Enqueue(
+                ImmediateReplyFallback::from_claimed_responder(self, error),
+            )),
         }
     }
 
@@ -657,10 +903,16 @@ impl AskResponder {
     /// responders. Use [`Self::try_reply_bytes_immediate_with_fallback`] when
     /// the caller needs an exclusive retry or fallback path.
     pub fn try_reply_bytes_immediate(mut self, response: Bytes) -> Result<()> {
+        let prevalidated_header = self
+            .sink
+            .validate_nonblocking_payload(self.correlation_id, response.len())?;
         claim_reply(&self.used)?;
         self.notify_observer(&response);
-        self.sink
-            .try_send_response_bytes_immediate(self.correlation_id, response)
+        self.sink.try_send_response_bytes_immediate_with_header(
+            self.correlation_id,
+            prevalidated_header,
+            response,
+        )
     }
 
     /// Try the reserved immediate queue, distinguishing a claim already held
@@ -674,16 +926,24 @@ impl AskResponder {
         if let Err(error) = claim_reply(&self.used) {
             return Err(TryReplyError::ClaimUnavailable(error));
         }
-        self.notify_observer(&response);
+        let observed = if self.reply_observer.is_some() && !self.observer_notified {
+            Some(response.clone())
+        } else {
+            None
+        };
         match self
             .sink
             .try_send_response_bytes_immediate(self.correlation_id, response)
         {
-            Ok(()) => Ok(()),
-            Err(error) => Err(TryReplyError::Enqueue(ImmediateReplyFallback {
-                responder: self,
-                error,
-            })),
+            Ok(()) => {
+                if let Some(observed) = observed {
+                    self.notify_observer(&observed);
+                }
+                Ok(())
+            }
+            Err(error) => Err(TryReplyError::Enqueue(
+                ImmediateReplyFallback::from_claimed_responder(self, error),
+            )),
         }
     }
 
@@ -691,20 +951,21 @@ impl AskResponder {
     where
         M: crate::typed::WireEncode,
     {
-        claim_reply(&self.used)?;
         let payload = crate::typed::encode_typed_pooled(value)?;
         let (payload, prefix, payload_len) = crate::typed::typed_payload_parts::<M>(payload);
-        if self.reply_observer.is_some() && payload_len <= crate::MAX_STREAM_SIZE {
+        if payload_len > crate::MAX_STREAM_SIZE {
+            return Err(GossipError::MessageTooLarge {
+                size: payload_len,
+                max: crate::MAX_STREAM_SIZE,
+            });
+        }
+        claim_reply(&self.used)?;
+        if self.reply_observer.is_some() {
             self.notify_observer_parts(
                 prefix.as_ref().map(|prefix| prefix.as_slice()),
                 payload.chunk(),
                 payload_len,
             );
-            let bytes = pooled_payload_into_bytes(prefix, payload);
-            return self
-                .sink
-                .send_response_bytes(self.correlation_id, bytes)
-                .await;
         }
         self.sink
             .send_response_pooled(self.correlation_id, payload, prefix, payload_len)
@@ -825,8 +1086,8 @@ mod tests {
     use std::sync::Mutex;
 
     #[derive(Default)]
-    struct RecordingReplyObserver {
-        payloads: Mutex<Vec<Bytes>>,
+    pub(super) struct RecordingReplyObserver {
+        pub(super) payloads: Mutex<Vec<Bytes>>,
     }
 
     impl AskReplyObserver for RecordingReplyObserver {
@@ -1350,6 +1611,195 @@ mod size_gate_tests {
             kind,
             crate::framing::WireKind::StreamResponseStart,
             "must stream, not attempt (and fail) an inline Response frame"
+        );
+
+        stream_handle.shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
+    }
+
+    /// REMOTE-2 (fail-first): rejecting an oversize payload in `try_reply_bytes`
+    /// must happen BEFORE claiming `used`, so a sibling responder retains the
+    /// capability and the observer is not notified for the rejected payload.
+    #[tokio::test]
+    async fn qa_remote2_oversize_nonblocking_reply_preserves_capability() {
+        let max_message_size = 64;
+        let (stream_handle, task, mut peer) = small_message_stream_handle(9996, max_message_size);
+        let observer = Arc::new(super::tests::RecordingReplyObserver::default());
+        let context =
+            AskContext::from_stream_handle_with_request_id(47, &stream_handle, None, None)
+                .with_reply_observer(Arc::clone(&observer) as Arc<dyn AskReplyObserver>);
+
+        let oversize_len = max_message_size - crate::framing::ASK_RESPONSE_HEADER_LEN + 1;
+        let err = context
+            .responder()
+            .try_reply_bytes(Bytes::from(vec![0u8; oversize_len]))
+            .unwrap_err();
+        assert!(matches!(err, GossipError::MessageTooLarge { .. }));
+        assert!(
+            observer
+                .payloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "observer must not be notified when pre-claim size validation fails"
+        );
+
+        context
+            .responder()
+            .try_reply_bytes(Bytes::from_static(b"ok"))
+            .expect("sibling responder must retain capability after pre-claim validation error");
+
+        let mut frame = [0u8; crate::framing::ASK_RESPONSE_FRAME_HEADER_LEN + 2];
+        peer.read_exact(&mut frame).await.unwrap();
+        assert_eq!(
+            &frame[crate::framing::ASK_RESPONSE_FRAME_HEADER_LEN..],
+            b"ok"
+        );
+        assert_eq!(
+            observer
+                .payloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            [Bytes::from_static(b"ok")]
+        );
+
+        stream_handle.shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
+    }
+
+    /// REMOTE-2 (fail-first): rejecting an oversize typed reply (> MAX_STREAM_SIZE)
+    /// must not consume `used`, allowing a fallback reply to succeed.
+    #[tokio::test]
+    async fn qa_remote2_oversize_reply_typed_preserves_capability() {
+        let (stream_handle, task, mut peer) = small_message_stream_handle(9997, 64);
+        let context =
+            AskContext::from_stream_handle_with_request_id(48, &stream_handle, None, None);
+
+        let huge = BigReply {
+            data: vec![0u8; crate::MAX_STREAM_SIZE + 1],
+        };
+        let err = context.responder().reply_typed(&huge).await.unwrap_err();
+        assert!(matches!(err, GossipError::MessageTooLarge { .. }));
+
+        context
+            .responder()
+            .try_reply_bytes(Bytes::from_static(b"small"))
+            .expect("sibling responder must still be able to reply after oversize reply_typed");
+
+        let mut frame = [0u8; crate::framing::ASK_RESPONSE_FRAME_HEADER_LEN + 5];
+        peer.read_exact(&mut frame).await.unwrap();
+        assert_eq!(
+            &frame[crate::framing::ASK_RESPONSE_FRAME_HEADER_LEN..],
+            b"small"
+        );
+
+        stream_handle.shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
+    }
+
+    /// REMOTE-2 (fail-first): `try_reply_bytes_with_fallback` must not notify the
+    /// reply observer when the nonblocking enqueue fails.
+    #[tokio::test]
+    async fn qa_remote2_with_fallback_does_not_notify_observer_on_failed_enqueue() {
+        let writer = Arc::new(ResponseWriter::new("127.0.0.1:12358".parse().unwrap()));
+        let observer = Arc::new(super::tests::RecordingReplyObserver::default());
+        let context = AskContext::from_writer(49, &writer, None)
+            .with_reply_observer(Arc::clone(&observer) as Arc<dyn AskReplyObserver>);
+
+        let fallback = match context
+            .responder()
+            .try_reply_bytes_with_fallback(Bytes::from_static(b"failed-first"))
+        {
+            Err(TryReplyError::Enqueue(fallback)) => fallback,
+            Ok(()) => panic!("unbound writer must reject enqueue"),
+            Err(TryReplyError::ClaimUnavailable(e)) => panic!("unexpected claim error: {e:?}"),
+        };
+        assert!(
+            observer
+                .payloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "observer must not fire before enqueue succeeds"
+        );
+
+        let (io, _peer) = tokio::io::duplex(4096);
+        let (handle, writer_task, _reader_task) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:12359".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+        writer.bind_stream_handle(Arc::new(handle));
+        fallback
+            .try_reply_bytes(Bytes::from_static(b"delivered-second"))
+            .expect("fallback retry must succeed once stream is bound");
+        assert_eq!(
+            observer
+                .payloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            [Bytes::from_static(b"delivered-second")]
+        );
+
+        writer.stream_handle().unwrap().shutdown();
+        let _ = writer_task.await;
+    }
+
+    /// REMOTE-2 / REMOTE-5 (fail-first): dropping the LAST clone of an unanswered
+    /// `AskResponder` must emit a best-effort nonblocking `AskNack` so a caller
+    /// waiting on a no-timeout ask never hangs forever.
+    #[tokio::test]
+    async fn qa_remote2_dropping_last_unanswered_responder_emits_ask_nack() {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let (stream_handle, task, _) = LockFreeStreamHandle::new(
+            client,
+            "127.0.0.1:9998".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+        let stream_handle = Arc::new(stream_handle);
+        let context =
+            AskContext::from_stream_handle_with_request_id(50, &stream_handle, None, None);
+        let first = context.responder();
+        let second = first.clone();
+        drop(context);
+
+        // Dropping one clone while another clone is still live must NOT emit a NACK.
+        drop(first);
+        let mut frame = [0u8; crate::framing::ASK_RESPONSE_FRAME_HEADER_LEN];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                peer.read_exact(&mut frame)
+            )
+            .await
+            .is_err(),
+            "dropping a non-final responder clone must not send an early NACK"
+        );
+
+        // Dropping the last unanswered clone must emit an AskNack(HandlerError).
+        drop(second);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            peer.read_exact(&mut frame),
+        )
+        .await
+        .expect("last unanswered responder drop must emit a NACK promptly")
+        .expect("peer read must succeed");
+        let ctrl = crate::framing::decode_control(frame[..4].try_into().unwrap()).unwrap();
+        assert_eq!(ctrl.kind, crate::framing::WireKind::Response);
+        assert_eq!(u32::from_be_bytes(frame[4..8].try_into().unwrap()), 50);
+        assert_eq!(
+            crate::framing::ask_nack_reason(&frame[4..]),
+            Some(crate::framing::AskNackReason::HandlerError),
+            "unanswered responder drop must emit AskNackReason::HandlerError"
         );
 
         stream_handle.shutdown();

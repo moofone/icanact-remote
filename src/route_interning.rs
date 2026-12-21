@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// A peer cannot grow route state beyond this per-connection limit.
 pub(crate) const MAX_ROUTES_PER_CONNECTION: usize = 65_536;
@@ -24,9 +24,15 @@ pub(crate) struct RouteTable {
     maps: RwLock<RouteMaps>,
 }
 
+#[derive(Debug)]
+struct RouteEntry {
+    slot: u32,
+    committed: AtomicBool,
+}
+
 #[derive(Debug, Default)]
 struct RouteMaps {
-    by_key: HashMap<RouteKey, u32>,
+    by_key: HashMap<RouteKey, RouteEntry>,
     by_slot: HashMap<u32, RouteKey>,
 }
 
@@ -67,21 +73,55 @@ impl RouteTable {
         }
     }
 
+    /// Returns the bound slot for `key` if and only if its `RouteBind` frame
+    /// has already been committed (via [`UnboundRouteGuard::disarm`] or
+    /// receiver-side [`Self::bind`]), allowing callers to query committed
+    /// routes without acquiring `route_bind_gate`.
+    #[allow(dead_code)]
+    pub(crate) fn committed_slot_for(&self, key: RouteKey) -> Option<u32> {
+        let maps = self.maps.read().ok()?;
+        let entry = maps.by_key.get(&key)?;
+        if entry.committed.load(Ordering::Acquire) {
+            Some(entry.slot)
+        } else {
+            None
+        }
+    }
+
+    /// Marks an outbound route allocation as committed once its `RouteBind`
+    /// frame has been enqueued. Uses only a shared read lock on `maps`.
+    fn commit(&self, slot: u32, key: RouteKey) {
+        let Ok(maps) = self.maps.read() else {
+            return;
+        };
+        if let Some(entry) = maps.by_key.get(&key)
+            && entry.slot == slot
+        {
+            entry.committed.store(true, Ordering::Release);
+        }
+    }
+
     /// Allocates once per route for this connection. Zero is never a route.
     pub(crate) fn slot_for(&self, key: RouteKey) -> Option<(u32, bool)> {
-        if let Some(slot) = self.maps.read().ok()?.by_key.get(&key).copied() {
-            return Some((slot, false));
+        if let Some(entry) = self.maps.read().ok()?.by_key.get(&key) {
+            return Some((entry.slot, false));
         }
         let mut maps = self.maps.write().ok()?;
-        if let Some(slot) = maps.by_key.get(&key).copied() {
-            return Some((slot, false));
+        if let Some(entry) = maps.by_key.get(&key) {
+            return Some((entry.slot, false));
         }
         if maps.by_key.len() >= self.max_routes {
             return None;
         }
         let slot = self.allocate_slot()?;
         maps.by_slot.insert(slot, key);
-        maps.by_key.insert(key, slot);
+        maps.by_key.insert(
+            key,
+            RouteEntry {
+                slot,
+                committed: AtomicBool::new(false),
+            },
+        );
         Some((slot, true))
     }
 
@@ -96,7 +136,12 @@ impl RouteTable {
         };
         match maps.by_slot.get(&slot) {
             Some(existing) if *existing != key => false,
-            Some(_) => true,
+            Some(_) => {
+                if let Some(entry) = maps.by_key.get(&key) {
+                    entry.committed.store(true, Ordering::Release);
+                }
+                true
+            }
             None => {
                 if maps.by_key.len() >= self.max_routes {
                     return false;
@@ -104,12 +149,18 @@ impl RouteTable {
                 if maps
                     .by_key
                     .get(&key)
-                    .is_some_and(|existing| *existing != slot)
+                    .is_some_and(|existing| existing.slot != slot)
                 {
                     return false;
                 }
                 maps.by_slot.insert(slot, key);
-                maps.by_key.insert(key, slot);
+                maps.by_key.insert(
+                    key,
+                    RouteEntry {
+                        slot,
+                        committed: AtomicBool::new(true),
+                    },
+                );
                 true
             }
         }
@@ -126,7 +177,12 @@ impl RouteTable {
         let Ok(mut maps) = self.maps.write() else {
             return;
         };
-        if maps.by_slot.get(&slot) == Some(&key) && maps.by_key.get(&key) == Some(&slot) {
+        if maps.by_slot.get(&slot) == Some(&key)
+            && maps
+                .by_key
+                .get(&key)
+                .is_some_and(|entry| entry.slot == slot)
+        {
             maps.by_slot.remove(&slot);
             maps.by_key.remove(&key);
         }
@@ -161,11 +217,14 @@ impl<'a> UnboundRouteGuard<'a> {
         }
     }
 
-    /// Cancel the rollback. Call only once the `RouteBind` frame is
-    /// successfully enqueued — the writer task owns retry/teardown from there,
-    /// so the route must stay bound.
+    /// Cancel the rollback and publish the route as committed. Call only once
+    /// the `RouteBind` frame is successfully enqueued — the writer task owns
+    /// retry/teardown from there, so the route must stay bound.
     pub(crate) fn disarm(&mut self) {
-        self.armed = false;
+        if self.armed {
+            self.table.commit(self.slot, self.key);
+            self.armed = false;
+        }
     }
 }
 
@@ -333,5 +392,41 @@ mod tests {
             Some(key),
             "disarmed guard must leave the binding intact"
         );
+    }
+
+    #[test]
+    fn qa_remote4_committed_slot_for_tracks_bind_commit_and_rollback() {
+        let table = RouteTable::new();
+        let key = RouteKey {
+            actor_id: 42,
+            type_hash: 99,
+        };
+        assert_eq!(table.committed_slot_for(key), None);
+
+        // Uncommitted allocation must NOT appear in `committed_slot_for`.
+        let (slot1, fresh1) = table.slot_for(key).unwrap();
+        assert!(fresh1);
+        assert_eq!(table.committed_slot_for(key), None);
+        {
+            let guard = UnboundRouteGuard::new(&table, slot1, key);
+            assert_eq!(table.committed_slot_for(key), None);
+            drop(guard); // armed rollback
+        }
+        assert_eq!(table.committed_slot_for(key), None);
+
+        // Once disarmed (committed), `committed_slot_for` immediately returns the slot.
+        let (slot2, fresh2) = table.slot_for(key).unwrap();
+        assert!(fresh2);
+        assert_eq!(table.committed_slot_for(key), None);
+        {
+            let mut guard = UnboundRouteGuard::new(&table, slot2, key);
+            guard.disarm();
+        }
+        assert_eq!(table.committed_slot_for(key), Some(slot2));
+
+        // Receiver-side `bind` is immediately committed.
+        let rx_table = RouteTable::new();
+        assert!(rx_table.bind(7, key));
+        assert_eq!(rx_table.committed_slot_for(key), Some(7));
     }
 }
