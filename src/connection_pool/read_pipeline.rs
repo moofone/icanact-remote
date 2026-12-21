@@ -905,6 +905,91 @@ pub(crate) fn eof_in_length_prefix(prefix_bytes_read: usize) -> GossipError {
     }
 }
 
+/// Initial receive buffer cap for large non-stream frames (`C-06c`).
+/// Frames up to 64 KiB allocate their exact pooled buffer immediately;
+/// larger frames start at 64 KiB and grow incrementally as socket bytes
+/// actually arrive, defeating 4-byte-header allocation amplification.
+const INCREMENTAL_READ_INITIAL_CAP: usize = 64 * 1024;
+
+struct IncrementalAlignedBuffer {
+    buffer: crate::aligned::AlignedBuffer,
+    pool: Arc<crate::AlignedBytesPool>,
+}
+
+impl Drop for IncrementalAlignedBuffer {
+    fn drop(&mut self) {
+        if self.buffer.capacity() > 0 {
+            let buffer = std::mem::take(&mut self.buffer);
+            self.pool.return_buffer(buffer);
+        }
+    }
+}
+
+enum ReadBodyBuffer {
+    Direct(crate::PooledAlignedBuffer),
+    Incremental(IncrementalAlignedBuffer),
+}
+
+impl ReadBodyBuffer {
+    fn new(total_len: usize, pool: Arc<crate::AlignedBytesPool>) -> Self {
+        if total_len <= INCREMENTAL_READ_INITIAL_CAP {
+            Self::Direct(crate::PooledAlignedBuffer::with_len(total_len, pool))
+        } else {
+            let initial_len = INCREMENTAL_READ_INITIAL_CAP.min(total_len);
+            let mut buffer = pool.get_buffer(initial_len);
+            if buffer.len() != initial_len {
+                buffer.resize(initial_len, 0);
+            }
+            Self::Incremental(IncrementalAlignedBuffer { buffer, pool })
+        }
+    }
+
+    fn ensure_len_for_read(&mut self, offset: usize, total_len: usize) {
+        if let Self::Incremental(inc) = self
+            && offset >= inc.buffer.len()
+            && inc.buffer.len() < total_len
+        {
+            let doubled = inc
+                .buffer
+                .len()
+                .saturating_mul(2)
+                .max(INCREMENTAL_READ_INITIAL_CAP);
+            let next_len = doubled
+                .min(total_len)
+                .max(offset.saturating_add(1).min(total_len));
+            inc.buffer.resize(next_len, 0);
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Direct(buf) => buf.as_mut_slice(),
+            Self::Incremental(inc) => inc.buffer.as_mut_slice(),
+        }
+    }
+
+    fn into_pooled(self) -> crate::PooledAlignedBuffer {
+        match self {
+            Self::Direct(buf) => buf,
+            Self::Incremental(inc) => {
+                let pooled =
+                    crate::PooledAlignedBuffer::from_slice(inc.buffer.as_ref(), inc.pool.clone());
+                drop(inc);
+                pooled
+            }
+        }
+    }
+}
+
+impl AsRef<[u8]> for ReadBodyBuffer {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Direct(buf) => buf.as_ref(),
+            Self::Incremental(inc) => inc.buffer.as_ref(),
+        }
+    }
+}
+
 enum ReadState {
     ReadLen {
         buf: [u8; crate::framing::LENGTH_PREFIX_LEN],
@@ -912,7 +997,7 @@ enum ReadState {
     },
     ReadBody {
         msg_len: usize,
-        buffer: crate::PooledAlignedBuffer,
+        buffer: ReadBodyBuffer,
         read: usize,
     },
     /// V5 stream metadata is read into a small fixed stack buffer before a
@@ -1186,17 +1271,18 @@ where
     }
 }
 
-async fn read_message_step_poll<S>(
+fn poll_read_message_step<S>(
     stream: &mut S,
     state: &mut ReadState,
     ctx: &ReadContext,
     streaming_state: &mut crate::protocol::StreamingState,
     block_on_pending: bool,
-) -> Result<ReadPollResult>
+    cx: &mut Context<'_>,
+) -> Poll<Result<ReadPollResult>>
 where
     S: AsyncRead + Unpin,
 {
-    futures::future::poll_fn(|cx| match state {
+    match state {
         ReadState::ReadLen { buf, read } => {
             let target = &mut buf[*read..];
             if target.is_empty() {
@@ -1267,8 +1353,7 @@ where
                         }));
                     }
                     let total_len = msg_len + crate::framing::LENGTH_PREFIX_LEN;
-                    let mut buffer =
-                        crate::PooledAlignedBuffer::with_len(total_len, ctx.aligned_pool.clone());
+                    let mut buffer = ReadBodyBuffer::new(total_len, ctx.aligned_pool.clone());
                     buffer.as_mut_slice()[..crate::framing::LENGTH_PREFIX_LEN].copy_from_slice(buf);
 
                     if msg_len == 0 {
@@ -1276,7 +1361,7 @@ where
                         // word, so there is no body to read.
                         *state = ReadState::new();
                         let result = crate::handle::parse_message_from_pooled_buffer_with_routes(
-                            buffer,
+                            buffer.into_pooled(),
                             0,
                             Some(&ctx.inbound_routes),
                         )?;
@@ -1306,7 +1391,9 @@ where
         } => {
             let offset = crate::framing::LENGTH_PREFIX_LEN + *read;
             let end = crate::framing::LENGTH_PREFIX_LEN + *msg_len;
-            let target = &mut buffer.as_mut_slice()[offset..end];
+            buffer.ensure_len_for_read(offset, end);
+            let cur_end = end.min(buffer.as_ref().len());
+            let target = &mut buffer.as_mut_slice()[offset..cur_end];
             if target.is_empty() {
                 return Poll::Ready(Ok(ReadPollResult {
                     result: None,
@@ -1345,7 +1432,7 @@ where
                     };
 
                     let result = crate::handle::parse_message_from_pooled_buffer_with_routes(
-                        buffer,
+                        buffer.into_pooled(),
                         msg_len,
                         Some(&ctx.inbound_routes),
                     )?;
@@ -1480,6 +1567,21 @@ where
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             }
         }
+    }
+}
+
+async fn read_message_step_poll<S>(
+    stream: &mut S,
+    state: &mut ReadState,
+    ctx: &ReadContext,
+    streaming_state: &mut crate::protocol::StreamingState,
+    block_on_pending: bool,
+) -> Result<ReadPollResult>
+where
+    S: AsyncRead + Unpin,
+{
+    futures::future::poll_fn(|cx| {
+        poll_read_message_step(stream, state, ctx, streaming_state, block_on_pending, cx)
     })
     .await
 }
@@ -1717,7 +1819,7 @@ fn ask_context_from_context(
         crate::AskContext::from_writer_with_request_id(
             correlation_id,
             writer,
-            ctx.peer_id.as_ref(),
+            ctx.authenticated_peer_id.as_deref(),
             request_id,
         )
     })
@@ -2004,13 +2106,14 @@ fn queue_streaming_response_bytes(
         )));
     }
     let chunk_size = std::cmp::min(STREAM_CHUNK_SIZE, max_chunk);
-    let (payload, retained_bytes) = normalize_streaming_payload(payload);
-    if !streaming_responses.can_admit_response(2, retained_bytes) {
+    if !streaming_responses.can_admit_response(2, payload.len()) {
         return Err(GossipError::Network(std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
             "immediate streaming response queue deferred slot is full",
         )));
     }
+    let (payload, retained_bytes) = normalize_streaming_payload(payload);
+    debug_assert_eq!(retained_bytes, payload.len());
 
     let stream_id = allocate_direct_response_stream_id()?;
     let response = BytesStreamingResponse::new(
@@ -2464,7 +2567,7 @@ where
                     actor_id,
                     type_hash,
                     payload,
-                    crate::TellContext::new(ctx.peer_id.as_ref()),
+                    crate::TellContext::new(ctx.authenticated_peer_id.as_deref()),
                 );
                 if let (Some(perf), Some(start)) = (perf, handle_start) {
                     perf.actor_handle_calls.fetch_add(1, Ordering::Relaxed);
@@ -2917,5 +3020,237 @@ mod write_actor_response_direct_size_gate_tests {
             written.len(),
             crate::framing::ASK_RESPONSE_FRAME_HEADER_LEN + 24
         );
+    }
+
+    /// REMOTE-3: `ask_context_from_context` and `handle_fast_actor_sync_io`
+    /// must expose ONLY `ctx.authenticated_peer_id`, never the unauthenticated
+    /// address-cache hint `ctx.peer_id`.
+    #[tokio::test]
+    async fn qa_r3_ask_context_and_fast_tell_use_authenticated_peer_id_not_peer_id() {
+        use super::*;
+        struct CaptureTell(std::sync::Mutex<Vec<Option<crate::PeerId>>>);
+        impl crate::registry::ActorTellHandlerSyncContext for CaptureTell {
+            fn handle_actor_tell_sync_context(
+                &self,
+                _actor_id: u64,
+                _type_hash: u32,
+                _payload: crate::AlignedBytes,
+                context: crate::TellContext<'_>,
+            ) -> crate::Result<()> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(context.authenticated_peer_id().cloned());
+                Ok(())
+            }
+        }
+
+        let spoofed_hint = crate::KeyPair::new_for_testing("spoofed-addr-cache").peer_id();
+        let cert_proven = crate::KeyPair::new_for_testing("cert-proven-session").peer_id();
+        let captured = Arc::new(CaptureTell(std::sync::Mutex::new(Vec::new())));
+        let tell_cell = Arc::new(crate::registry::ActorTellHandlerSyncContextCell::new(
+            captured.clone(),
+        ));
+
+        let (io, _peer) = tokio::io::duplex(256);
+        let (handle, task, _) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:49321".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+        let response_writer = Arc::new(crate::ask_responder::ResponseWriter::new(
+            "127.0.0.1:49321".parse().unwrap(),
+        ));
+
+        // Case 1: peer_id set (unauthenticated hint), authenticated_peer_id = None.
+        let ctx_unauth = ReadContext {
+            registry_weak: std::sync::Weak::new(),
+            peer_addr: "127.0.0.1:49321".parse().unwrap(),
+            session_source: "127.0.0.1:49321".parse().unwrap(),
+            peer_id: Some(spoofed_hint.clone()),
+            authenticated_peer_id: None,
+            max_message_size: 4096,
+            expected_schema_hash: None,
+            aligned_pool: Arc::new(crate::AlignedBytesPool::default()),
+            inbound_routes: Arc::new(crate::route_interning::RouteTable::new()),
+            response_correlation: None,
+            response_writer: Some(response_writer.clone()),
+            tell_handler_sync: None,
+            tell_handler_sync_context: Some(tell_cell.clone()),
+            ask_immediate_handler_sync: None,
+            ask_handler_sync: None,
+            sync_actor_handler: None,
+            streaming_state_handoff: None,
+        };
+        let ask_ctx_unauth = ask_context_from_context(&ctx_unauth, 1, None).expect("ask context");
+        assert_eq!(
+            ask_ctx_unauth.authenticated_peer_id(),
+            None,
+            "AskContext must be None when authenticated_peer_id is None even if peer_id is set"
+        );
+
+        let (mut sink, _reader) = tokio::io::duplex(256);
+        let bytes_counter = Arc::new(AtomicUsize::new(0));
+        let mut bytes_since_flush = 0;
+        let mut response_batch = ResponseBatch::new(8);
+        let mut local_streaming_queue = LocalStreamingQueue::new();
+        let mut wrote = false;
+        let tell_msg = crate::handle::MessageReadResult::Actor {
+            msg_type: crate::MessageType::ActorTell as u8,
+            correlation_id: 0,
+            actor_id: 1,
+            type_hash: 2,
+            request_id: None,
+            schema_hash: None,
+            payload: crate::AlignedBytes::from_pooled_slice(b"hi", ctx_unauth.aligned_pool.clone()),
+        };
+        let leftover = try_handle_fast_io(
+            tell_msg,
+            &ctx_unauth,
+            &mut sink,
+            &bytes_counter,
+            &mut bytes_since_flush,
+            &mut response_batch,
+            &mut local_streaming_queue,
+            &mut wrote,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(leftover.is_none());
+
+        // Case 2: peer_id != authenticated_peer_id -> must use authenticated_peer_id.
+        let mut ctx_auth = ctx_unauth.clone();
+        ctx_auth.authenticated_peer_id = Some(Arc::new(cert_proven.clone()));
+        let ask_ctx_auth = ask_context_from_context(&ctx_auth, 2, None).expect("ask context");
+        assert_eq!(
+            ask_ctx_auth.authenticated_peer_id(),
+            Some(&cert_proven),
+            "AskContext must expose certificate-proven authenticated_peer_id"
+        );
+        let tell_msg2 = crate::handle::MessageReadResult::Actor {
+            msg_type: crate::MessageType::ActorTell as u8,
+            correlation_id: 0,
+            actor_id: 1,
+            type_hash: 2,
+            request_id: None,
+            schema_hash: None,
+            payload: crate::AlignedBytes::from_pooled_slice(b"hi2", ctx_auth.aligned_pool.clone()),
+        };
+        let leftover2 = try_handle_fast_io(
+            tell_msg2,
+            &ctx_auth,
+            &mut sink,
+            &bytes_counter,
+            &mut bytes_since_flush,
+            &mut response_batch,
+            &mut local_streaming_queue,
+            &mut wrote,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(leftover2.is_none());
+
+        let seen = captured.0.lock().unwrap().clone();
+        assert_eq!(seen, vec![None, Some(cert_proven)]);
+
+        handle.shutdown();
+        task.abort();
+    }
+
+    /// C-06c: reading a large non-stream frame header (> 64 KiB) must cap
+    /// initial receive allocation at 64 KiB until bytes arrive, then grow
+    /// cleanly and deliver an aligned payload.
+    #[tokio::test]
+    async fn qa_r3_incremental_frame_body_allocation_caps_initial_buffer_and_preserves_alignment() {
+        use super::*;
+        use tokio::io::AsyncWriteExt;
+        let payload_len = 256 * 1024; // 256 KiB (> 64 KiB)
+        let header = crate::framing::try_write_actor_tell_header(7, 9, payload_len).unwrap();
+        let (mut writer, mut reader) = tokio::io::duplex(512 * 1024);
+        // Write ONLY the 4-byte control word first (simulating header-only stall).
+        writer
+            .write_all(&header[..crate::framing::LENGTH_PREFIX_LEN])
+            .await
+            .unwrap();
+
+        let ctx = ReadContext {
+            authenticated_peer_id: None,
+            streaming_state_handoff: None,
+            registry_weak: std::sync::Weak::new(),
+            peer_addr: "127.0.0.1:49322".parse().unwrap(),
+            session_source: "127.0.0.1:49322".parse().unwrap(),
+            peer_id: None,
+            max_message_size: 1024 * 1024,
+            expected_schema_hash: None,
+            aligned_pool: Arc::new(crate::AlignedBytesPool::default()),
+            inbound_routes: Arc::new(crate::route_interning::RouteTable::new()),
+            response_correlation: None,
+            response_writer: None,
+            tell_handler_sync: None,
+            tell_handler_sync_context: None,
+            ask_immediate_handler_sync: None,
+            ask_handler_sync: None,
+            sync_actor_handler: None,
+        };
+        let mut state = ReadState::new();
+        let mut streams = crate::protocol::StreamingState::new();
+
+        let step = read_message_step(&mut reader, &mut state, &ctx, &mut streams)
+            .await
+            .unwrap();
+        assert!(step.is_none());
+        match &state {
+            ReadState::ReadBody { buffer, .. } => {
+                assert!(
+                    buffer.as_ref().len() <= 64 * 1024,
+                    "initial ReadBody buffer ({}) must be capped at 64 KiB before body arrives",
+                    buffer.as_ref().len()
+                );
+            }
+            _ => panic!("expected ReadBody state after reading control word"),
+        }
+
+        // Now write the remaining header bytes + payload in chunks and finish reading.
+        let body_payload = vec![0x5Au8; payload_len];
+        writer
+            .write_all(&header[crate::framing::LENGTH_PREFIX_LEN..])
+            .await
+            .unwrap();
+        writer.write_all(&body_payload).await.unwrap();
+
+        let mut delivered = None;
+        for _ in 0..64 {
+            if let Some(msg) = read_message_step(&mut reader, &mut state, &ctx, &mut streams)
+                .await
+                .unwrap()
+            {
+                delivered = Some(msg);
+                break;
+            }
+        }
+        match delivered.expect("large frame must complete once body arrives") {
+            crate::handle::MessageReadResult::Actor {
+                actor_id,
+                type_hash,
+                payload,
+                ..
+            } => {
+                assert_eq!(actor_id, 7);
+                assert_eq!(type_hash, 9);
+                assert_eq!(payload.len(), payload_len);
+                assert_eq!(
+                    (payload.as_ref().as_ptr() as usize) % crate::PAYLOAD_ALIGNMENT,
+                    0,
+                    "completed frame payload must remain 16-byte aligned"
+                );
+                assert!(payload.as_ref().iter().all(|&b| b == 0x5A));
+            }
+            other => panic!("expected Actor tell, got {other:?}"),
+        }
     }
 }

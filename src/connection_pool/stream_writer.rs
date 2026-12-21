@@ -609,8 +609,9 @@ enum AutoFlushOutcome {
     /// tracking here -- doing so would forget that data is still
     /// unflushed, and nothing would ever retry it.
     StillPending,
-    /// Timed out and wedged long enough to give up; the error has already
-    /// been logged. The caller must tear the connection down.
+    /// Timed out and wedged long enough to give up, or the transport returned
+    /// a fatal I/O error; the error has already been logged. The caller must
+    /// tear the connection down.
     TearDown,
 }
 
@@ -638,9 +639,9 @@ enum AutoFlushOutcome {
 /// "how long has flushing this transport been stuck", regardless of which
 /// call site is nominally driving the retry from turn to turn.
 ///
-/// A genuine flush *error* (as opposed to a timeout) is intentionally
-/// swallowed here, matching every call site's prior `let _ = stream.flush()
-/// .await` -- unchanged behavior, not a new decision this fix makes.
+/// A flush I/O error is fatal (`AutoFlushOutcome::TearDown`): resetting the
+/// wedge clock or marking bytes flushed after a broken socket would mask a
+/// dead transport.
 async fn bounded_stream_flush<S>(
     stream: &mut S,
     stream_write_wedged_since: &mut Option<Instant>,
@@ -650,7 +651,7 @@ where
     S: AsyncWrite + Unpin,
 {
     match tokio::time::timeout(STREAM_WRITE_SLICE_TIMEOUT, stream.flush()).await {
-        Ok(_) => {
+        Ok(Ok(())) => {
             record_slice_attempt(
                 true,
                 true,
@@ -659,6 +660,13 @@ where
                 stream_flush_wedged_since,
             );
             AutoFlushOutcome::Completed
+        }
+        Ok(Err(error)) => {
+            error!(
+                %error,
+                "automatic stream flush failed with I/O error; tearing down connection"
+            );
+            AutoFlushOutcome::TearDown
         }
         Err(_elapsed) => match record_slice_attempt(
             true,
@@ -920,88 +928,28 @@ where
     }
 }
 
-async fn write_pending_ordinary_bounded<S>(
-    stream: &mut S,
-    pending: &mut PendingOrdinaryWrite,
-    stream_write_wedged_since: &mut Option<Instant>,
-    stream_flush_wedged_since: &mut Option<Instant>,
-) -> OrdinaryWriteProgress
-where
-    S: AsyncWrite + Unpin,
-{
-    match pending {
-        PendingOrdinaryWrite::HeaderInline {
-            header,
-            header_len,
-            payload,
-            header_off,
-            payload_off,
-        } => {
-            write_header_payload_once(
-                stream,
-                &header[..*header_len],
-                header_off,
-                payload.as_ref(),
-                payload_off,
-                stream_write_wedged_since,
-                stream_flush_wedged_since,
-            )
-            .await
+const CHUNK_WRITE_MAX_IOV: usize = 64;
+
+fn fill_chunk_io_slices<'a>(
+    chunks: &'a [bytes::Bytes],
+    start_index: usize,
+    start_offset: usize,
+    storage: &mut [std::io::IoSlice<'a>; CHUNK_WRITE_MAX_IOV],
+) -> usize {
+    let mut count = 0usize;
+    let mut idx = start_index;
+    let mut off = start_offset;
+    while idx < chunks.len() && count < CHUNK_WRITE_MAX_IOV {
+        let slice = &chunks[idx][off..];
+        off = 0;
+        idx += 1;
+        if slice.is_empty() {
+            continue;
         }
-        PendingOrdinaryWrite::HeaderInlineAligned {
-            header,
-            header_len,
-            payload,
-            header_off,
-            payload_off,
-        } => {
-            write_header_payload_once(
-                stream,
-                &header[..*header_len],
-                header_off,
-                payload.as_ref(),
-                payload_off,
-                stream_write_wedged_since,
-                stream_flush_wedged_since,
-            )
-            .await
-        }
-        PendingOrdinaryWrite::Chunks { chunks, offset } => {
-            write_chunks_once(
-                stream,
-                chunks,
-                offset,
-                stream_write_wedged_since,
-                stream_flush_wedged_since,
-            )
-            .await
-        }
-        PendingOrdinaryWrite::Buf { buf } => {
-            write_generic_buf_once(
-                stream,
-                buf,
-                stream_write_wedged_since,
-                stream_flush_wedged_since,
-            )
-            .await
-        }
-        PendingOrdinaryWrite::AskNack { header, offset } => {
-            let mut header_off = *offset;
-            let mut payload_off = 0usize;
-            let progress = write_header_payload_once(
-                stream,
-                header,
-                &mut header_off,
-                &[],
-                &mut payload_off,
-                stream_write_wedged_since,
-                stream_flush_wedged_since,
-            )
-            .await;
-            *offset = header_off;
-            progress
-        }
+        storage[count] = std::io::IoSlice::new(slice);
+        count += 1;
     }
+    count
 }
 
 fn skip_written_chunks(chunks: &[bytes::Bytes], mut offset: usize) -> (usize, usize) {
@@ -1031,14 +979,14 @@ where
     if index >= chunks.len() {
         return OrdinaryWriteProgress::Complete(0);
     }
-    let first = &chunks[index][chunk_off..];
-    let rest = &chunks[index + 1..];
-    let mut storage: Vec<std::io::IoSlice<'_>> = Vec::with_capacity(1 + rest.len());
-    storage.push(std::io::IoSlice::new(first));
-    storage.extend(rest.iter().map(|chunk| std::io::IoSlice::new(chunk)));
+    let mut storage = [std::io::IoSlice::new(&[]); CHUNK_WRITE_MAX_IOV];
+    let count = fill_chunk_io_slices(chunks, index, chunk_off, &mut storage);
+    if count == 0 {
+        return OrdinaryWriteProgress::Complete(0);
+    }
     match tokio::time::timeout(
         STREAM_WRITE_SLICE_TIMEOUT,
-        write_vectored_once(stream, &storage),
+        write_vectored_once(stream, &storage[..count]),
     )
     .await
     {
@@ -1211,12 +1159,12 @@ where
             if index >= chunks.len() {
                 return Poll::Ready(OrdinaryWriteProgress::Complete(0));
             }
-            let first = &chunks[index][chunk_off..];
-            let rest = &chunks[index + 1..];
-            let mut storage: Vec<std::io::IoSlice<'_>> = Vec::with_capacity(1 + rest.len());
-            storage.push(std::io::IoSlice::new(first));
-            storage.extend(rest.iter().map(|chunk| std::io::IoSlice::new(chunk)));
-            match poll_vectored(stream, &storage, cx) {
+            let mut storage = [std::io::IoSlice::new(&[]); CHUNK_WRITE_MAX_IOV];
+            let count = fill_chunk_io_slices(chunks, index, chunk_off, &mut storage);
+            if count == 0 {
+                return Poll::Ready(OrdinaryWriteProgress::Complete(0));
+            }
+            match poll_vectored(stream, &storage[..count], cx) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(OrdinaryWriteProgress::Partial(0)) => {
                     Poll::Ready(OrdinaryWriteProgress::Partial(0))
@@ -1289,6 +1237,7 @@ where
     }
 }
 
+#[cfg(test)]
 async fn wait_pending_ordinary<S>(
     stream: &mut S,
     pending: &mut PendingOrdinaryWrite,
@@ -1297,6 +1246,38 @@ where
     S: AsyncWrite + Unpin,
 {
     std::future::poll_fn(|cx| poll_pending_ordinary(stream, pending, cx)).await
+}
+
+enum StalledOrdinaryIo {
+    Write(OrdinaryWriteProgress),
+    Read(Result<ReadPollResult>),
+}
+
+async fn wait_pending_ordinary_or_read<S>(
+    stream: &mut S,
+    pending: &mut PendingOrdinaryWrite,
+    mut read_side: Option<(
+        &mut ReadState,
+        &ReadContext,
+        &mut crate::protocol::StreamingState,
+    )>,
+) -> StalledOrdinaryIo
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(progress) = poll_pending_ordinary(stream, pending, cx) {
+            return Poll::Ready(StalledOrdinaryIo::Write(progress));
+        }
+        if let Some((state, ctx, streaming_state)) = read_side.as_mut()
+            && let Poll::Ready(read_res) =
+                poll_read_message_step(stream, state, ctx, streaming_state, true, cx)
+        {
+            return Poll::Ready(StalledOrdinaryIo::Read(read_res));
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 fn append_fixed_header_payloads<const N: usize>(
@@ -1572,6 +1553,37 @@ const DEFERRED_ASK_CAP: usize = 64;
 /// One extra already-read ask may sit behind a full NACK queue until a drain
 /// turn frees a slot. The read loop must stop admitting before this grows.
 const DEFERRED_ASK_HOLD_CAP: usize = DEFERRED_ASK_CAP + 1;
+/// Aggregate payload byte budget for `deferred_asks` (`REMOTE-5`). Bounding
+/// only by count (`DEFERRED_ASK_HOLD_CAP = 65`) allows retaining up to 65
+/// max-size streaming asks (~4.16 GiB). Once exceeded, additional asks are
+/// NACKed rather than buffered.
+const MAX_DEFERRED_ASK_BYTES: usize = 32 * 1024 * 1024;
+
+fn message_read_result_bytes(result: &crate::handle::MessageReadResult) -> usize {
+    match result {
+        crate::handle::MessageReadResult::Actor { payload, .. }
+        | crate::handle::MessageReadResult::DirectAsk { payload, .. }
+        | crate::handle::MessageReadResult::DirectResponse { payload, .. }
+        | crate::handle::MessageReadResult::Response { payload, .. }
+        | crate::handle::MessageReadResult::AskRaw { payload, .. }
+        | crate::handle::MessageReadResult::PubSub { payload } => payload.len(),
+        crate::handle::MessageReadResult::Raw(payload) => payload.len(),
+        crate::handle::MessageReadResult::Streaming { chunk_data, .. } => chunk_data.len(),
+        crate::handle::MessageReadResult::Gossip(_, _)
+        | crate::handle::MessageReadResult::AskNack { .. }
+        | crate::handle::MessageReadResult::StreamAbort { .. }
+        | crate::handle::MessageReadResult::RouteBound => 0,
+    }
+}
+
+fn deferred_asks_total_bytes(
+    slot: &std::collections::VecDeque<crate::handle::MessageReadResult>,
+) -> usize {
+    if slot.is_empty() {
+        return 0;
+    }
+    slot.iter().map(message_read_result_bytes).sum()
+}
 
 fn actor_ask_correlation_id(result: &crate::handle::MessageReadResult) -> Option<u32> {
     match result {
@@ -1600,7 +1612,8 @@ fn queue_ask_backpressure_nack(
 
 /// Park an already-read ask until budget or NACK-queue room exists.
 /// Overwriting a single slot would silently drop the previous ask; a bounded
-/// deque keeps those frames out of the duplex. Overflow becomes a NACK only
+/// deque keeps those frames out of the duplex. Overflow (either frame count
+/// `DEFERRED_ASK_CAP` or byte budget `MAX_DEFERRED_ASK_BYTES`) becomes a NACK
 /// when `has_room_for_ask_nack` is true so this path cannot bypass the read
 /// loop's `PENDING_ASK_NACK_CAP` gate. If both caps are full, at most one
 /// extra already-read ask is held (`DEFERRED_ASK_HOLD_CAP`); the read loop
@@ -1611,7 +1624,11 @@ fn park_deferred_ask(
     local_streaming_queue: &mut LocalStreamingQueue,
     nack_extra: usize,
 ) -> Result<()> {
-    if slot.len() < DEFERRED_ASK_CAP {
+    let current_bytes = deferred_asks_total_bytes(slot);
+    let incoming_bytes = message_read_result_bytes(&result);
+    if slot.len() < DEFERRED_ASK_CAP
+        && current_bytes.saturating_add(incoming_bytes) <= MAX_DEFERRED_ASK_BYTES
+    {
         slot.push_back(result);
         return Ok(());
     }
@@ -1620,7 +1637,10 @@ fn park_deferred_ask(
     {
         return Ok(());
     }
-    if slot.len() < DEFERRED_ASK_HOLD_CAP {
+    if slot.len() < DEFERRED_ASK_HOLD_CAP
+        && (slot.is_empty()
+            || current_bytes.saturating_add(incoming_bytes) <= MAX_DEFERRED_ASK_BYTES)
+    {
         slot.push_back(result);
         return Ok(());
     }
@@ -1888,6 +1908,54 @@ where
     Ok((written, *pending_offset >= total_len))
 }
 
+/// Build the terminal lease stage, streaming via V5 `StreamResponseStart` /
+/// `StreamResponseData` whenever `ASK_RESPONSE_HEADER_LEN + terminal_payload.len() > max_message_size`
+/// so we never emit an illegal oversized inline frame that tears down the peer's
+/// reader (`REMOTE-5`), while keeping valid inline terminal fallbacks
+/// stream-id-free (even when `next_stream_id` is exhausted).
+fn terminal_stage_for_lease(
+    record: &crate::connection_pool::reply_slots::ReplySlotRecord,
+    _streaming_threshold: usize,
+    max_message_size: usize,
+    next_stream_id: &AtomicU32,
+) -> std::io::Result<LeasedResponseStage> {
+    let payload = record.terminal_payload();
+    let payload_len = payload.len();
+    let inline_limit = max_message_size.saturating_sub(framing::ASK_RESPONSE_HEADER_LEN);
+    if payload_len > inline_limit {
+        if payload_len > crate::MAX_STREAM_SIZE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "leased terminal payload ({payload_len} bytes) exceeds MAX_STREAM_SIZE ({})",
+                    crate::MAX_STREAM_SIZE
+                ),
+            ));
+        }
+        let chunk_size = lease_stream_chunk_size(max_message_size)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+        let stream_id = allocate_lease_stream_id(next_stream_id)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string()))?;
+        return Ok(LeasedResponseStage::WritingTerminalStream(Box::new(
+            BytesStreamingResponse::new(
+                stream_id,
+                record.correlation_id(),
+                payload.as_bytes().clone(),
+                payload_len,
+                chunk_size,
+            ),
+        )));
+    }
+    Ok(LeasedResponseStage::WritingTerminal {
+        header: crate::framing::write_ask_response_header(
+            crate::MessageType::Response,
+            record.correlation_id(),
+            payload_len,
+        ),
+        payload,
+    })
+}
+
 async fn write_leased_response_command_slice<S>(
     stream: &mut S,
     pending_offset: &mut usize,
@@ -1906,14 +1974,12 @@ where
         LeasedResponseStage::Reserved => {
             *pending_offset = 0;
             let next = if response.record.is_cancelled() {
-                LeasedResponseStage::WritingTerminal {
-                    header: crate::framing::write_ask_response_header(
-                        crate::MessageType::Response,
-                        response.record.correlation_id(),
-                        response.record.terminal_payload().len(),
-                    ),
-                    payload: response.record.terminal_payload(),
-                }
+                terminal_stage_for_lease(
+                    &response.record,
+                    streaming_threshold,
+                    max_message_size,
+                    next_stream_id,
+                )?
             } else if let Some(payload) = response.record.normal_payload() {
                 if payload.len() > streaming_threshold
                     || payload.len()
@@ -1932,14 +1998,12 @@ where
                                 chunk_size,
                             )),
                         ),
-                        _ => LeasedResponseStage::WritingTerminal {
-                            header: crate::framing::write_ask_response_header(
-                                crate::MessageType::Response,
-                                response.record.correlation_id(),
-                                response.record.terminal_payload().len(),
-                            ),
-                            payload: response.record.terminal_payload(),
-                        },
+                        _ => terminal_stage_for_lease(
+                            &response.record,
+                            streaming_threshold,
+                            max_message_size,
+                            next_stream_id,
+                        )?,
                     }
                 } else {
                     LeasedResponseStage::WritingInline {
@@ -1952,14 +2016,12 @@ where
                     }
                 }
             } else {
-                LeasedResponseStage::WritingTerminal {
-                    header: crate::framing::write_ask_response_header(
-                        crate::MessageType::Response,
-                        response.record.correlation_id(),
-                        response.record.terminal_payload().len(),
-                    ),
-                    payload: response.record.terminal_payload(),
-                }
+                terminal_stage_for_lease(
+                    &response.record,
+                    streaming_threshold,
+                    max_message_size,
+                    next_stream_id,
+                )?
             };
             response.stage = next;
             Ok((0, false, false))
@@ -1967,14 +2029,12 @@ where
         LeasedResponseStage::WritingInline { header, payload } => {
             if response.record.is_cancelled() && *pending_offset == 0 {
                 *pending_offset = 0;
-                response.stage = LeasedResponseStage::WritingTerminal {
-                    header: crate::framing::write_ask_response_header(
-                        crate::MessageType::Response,
-                        response.record.correlation_id(),
-                        response.record.terminal_payload().len(),
-                    ),
-                    payload: response.record.terminal_payload(),
-                };
+                response.stage = terminal_stage_for_lease(
+                    &response.record,
+                    streaming_threshold,
+                    max_message_size,
+                    next_stream_id,
+                )?;
                 return Ok((0, false, false));
             }
             let (written, complete) =
@@ -1996,14 +2056,12 @@ where
             if response.record.is_cancelled() && !frame_started {
                 *pending_offset = 0;
                 response.stage = if normal.frame_index == 0 {
-                    LeasedResponseStage::WritingTerminal {
-                        header: crate::framing::write_ask_response_header(
-                            crate::MessageType::Response,
-                            response.record.correlation_id(),
-                            response.record.terminal_payload().len(),
-                        ),
-                        payload: response.record.terminal_payload(),
-                    }
+                    terminal_stage_for_lease(
+                        &response.record,
+                        streaming_threshold,
+                        max_message_size,
+                        next_stream_id,
+                    )?
                 } else {
                     LeasedResponseStage::WritingAbort {
                         header: crate::framing::write_stream_abort_header(normal.stream_id, 0),
@@ -2045,14 +2103,12 @@ where
             if complete {
                 response.record.note_abort();
                 *pending_offset = 0;
-                response.stage = LeasedResponseStage::WritingTerminal {
-                    header: crate::framing::write_ask_response_header(
-                        crate::MessageType::Response,
-                        response.record.correlation_id(),
-                        response.record.terminal_payload().len(),
-                    ),
-                    payload: response.record.terminal_payload(),
-                };
+                response.stage = terminal_stage_for_lease(
+                    &response.record,
+                    streaming_threshold,
+                    max_message_size,
+                    next_stream_id,
+                )?;
             }
             Ok((written, false, false))
         }
@@ -2070,6 +2126,17 @@ where
                 response.stage = LeasedResponseStage::Flushing;
             }
             Ok((written, false, false))
+        }
+        LeasedResponseStage::WritingTerminalStream(terminal) => {
+            let (written, complete, frame_boundary) =
+                write_bytes_streaming_command_slice(stream, pending_offset, terminal).await?;
+            response.record.note_frame_progress(written);
+            if complete {
+                response.record.note_terminal_outcome();
+                response.stage = LeasedResponseStage::Flushing;
+                return Ok((written, false, false));
+            }
+            Ok((written, false, frame_boundary))
         }
         LeasedResponseStage::Flushing => {
             stream.flush().await?;
@@ -2219,36 +2286,45 @@ where
             )
         }
         StreamingCommand::OwnedChunks(chunks) => {
-            let total_len: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+            let total_len = *pending
+                .cached_total_len
+                .get_or_insert_with(|| chunks.iter().map(|chunk| chunk.len()).sum());
             if offset >= total_len {
                 return Ok((0, true));
             }
-            let mut skip = offset;
             let mut remaining = STREAM_WRITE_SLICE_BYTES.min(total_len - offset);
-            const MAX_IOV: usize = 64;
-            let mut storage: [MaybeUninit<std::io::IoSlice<'_>>; MAX_IOV] = unsafe {
-                MaybeUninit::<[MaybeUninit<std::io::IoSlice<'_>>; MAX_IOV]>::uninit().assume_init()
-            };
+            let mut storage = [std::io::IoSlice::new(&[]); CHUNK_WRITE_MAX_IOV];
             let mut count = 0usize;
-            for chunk in chunks {
-                if skip >= chunk.len() {
-                    skip -= chunk.len();
+            let mut idx = pending.chunk_index;
+            let mut start = pending.chunk_offset;
+            while idx < chunks.len() && remaining > 0 && count < CHUNK_WRITE_MAX_IOV {
+                let chunk = &chunks[idx];
+                if start >= chunk.len() {
+                    idx += 1;
+                    start = 0;
                     continue;
                 }
-                let start = skip;
-                skip = 0;
                 let take = remaining.min(chunk.len() - start);
-                storage[count].write(std::io::IoSlice::new(&chunk[start..start + take]));
+                storage[count] = std::io::IoSlice::new(&chunk[start..start + take]);
                 count += 1;
                 remaining -= take;
-                if remaining == 0 || count == MAX_IOV {
+                idx += 1;
+                start = 0;
+            }
+            let written = write_vectored_once(stream, &storage[..count]).await?;
+            let mut advance = written;
+            while pending.chunk_index < chunks.len() {
+                let avail = chunks[pending.chunk_index]
+                    .len()
+                    .saturating_sub(pending.chunk_offset);
+                if advance < avail {
+                    pending.chunk_offset += advance;
                     break;
                 }
+                advance -= avail;
+                pending.chunk_index += 1;
+                pending.chunk_offset = 0;
             }
-            let slices = unsafe {
-                std::slice::from_raw_parts(storage.as_ptr() as *const std::io::IoSlice<'_>, count)
-            };
-            let written = write_vectored_once(stream, slices).await?;
             (written, total_len)
         }
         StreamingCommand::PooledResponse(_) => {
@@ -2385,9 +2461,13 @@ pub struct LockFreeStreamHandle {
     /// busy-spinning a failed CAS + `yield_now` for the winner's entire stream
     /// duration (which starved the loser and burned a scheduler slot per poll).
     stream_gate: Arc<tokio::sync::Semaphore>,
-    /// Outbound route bindings for this exact transport instance.  The gate
+    /// Outbound route bindings for this exact transport instance. The gate
     /// keeps a newly enqueued RouteBind immediately ahead of its first ask.
     outbound_routes: Arc<crate::route_interning::RouteTable>,
+    /// Committed outbound route slots whose `RouteBind` frame has already been
+    /// enqueued onto `write_queue`. Steady-state concurrent asks read lock-free
+    /// from this map and skip `route_bind_gate`.
+    committed_outbound_routes: Arc<SccHashMap<crate::route_interning::RouteKey, u32>>,
     route_bind_gate: Arc<tokio::sync::Mutex<()>>,
     /// Lock-free write queue for payload writes
     write_queue: Arc<WriteQueue>,
@@ -2397,6 +2477,8 @@ pub struct LockFreeStreamHandle {
     immediate_write_queue: Arc<WriteQueue>,
     /// Bounded streaming command queue for background task.
     streaming_queue: Arc<StreamingQueue>,
+    /// Bounded out-of-band stream-abort table drained by the IO writer task.
+    aborted_streams: Arc<AbortedStreams>,
     /// Bounded lease records whose delivery is owned by this IO task.
     reply_slots: Arc<crate::connection_pool::reply_slots::ReplySlots>,
     /// Buffer configuration that determines sizes and thresholds
@@ -2661,6 +2743,7 @@ impl LockFreeStreamHandle {
         let streaming_active = Arc::new(AtomicBool::new(false));
         let stream_gate = Arc::new(tokio::sync::Semaphore::new(1));
         let outbound_routes = Arc::new(crate::route_interning::RouteTable::new());
+        let committed_outbound_routes = Arc::new(SccHashMap::default());
         let route_bind_gate = Arc::new(tokio::sync::Mutex::new(()));
         let flush_pending = Arc::new(AtomicBool::new(false));
         let exit_flag = Arc::new(AtomicBool::new(false));
@@ -2683,6 +2766,7 @@ impl LockFreeStreamHandle {
         let write_queue = WriteQueue::new(buffer_config.write_queue_capacity(), addr);
         let immediate_write_queue = WriteQueue::new(128, addr);
         let streaming_queue = StreamingQueue::new(buffer_config.write_queue_capacity(), addr);
+        let aborted_streams = AbortedStreams::new();
         let next_stream_id = Arc::new(AtomicU32::new(1));
         let reply_slots = crate::connection_pool::reply_slots::ReplySlots::new(
             instance_id,
@@ -2715,6 +2799,7 @@ impl LockFreeStreamHandle {
             let write_queue = write_queue.clone();
             let immediate_write_queue = immediate_write_queue.clone();
             let streaming_queue = streaming_queue.clone();
+            let aborted_streams = aborted_streams.clone();
             let reply_slots = reply_slots.clone();
             let next_stream_id = next_stream_id.clone();
             let streaming_threshold = buffer_config.streaming_threshold();
@@ -2734,6 +2819,7 @@ impl LockFreeStreamHandle {
                     write_queue,
                     immediate_write_queue,
                     streaming_queue,
+                    aborted_streams,
                     reply_slots,
                     streaming_threshold,
                     next_stream_id,
@@ -2788,10 +2874,12 @@ impl LockFreeStreamHandle {
                 streaming_active,
                 stream_gate,
                 outbound_routes,
+                committed_outbound_routes,
                 route_bind_gate,
                 write_queue,
                 immediate_write_queue,
                 streaming_queue,
+                aborted_streams,
                 reply_slots,
                 buffer_config,
                 max_message_size,
@@ -2817,6 +2905,7 @@ impl LockFreeStreamHandle {
         write_queue: Arc<WriteQueue>,
         immediate_write_queue: Arc<WriteQueue>,
         streaming_queue: Arc<StreamingQueue>,
+        aborted_streams: Arc<AbortedStreams>,
         reply_slots: Arc<crate::connection_pool::reply_slots::ReplySlots>,
         streaming_threshold: usize,
         next_stream_id: Arc<AtomicU32>,
@@ -2868,7 +2957,7 @@ impl LockFreeStreamHandle {
             is_ask: bool,
             streaming_full: bool,
             budget_exhausted: bool,
-            _write_stalled: bool,
+            deferred_bytes_exceeded: bool,
         ) -> AskBudgetAction {
             if !is_ask {
                 return AskBudgetAction::Dispatch;
@@ -2879,9 +2968,12 @@ impl LockFreeStreamHandle {
             if !budget_exhausted {
                 return AskBudgetAction::Dispatch;
             }
+            if deferred_bytes_exceeded {
+                return AskBudgetAction::Nack;
+            }
             // A healthy finite burst must complete rather than be NACKed on a
-            // momentary TCP-window stall. Overflow of `deferred_asks` still
-            // NACKs; streaming-queue full still NACKs.
+            // momentary TCP-window stall. Overflow of `deferred_asks` (count
+            // or byte budget) still NACKs; streaming-queue full still NACKs.
             AskBudgetAction::Defer
         }
 
@@ -2908,6 +3000,7 @@ impl LockFreeStreamHandle {
             write_queue: Arc<WriteQueue>,
             immediate_write_queue: Arc<WriteQueue>,
             streaming_queue: Arc<StreamingQueue>,
+            aborted_streams: Arc<AbortedStreams>,
             reply_slots: Arc<crate::connection_pool::reply_slots::ReplySlots>,
             response_correlation: Option<Arc<CorrelationTracker>>,
             registry_weak: Option<std::sync::Weak<GossipRegistry>>,
@@ -2931,6 +3024,7 @@ impl LockFreeStreamHandle {
                 self.write_queue.close_and_reclaim();
                 self.immediate_write_queue.close_and_reclaim();
                 self.streaming_queue.close_and_reclaim();
+                self.aborted_streams.clear();
                 // Authoritative signal from a caller that is deliberately
                 // retiring this exact instance while its correlation tracker
                 // is still shared with a live sibling (e.g.
@@ -3123,6 +3217,7 @@ impl LockFreeStreamHandle {
             write_queue: write_queue.clone(),
             immediate_write_queue: immediate_write_queue.clone(),
             streaming_queue: streaming_queue.clone(),
+            aborted_streams: aborted_streams.clone(),
             reply_slots: reply_slots.clone(),
             response_correlation: read_context
                 .as_ref()
@@ -3183,6 +3278,7 @@ impl LockFreeStreamHandle {
         let mut pending_ordinary_write: Option<PendingOrdinaryWrite> = None;
         let mut deferred_asks: std::collections::VecDeque<crate::handle::MessageReadResult> =
             std::collections::VecDeque::new();
+        let mut stalled_incoming: Option<crate::handle::MessageReadResult> = None;
         let mut leftover_commands: Vec<WriteCommand> = Vec::new();
         // A local response that just completed a frame yields here instead of
         // being forced ahead of shared streaming work. Keeping the pending
@@ -3198,6 +3294,7 @@ impl LockFreeStreamHandle {
         // pending until its current frame completes, so rotation never splices
         // a competing source into a partial frame.
         let mut streaming_rotation = StreamingRotation::new();
+        let mut outbound_stream_tracker = OutboundStreamTracker::new();
         let max_message_size = read_context
             .as_ref()
             .map(|ctx| ctx.max_message_size)
@@ -3302,10 +3399,27 @@ impl LockFreeStreamHandle {
             // Complete one bounded piece of the current frame before handling
             // normal writes and inbound reads. A partial frame stays ahead of
             // every other streaming command, preserving wire framing.
+            if let Some(pending) = pending_stream_cmd.as_ref()
+                && pending.offset == 0
+                && outbound_stream_tracker
+                    .should_skip_queued_command(&aborted_streams, &pending.command)
+            {
+                let skipped = pending_stream_cmd.take().expect("checked above");
+                if skipped.from_shared_queue {
+                    streaming_queue.notify_space();
+                }
+            }
             let next_stream = if pending_ordinary_write.is_some() {
                 None
             } else if let Some(pending) = pending_stream_cmd.take() {
                 Some(pending)
+            } else if let Some((stream_id, reason)) =
+                outbound_stream_tracker.take_ready_wire_abort(&aborted_streams)
+            {
+                Some(PendingStreamingCommand::local(StreamingCommand::Abort {
+                    stream_id,
+                    reason,
+                }))
             } else {
                 // Readiness is advisory because producers can race a pop. If
                 // that happens, advance the cursor and retry the other lanes;
@@ -3315,7 +3429,8 @@ impl LockFreeStreamHandle {
                         !yielded_stream_cmd.is_empty(),
                         !reply_slots.ready.is_empty(),
                         local_streaming_queue.has_pending(),
-                        streaming_queue.has_pending(),
+                        streaming_queue.has_pending()
+                            || outbound_stream_tracker.has_ready_wire_abort(&aborted_streams),
                     );
                     let Some(lane) = lane else { break None };
                     let pending = match lane {
@@ -3333,9 +3448,26 @@ impl LockFreeStreamHandle {
                         StreamingLane::Local => local_streaming_queue
                             .pop_front()
                             .map(PendingStreamingCommand::local_response),
-                        StreamingLane::Shared => {
-                            streaming_queue.pop().map(PendingStreamingCommand::shared)
-                        }
+                        StreamingLane::Shared => loop {
+                            if let Some((stream_id, reason)) =
+                                outbound_stream_tracker.take_ready_wire_abort(&aborted_streams)
+                            {
+                                break Some(PendingStreamingCommand::local(
+                                    StreamingCommand::Abort { stream_id, reason },
+                                ));
+                            }
+                            let Some(cmd) = streaming_queue.pop() else {
+                                outbound_stream_tracker.prune_stale_when_queue_empty(true);
+                                break None;
+                            };
+                            if outbound_stream_tracker
+                                .should_skip_queued_command(&aborted_streams, &cmd)
+                            {
+                                streaming_queue.notify_space();
+                                continue;
+                            }
+                            break Some(PendingStreamingCommand::shared(cmd));
+                        },
                     };
                     if pending.is_some() {
                         break pending;
@@ -3407,6 +3539,11 @@ impl LockFreeStreamHandle {
                 };
                 bytes_written_counter.fetch_add(written, Ordering::Relaxed);
                 total_bytes_written += written;
+                outbound_stream_tracker.note_wire_chunk_progress(
+                    &pending.command,
+                    written,
+                    complete,
+                );
                 if command_is_flush && complete {
                     flush_pending.store(false, Ordering::Release);
                     bytes_since_flush = 0;
@@ -3483,7 +3620,7 @@ impl LockFreeStreamHandle {
                                 pending_ordinary_write = None;
                                 record_slice_attempt(
                                     false,
-                                    n > 0,
+                                    true,
                                     Instant::now(),
                                     &mut stream_write_wedged_since,
                                     &mut stream_flush_wedged_since,
@@ -4432,6 +4569,7 @@ impl LockFreeStreamHandle {
                     || ordinary_write_blocked
                     || ordinary_write_stalled
                     || !deferred_asks.is_empty()
+                    || stalled_incoming.is_some()
                 {
                     let mut reads = 0usize;
                     let mut read_batch_limit = READ_BATCH_LIMIT;
@@ -4496,7 +4634,13 @@ impl LockFreeStreamHandle {
                             }
                         }
 
-                        let read_result = if let Some(result) = take_deferred_if_budget_allows(
+                        let read_result = if let Some(result) = stalled_incoming.take() {
+                            did_work = true;
+                            ReadPollResult {
+                                result: Some(result),
+                                progressed: true,
+                            }
+                        } else if let Some(result) = take_deferred_if_budget_allows(
                             &mut deferred_asks,
                             &pending_ordinary_write,
                             &response_batch,
@@ -4585,7 +4729,9 @@ impl LockFreeStreamHandle {
                                     &pending_ordinary_write,
                                     &response_batch,
                                 ),
-                                ordinary_write_stalled,
+                                deferred_asks_total_bytes(&deferred_asks)
+                                    .saturating_add(message_read_result_bytes(&result))
+                                    > MAX_DEFERRED_ASK_BYTES,
                             ) {
                                 AskBudgetAction::Dispatch => {}
                                 AskBudgetAction::Nack => {
@@ -4665,7 +4811,7 @@ impl LockFreeStreamHandle {
                                     ctx.peer_addr,
                                     ctx.session_source,
                                     Some(instance_id),
-                                    ctx.peer_id.as_ref(),
+                                    ctx.authenticated_peer_id.as_deref(),
                                     ctx.response_correlation.as_ref().map(|c| c.as_ref()),
                                     ctx.sync_actor_handler.as_ref().map(|v| &**v),
                                     &mut stream,
@@ -4718,35 +4864,6 @@ impl LockFreeStreamHandle {
                         }
                     }
                 }
-                if ordinary_write_blocked && let Some(pending) = pending_ordinary_write.as_mut() {
-                    match write_pending_ordinary_bounded(
-                        &mut stream,
-                        pending,
-                        &mut stream_write_wedged_since,
-                        &mut stream_flush_wedged_since,
-                    )
-                    .await
-                    {
-                        OrdinaryWriteProgress::Complete(n) => {
-                            bytes_written_counter.fetch_add(n, Ordering::Relaxed);
-                            bytes_since_flush += n;
-                            pending_ordinary_write = None;
-                            ordinary_write_stalled = false;
-                            did_work = true;
-                        }
-                        OrdinaryWriteProgress::Partial(n) => {
-                            bytes_written_counter.fetch_add(n, Ordering::Relaxed);
-                            bytes_since_flush += n;
-                            if n > 0 {
-                                ordinary_write_stalled = false;
-                                did_work = true;
-                            } else {
-                                ordinary_write_stalled = true;
-                            }
-                        }
-                        OrdinaryWriteProgress::Failed => return,
-                    }
-                }
             }
 
             // Ask RTT fast path: when this loop writes ask requests and/or actor responses,
@@ -4784,13 +4901,44 @@ impl LockFreeStreamHandle {
                 && (ordinary_write_blocked || ordinary_write_stalled || !did_work)
             {
                 let mut completed_pending = false;
+                let mut stalled_read_err: Option<GossipError> = None;
+                let mut should_exit_loop = false;
                 let maintenance = stream_write_wedged_since
-                    .map(|started| STREAM_WRITE_STUCK_TEARDOWN.saturating_sub(started.elapsed()))
+                    .map(|started| {
+                        STREAM_WRITE_STUCK_TEARDOWN
+                            .saturating_sub(started.elapsed())
+                            .min(STREAM_WRITE_SLICE_TIMEOUT)
+                    })
                     .unwrap_or(STREAM_WRITE_SLICE_TIMEOUT);
+                let can_poll_read = stalled_incoming.is_none()
+                    && local_streaming_queue.has_room_for_ask_nack_occupying(
+                        pending_ask_nack_occupancy(&pending_ordinary_write),
+                    )
+                    && response_batch.total_bytes() < RESPONSE_BATCH_BYTE_CAP;
+                let shutdown_notified = exit_notify.notified();
+                tokio::pin!(shutdown_notified);
+                shutdown_notified.as_mut().enable();
+                if shutdown_signal.load(Ordering::Acquire) {
+                    break;
+                }
                 {
                     let pending = pending_ordinary_write
                         .as_mut()
                         .expect("pending ordinary write checked above");
+                    let read_side = if can_poll_read {
+                        match (
+                            read_state.as_mut(),
+                            read_context.as_ref(),
+                            streaming_state.as_mut(),
+                        ) {
+                            (Some(state), Some(ctx), Some(streaming_state)) => {
+                                Some((state, ctx, streaming_state))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                     // Lease activation is independent of lifecycle exit
                     // notification. Register it in this park too: a lease may
                     // become ready while an ordinary frame is stalled, and
@@ -4805,47 +4953,79 @@ impl LockFreeStreamHandle {
                     reply_slots.lease_test_gate().parking_select_registered();
                     tokio::select! {
                         biased;
-                        progress = wait_pending_ordinary(&mut stream, pending) => {
-                            match progress {
-                                OrdinaryWriteProgress::Complete(n) => {
-                                    bytes_written_counter.fetch_add(n, Ordering::Relaxed);
-                                    bytes_since_flush += n;
-                                    completed_pending = true;
-                                    ordinary_write_stalled = false;
-                                    record_slice_attempt(
-                                        false,
-                                        n > 0,
-                                        Instant::now(),
-                                        &mut stream_write_wedged_since,
-                                        &mut stream_flush_wedged_since,
-                                    );
-                                }
-                                OrdinaryWriteProgress::Partial(n) => {
-                                    bytes_written_counter.fetch_add(n, Ordering::Relaxed);
-                                    bytes_since_flush += n;
-                                    if n > 0 {
+                        _ = &mut shutdown_notified => {
+                            if shutdown_signal.load(Ordering::Acquire) {
+                                should_exit_loop = true;
+                            }
+                        }
+                        event = wait_pending_ordinary_or_read(&mut stream, pending, read_side) => {
+                            match event {
+                                StalledOrdinaryIo::Write(progress) => match progress {
+                                    OrdinaryWriteProgress::Complete(n) => {
+                                        bytes_written_counter.fetch_add(n, Ordering::Relaxed);
+                                        bytes_since_flush += n;
+                                        completed_pending = true;
                                         ordinary_write_stalled = false;
-                                    } else if let SliceAttemptOutcome::TearDown { stuck_for } =
                                         record_slice_attempt(
                                             false,
-                                            false,
+                                            true,
                                             Instant::now(),
                                             &mut stream_write_wedged_since,
                                             &mut stream_flush_wedged_since,
-                                        )
-                                    {
-                                        error!(
-                                            ?stuck_for,
-                                            "ordinary write made no progress for too long; \
-                                             tearing down connection"
                                         );
-                                        return;
+                                    }
+                                    OrdinaryWriteProgress::Partial(n) => {
+                                        bytes_written_counter.fetch_add(n, Ordering::Relaxed);
+                                        bytes_since_flush += n;
+                                        if n > 0 {
+                                            ordinary_write_stalled = false;
+                                            record_slice_attempt(
+                                                false,
+                                                true,
+                                                Instant::now(),
+                                                &mut stream_write_wedged_since,
+                                                &mut stream_flush_wedged_since,
+                                            );
+                                        } else {
+                                            ordinary_write_stalled = true;
+                                            if let SliceAttemptOutcome::TearDown { stuck_for } =
+                                                record_slice_attempt(
+                                                    false,
+                                                    false,
+                                                    Instant::now(),
+                                                    &mut stream_write_wedged_since,
+                                                    &mut stream_flush_wedged_since,
+                                                )
+                                            {
+                                                error!(
+                                                    ?stuck_for,
+                                                    "ordinary write made no progress for too long; \
+                                                     tearing down connection"
+                                                );
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    OrdinaryWriteProgress::Failed => return,
+                                },
+                                StalledOrdinaryIo::Read(Ok(read_res)) => {
+                                    if read_res.progressed || read_res.result.is_some() {
+                                        inbound_activity_counter.fetch_add(1, Ordering::SeqCst);
+                                        if liveness_probe_waiters.load(Ordering::SeqCst) > 0 {
+                                            inbound_activity_notify.notify_waiters();
+                                        }
+                                    }
+                                    if let Some(result) = read_res.result {
+                                        stalled_incoming = Some(result);
                                     }
                                 }
-                                OrdinaryWriteProgress::Failed => return,
+                                StalledOrdinaryIo::Read(Err(e)) => {
+                                    stalled_read_err = Some(e);
+                                }
                             }
                         }
                         _ = tokio::time::sleep(maintenance) => {
+                            ordinary_write_stalled = true;
                             if let SliceAttemptOutcome::TearDown { stuck_for } = record_slice_attempt(
                                 false,
                                 false,
@@ -4861,10 +5041,10 @@ impl LockFreeStreamHandle {
                                 return;
                             }
                         }
-                        _ = immediate_write_queue.data_notify.notified() => {
+                        _ = immediate_write_queue.data_notify.notified(), if pending_immediate_cmd.is_none() => {
                             pending_immediate_cmd = immediate_write_queue.pop();
                         }
-                        _ = write_queue.data_notify.notified() => {
+                        _ = write_queue.data_notify.notified(), if pending_cmd.is_none() => {
                             pending_cmd = write_queue.pop();
                         }
                         _ = streaming_queue.data_notify.notified() => {}
@@ -4873,6 +5053,24 @@ impl LockFreeStreamHandle {
                             reply_slots.lease_test_gate().hold_lease_branch().await;
                         }
                     }
+                }
+                if let Some(e) = stalled_read_err {
+                    let peer_addr = read_context
+                        .as_ref()
+                        .map(|c| c.peer_addr)
+                        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+                    finish_after_read_exit(
+                        &mut stream,
+                        &e,
+                        &orderly_exit,
+                        peer_addr,
+                        partial_frame_possible(&pending_ordinary_write, &pending_stream_cmd),
+                    )
+                    .await;
+                    return;
+                }
+                if should_exit_loop {
+                    break;
                 }
                 if completed_pending {
                     pending_ordinary_write = None;
@@ -4912,6 +5110,7 @@ impl LockFreeStreamHandle {
             if !did_work
                 && pending_ordinary_write.is_none()
                 && deferred_asks.is_empty()
+                && stalled_incoming.is_none()
                 && !local_streaming_queue.has_pending_ask_nacks()
             {
                 if let (Some(ctx), Some(state), Some(streaming_state)) = (
@@ -4923,19 +5122,45 @@ impl LockFreeStreamHandle {
                     // re-check for a command that raced the last drain. A push
                     // landing after the clear stores a wakeup permit, so the
                     // select below cannot park forever with frames queued.
-                    if let Some(cmd) = immediate_write_queue.prepare_park() {
+                    if let Some((stream_id, reason)) =
+                        outbound_stream_tracker.take_ready_wire_abort(&aborted_streams)
+                    {
+                        pending_stream_cmd =
+                            Some(PendingStreamingCommand::local(StreamingCommand::Abort {
+                                stream_id,
+                                reason,
+                            }));
+                        continue;
+                    }
+                    if pending_immediate_cmd.is_none()
+                        && let Some(cmd) = immediate_write_queue.prepare_park()
+                    {
                         pending_immediate_cmd = Some(cmd);
                         continue;
                     }
-                    if let Some(cmd) = write_queue.prepare_park() {
+                    if pending_cmd.is_none()
+                        && let Some(cmd) = write_queue.prepare_park()
+                    {
                         pending_cmd = Some(cmd);
                         continue;
                     }
-                    if let Some(cmd) = streaming_queue.prepare_park() {
+                    if pending_stream_cmd.is_none()
+                        && let Some(cmd) = streaming_queue.prepare_park()
+                    {
+                        if outbound_stream_tracker
+                            .should_skip_queued_command(&aborted_streams, &cmd)
+                        {
+                            streaming_queue.notify_space();
+                            continue;
+                        }
                         pending_stream_cmd = Some(PendingStreamingCommand::shared(cmd));
                         continue;
                     }
-                    if let Some(record) = reply_slots.pop_ready() {
+                    outbound_stream_tracker
+                        .prune_stale_when_queue_empty(!streaming_queue.has_pending());
+                    if pending_stream_cmd.is_none()
+                        && let Some(record) = reply_slots.pop_ready()
+                    {
                         #[cfg(test)]
                         reply_slots.lease_test_gate().observe_selection();
                         pending_stream_cmd = Some(PendingStreamingCommand::local(
@@ -4996,7 +5221,9 @@ impl LockFreeStreamHandle {
                                         &pending_ordinary_write,
                                         &response_batch,
                                     ),
-                                    ordinary_write_stalled,
+                                    deferred_asks_total_bytes(&deferred_asks)
+                                        .saturating_add(message_read_result_bytes(&result))
+                                        > MAX_DEFERRED_ASK_BYTES,
                                 ) {
                                     AskBudgetAction::Dispatch => {}
                                     AskBudgetAction::Nack => {
@@ -5090,7 +5317,7 @@ impl LockFreeStreamHandle {
                                             ctx.peer_addr,
                                             ctx.session_source,
                                             Some(instance_id),
-                                            ctx.peer_id.as_ref(),
+                                            ctx.authenticated_peer_id.as_deref(),
                                             ctx.response_correlation.as_ref().map(|c| c.as_ref()),
                                             ctx.sync_actor_handler.as_ref().map(|v| &**v),
                                             &mut stream,
@@ -5212,7 +5439,9 @@ impl LockFreeStreamHandle {
                                             &pending_ordinary_write,
                                             &response_batch,
                                         ),
-                                        ordinary_write_stalled,
+                                        deferred_asks_total_bytes(&deferred_asks)
+                                            .saturating_add(message_read_result_bytes(&result))
+                                            > MAX_DEFERRED_ASK_BYTES,
                                     ) {
                                         AskBudgetAction::Dispatch => {}
                                         AskBudgetAction::Nack => {
@@ -5290,7 +5519,7 @@ impl LockFreeStreamHandle {
                                             ctx.peer_addr,
                                             ctx.session_source,
                                             Some(instance_id),
-                                            ctx.peer_id.as_ref(),
+                                            ctx.authenticated_peer_id.as_deref(),
                                             ctx.response_correlation.as_ref().map(|c| c.as_ref()),
                                             ctx.sync_actor_handler.as_ref().map(|v| &**v),
                                             &mut stream,
@@ -5363,10 +5592,10 @@ impl LockFreeStreamHandle {
                         // Wake on new outbound writes even if the socket is currently idle for reads.
                         // Without this, a mostly-write workload (e.g., initial gossip propagation)
                         // can stall until an unrelated read event occurs.
-                        _ = immediate_write_queue.data_notify.notified() => {
+                        _ = immediate_write_queue.data_notify.notified(), if pending_immediate_cmd.is_none() => {
                             pending_immediate_cmd = immediate_write_queue.pop();
                         }
-                        _ = write_queue.data_notify.notified() => {
+                        _ = write_queue.data_notify.notified(), if pending_cmd.is_none() => {
                             pending_cmd = write_queue.pop();
                         }
                         _ = reply_ready_notify.notified() => {
@@ -5391,7 +5620,19 @@ impl LockFreeStreamHandle {
                     }
                 } else {
                     // Pre-park drain; see the read-armed variant above.
-                    if let Some(record) = reply_slots.pop_ready() {
+                    if let Some((stream_id, reason)) =
+                        outbound_stream_tracker.take_ready_wire_abort(&aborted_streams)
+                    {
+                        pending_stream_cmd =
+                            Some(PendingStreamingCommand::local(StreamingCommand::Abort {
+                                stream_id,
+                                reason,
+                            }));
+                        continue;
+                    }
+                    if pending_stream_cmd.is_none()
+                        && let Some(record) = reply_slots.pop_ready()
+                    {
                         #[cfg(test)]
                         reply_slots.lease_test_gate().observe_selection();
                         pending_stream_cmd = Some(PendingStreamingCommand::local(
@@ -5402,28 +5643,42 @@ impl LockFreeStreamHandle {
                         ));
                         continue;
                     }
-                    if let Some(cmd) = immediate_write_queue.prepare_park() {
+                    if pending_immediate_cmd.is_none()
+                        && let Some(cmd) = immediate_write_queue.prepare_park()
+                    {
                         pending_immediate_cmd = Some(cmd);
                         continue;
                     }
-                    if let Some(cmd) = write_queue.prepare_park() {
+                    if pending_cmd.is_none()
+                        && let Some(cmd) = write_queue.prepare_park()
+                    {
                         pending_cmd = Some(cmd);
                         continue;
                     }
-                    if let Some(cmd) = streaming_queue.prepare_park() {
+                    if pending_stream_cmd.is_none()
+                        && let Some(cmd) = streaming_queue.prepare_park()
+                    {
+                        if outbound_stream_tracker
+                            .should_skip_queued_command(&aborted_streams, &cmd)
+                        {
+                            streaming_queue.notify_space();
+                            continue;
+                        }
                         pending_stream_cmd = Some(PendingStreamingCommand::shared(cmd));
                         continue;
                     }
+                    outbound_stream_tracker
+                        .prune_stale_when_queue_empty(!streaming_queue.has_pending());
                     let reply_ready_notify = reply_slots.notify();
                     tokio::select! {
                         _ = reply_ready_notify.notified() => {}
                         _ = streaming_queue.data_notify.notified() => {
                             // Wake on streaming commands; drained at the top of the loop.
                         }
-                        _ = immediate_write_queue.data_notify.notified() => {
+                        _ = immediate_write_queue.data_notify.notified(), if pending_immediate_cmd.is_none() => {
                             pending_immediate_cmd = immediate_write_queue.pop();
                         }
-                        _ = write_queue.data_notify.notified() => {
+                        _ = write_queue.data_notify.notified(), if pending_cmd.is_none() => {
                             pending_cmd = write_queue.pop();
                         }
                         // See the read-armed variant above: this consumer
@@ -6200,78 +6455,87 @@ impl LockFreeStreamHandle {
         // handle, and for this same handle once identified.
         self.wait_until_identified().await?;
 
-        // `route_bind_gate` serializes all routed asks, and `outbound_routes`
-        // has no other mutator (the IO/parse path uses the separate inbound
-        // table) — this is the serialization of bind publication with routed
-        // asks. A second `write_routed_actor_ask` therefore cannot observe a
-        // route until this holder drops the gate. On cancellation, locals drop
-        // in reverse declaration order: the R-3 bind guard (declared below)
-        // runs `remove_unbound` BEFORE `_route_guard` releases the gate, so the
-        // next ask sees the route gone and re-binds rather than reusing a
-        // stale `needs_bind == false` slot.
-        let _route_guard = self.route_bind_gate.lock().await;
         let route = crate::route_interning::RouteKey {
             actor_id,
             type_hash,
         };
-        let Some((route_slot, needs_bind)) = self.outbound_routes.slot_for(route) else {
-            // The connection-local slot space is exhausted (either the
-            // MAX_ROUTES_PER_CONNECTION cap, or, vanishingly rarely, the
-            // slot-id counter itself). Slots are never unilaterally recycled:
-            // the peer only learns a slot is free via an explicit unbind it
-            // acknowledges, and no such handshake exists today, so evicting
-            // one here could hand a still-referenced id to a new
-            // (actor_id, type_hash) and let the peer misroute a compact
-            // frame to the wrong actor. Falling back to the uncompact
-            // `ActorAsk` frame is always safe instead: it carries actor_id
-            // and type_hash directly and needs no connection-local slot at
-            // all, so this ask (and every later one on this connection) still
-            // succeeds rather than the connection being torn down.
-            //
-            // This frame's header is `ACTOR_ASK_HEADER_LEN` (28 bytes), wider
-            // than the `ROUTED_ACTOR_ASK_HEADER_LEN` (12 bytes) the pre-check
-            // above allowed for -- re-check precisely against this branch's
-            // real overhead before spending a header build on a payload that
-            // would still exceed `max_message_size` once framed.
-            crate::framing::reject_oversize_for_inline_send(
-                crate::framing::ACTOR_ASK_HEADER_LEN,
-                payload.len(),
-                self.max_message_size,
-            )?;
-            let header = crate::framing::try_write_actor_ask_header(
+        // Fast lock-free path (`REMOTE-2`): if `route` has already had its
+        // `RouteBind` frame committed onto the ordered write queue, skip
+        // `route_bind_gate` completely so concurrent steady-state asks do not
+        // serialize across `.await`.
+        if let Some(route_slot) = self
+            .committed_outbound_routes
+            .read_sync(&route, |_, slot| *slot)
+        {
+            let header = crate::framing::try_write_routed_actor_ask_header(
                 correlation_id,
-                actor_id,
-                type_hash,
+                route_slot,
                 payload.len(),
             )?;
             return self
-                .write_header_and_payload_ask_inline32(header, payload)
+                .write_header_and_payload_ask_inline(header, 16, payload)
                 .await;
-        };
-        if needs_bind {
-            let bind = crate::framing::write_route_bind_header(route_slot, actor_id, type_hash);
-            // R-3: arm an RAII rollback for the fresh allocation. If this future
-            // is dropped while the bind enqueue below is parked on a full write
-            // queue (routine under load — every ask is timeout-wrapped), the
-            // guard's Drop removes the route so the next ask re-emits RouteBind
-            // instead of sending RoutedActorAsk for a slot the peer never
-            // learned ("unknown route slot" -> connection teardown). Disarmed
-            // only after the enqueue returns Ok — that is the commit point; the
-            // writer task owns retry/teardown beyond it.
-            let mut bind_guard = crate::route_interning::UnboundRouteGuard::new(
-                self.outbound_routes.as_ref(),
-                route_slot,
-                route,
-            );
-            if let Err(error) = self
-                .write_trusted_bytes_control(bytes::Bytes::copy_from_slice(&bind))
-                .await
-            {
-                // guard drops armed -> remove_unbound(route_slot, route)
-                return Err(error);
-            }
-            bind_guard.disarm();
         }
+
+        // Slow path (first use of this route on this connection): serialize
+        // `RouteBind` allocation + enqueue on `route_bind_gate`. A slot is
+        // published into `committed_outbound_routes` ONLY AFTER `RouteBind`
+        // enqueue returns `Ok(())`, so no concurrent ask can emit a
+        // `RoutedActorAsk` before `RouteBind` enters the ordered write queue,
+        // and cancellation/error rolls back `outbound_routes` via
+        // `UnboundRouteGuard` before dropping `_route_guard`.
+        let route_slot = {
+            let _route_guard = self.route_bind_gate.lock().await;
+            if let Some(route_slot) = self
+                .committed_outbound_routes
+                .read_sync(&route, |_, slot| *slot)
+            {
+                route_slot
+            } else {
+                let Some((route_slot, needs_bind)) = self.outbound_routes.slot_for(route) else {
+                    drop(_route_guard);
+                    // The connection-local slot space is exhausted (either the
+                    // MAX_ROUTES_PER_CONNECTION cap, or, vanishingly rarely, the
+                    // slot-id counter itself). Fall back to the uncompact
+                    // `ActorAsk` frame after re-checking against its wider header.
+                    crate::framing::reject_oversize_for_inline_send(
+                        crate::framing::ACTOR_ASK_HEADER_LEN,
+                        payload.len(),
+                        self.max_message_size,
+                    )?;
+                    let header = crate::framing::try_write_actor_ask_header(
+                        correlation_id,
+                        actor_id,
+                        type_hash,
+                        payload.len(),
+                    )?;
+                    return self
+                        .write_header_and_payload_ask_inline32(header, payload)
+                        .await;
+                };
+                if needs_bind {
+                    let bind =
+                        crate::framing::write_route_bind_header(route_slot, actor_id, type_hash);
+                    let mut bind_guard = crate::route_interning::UnboundRouteGuard::new(
+                        self.outbound_routes.as_ref(),
+                        route_slot,
+                        route,
+                    );
+                    if let Err(error) = self
+                        .write_trusted_bytes_control(bytes::Bytes::copy_from_slice(&bind))
+                        .await
+                    {
+                        // guard drops armed -> remove_unbound(route_slot, route)
+                        return Err(error);
+                    }
+                    bind_guard.disarm();
+                }
+                let _ = self
+                    .committed_outbound_routes
+                    .upsert_sync(route, route_slot);
+                route_slot
+            }
+        };
         let header = crate::framing::try_write_routed_actor_ask_header(
             correlation_id,
             route_slot,
@@ -6279,6 +6543,91 @@ impl LockFreeStreamHandle {
         )?;
         self.write_header_and_payload_ask_inline(header, 16, payload)
             .await
+    }
+
+    /// Non-blocking ask NACK enqueue for `io_task`-originated protocol replies.
+    /// Routes through `immediate_write_queue` first (with non-blocking fallback
+    /// to `write_queue`) so `io_task` never self-deadlocks awaiting
+    /// `write_queue.push().await`.
+    pub(crate) fn try_write_ask_nack_immediate(
+        &self,
+        correlation_id: u32,
+        reason: crate::framing::AskNackReason,
+    ) -> Result<()> {
+        let header = crate::framing::write_ask_nack_header(correlation_id, reason);
+        let frame = bytes::Bytes::copy_from_slice(&header);
+        match self.enqueue_immediate_write_nonblocking(WritePayload::TrustedFrame(frame.clone())) {
+            Ok(()) => Ok(()),
+            Err(GossipError::WriteQueueFull) => {
+                self.enqueue_write_nonblocking(WritePayload::TrustedFrame(frame))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Non-blocking inline response enqueue for `io_task`-originated protocol
+    /// replies (`immediate_write_queue` first, non-blocking `write_queue`
+    /// fallback).
+    pub(crate) fn try_write_inline_response_immediate(
+        &self,
+        correlation_id: u32,
+        payload: bytes::Bytes,
+    ) -> Result<()> {
+        let header = crate::framing::try_write_ask_response_header(
+            crate::MessageType::Response,
+            correlation_id,
+            payload.len(),
+        )?;
+        match self.enqueue_immediate_write_nonblocking(WritePayload::HeaderInline {
+            header,
+            header_len: 16,
+            payload: payload.clone(),
+        }) {
+            Ok(()) => Ok(()),
+            Err(GossipError::WriteQueueFull) => {
+                self.enqueue_write_nonblocking(WritePayload::HeaderInline {
+                    header,
+                    header_len: 16,
+                    payload,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Non-blocking pooled inline response enqueue for `io_task`-originated
+    /// protocol replies (`immediate_write_queue` first, non-blocking fallback).
+    pub(crate) fn try_write_pooled_response_immediate(
+        &self,
+        correlation_id: u32,
+        payload: crate::typed::PooledPayload,
+        prefix: Option<[u8; 16]>,
+        payload_len: usize,
+    ) -> Result<()> {
+        let header = crate::framing::try_write_ask_response_header(
+            crate::MessageType::Response,
+            correlation_id,
+            payload_len,
+        )?;
+        let prefix_len = prefix.map(|p| p.len() as u8).unwrap_or(0);
+        let cmd = WritePayload::HeaderInlinePooled {
+            header,
+            header_len: 16,
+            prefix,
+            prefix_len,
+            payload,
+        };
+        match self.submit_payload(
+            &self.immediate_write_queue,
+            cmd,
+            WriteCommand::ImmediatePayload,
+        )? {
+            None => Ok(()),
+            Some(WriteCommand::ImmediatePayload(payload)) => {
+                self.enqueue_write_nonblocking(payload)
+            }
+            Some(_) => Err(GossipError::WriteQueueFull),
+        }
     }
 
     pub async fn write_bytes_control(&self, data: bytes::Bytes) -> Result<()> {
@@ -6796,6 +7145,7 @@ impl LockFreeStreamHandle {
     /// producer (producers wait on `space_notify`).
     fn signal_shutdown(&self) {
         self.shutdown_signal.store(true, Ordering::Release);
+        self.exit_notify.notify_waiters();
         self.write_queue.wake_consumer();
         self.streaming_queue.wake_consumer();
     }
@@ -7144,27 +7494,43 @@ impl LockFreeStreamHandle {
     }
 
     /// Cold-path cancellation for a partially queued V5 stream.
+    ///
+    /// Recorded in the bounded out-of-band `aborted_streams` table rather than
+    /// pushed onto `write_queue`, so `StreamAbort` can never overtake queued
+    /// `StreamStart`/`StreamData` frames sitting in `streaming_queue`.
     pub async fn abort_stream(&self, stream_id: u32, reason: u32) -> Result<()> {
-        self.write_trusted_bytes_control(bytes::Bytes::copy_from_slice(
-            &crate::framing::write_stream_abort_header(stream_id, reason),
-        ))
-        .await
+        if self.exit_flag.load(Ordering::Acquire) {
+            return Err(GossipError::ConnectionClosed(self.addr));
+        }
+        if self.shutdown_signal.load(Ordering::Acquire) {
+            return Err(GossipError::Shutdown);
+        }
+        if !self.aborted_streams.record(stream_id, reason) {
+            return Err(GossipError::WriteQueueFull);
+        }
+        self.streaming_queue.wake_consumer();
+        Ok(())
     }
 
-    /// Drop-safe cancellation for a partially queued V5 stream.
+    /// Drop-safe out-of-band cancellation for a partially queued V5 stream.
     ///
-    /// The abort uses the same FIFO as stream chunks, so it is ordered after
-    /// every chunk accepted before cancellation. If that FIFO cannot accept an
-    /// abort, shut the transport down: a closed socket releases the peer's
-    /// reassembly immediately, whereas silently losing the abort leaks it for
-    /// the idle timeout.
+    /// Records `(stream_id, reason)` in the bounded out-of-band `aborted_streams`
+    /// table and wakes the writer via `streaming_queue.wake_consumer()` without
+    /// pushing onto `streaming_queue` (which may be full) and without calling
+    /// `signal_shutdown()`. If `StreamStart` has not yet reached the wire, the
+    /// writer drops all queued chunks with zero wire traffic; if `StreamStart`
+    /// already reached the wire, the writer skips remaining chunks and emits
+    /// one `StreamAbort` at the next frame boundary in exact causal order.
     fn try_abort_stream(&self, stream_id: u32, reason: u32) {
-        if self
-            .streaming_queue
-            .try_push(StreamingCommand::Abort { stream_id, reason })
-            .is_err()
-        {
-            self.signal_shutdown();
+        if self.aborted_streams.record(stream_id, reason) {
+            self.streaming_queue.wake_consumer();
+        } else {
+            warn!(
+                peer = %self.addr,
+                stream_id,
+                reason,
+                "out-of-band aborted_streams table full; dropping duplicate stream abort"
+            );
         }
     }
 
@@ -7476,7 +7842,10 @@ mod route_interning_tests {
             None,
         );
         let stream_id = 7;
-        let start = crate::framing::try_write_stream_request_start_header(stream_id, 1, 1, 2, 3, 1)
+        // Multi-chunk partial stream (2 bytes total, 1 byte in StreamStart):
+        // once StreamStart has reached the wire, dropping StreamAbortGuard
+        // emits StreamAbort after it in causal order.
+        let start = crate::framing::try_write_stream_request_start_header(stream_id, 1, 2, 2, 3, 1)
             .unwrap();
         writer
             .streaming_queue
@@ -7486,12 +7855,13 @@ mod route_interning_tests {
             }))
             .await
             .unwrap();
-        drop(StreamAbortGuard::new(&writer, stream_id));
 
         let mut received_start = vec![0u8; start.len() + 1];
         peer.read_exact(&mut received_start).await.unwrap();
         assert_eq!(&received_start[..start.len()], &start);
         assert_eq!(&received_start[start.len()..], b"x");
+
+        drop(StreamAbortGuard::new(&writer, stream_id));
 
         let expected_abort = crate::framing::write_stream_abort_header(stream_id, 1);
         let mut abort =
@@ -10003,6 +10373,1018 @@ mod write_payload_length_mismatch_tests {
             .expect("matching declared and actual lengths must be accepted");
         writer.shutdown();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
+    }
+}
+
+#[cfg(test)]
+mod qa_r3_writer_duplex_control_tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// REMOTE-3: `io_task` must pass `ctx.authenticated_peer_id` (not `ctx.peer_id`)
+    /// into `process_read_result_io` so unauthenticated `peer_id` hints cannot
+    /// spoof `TellContext::authenticated_peer_id()`.
+    #[tokio::test]
+    async fn qa_r3_io_task_uses_authenticated_peer_id_not_peer_id() {
+        struct CaptureTell(std::sync::Mutex<Vec<Option<crate::PeerId>>>);
+        impl crate::registry::ActorTellHandlerSyncContext for CaptureTell {
+            fn handle_actor_tell_sync_context(
+                &self,
+                _actor_id: u64,
+                _type_hash: u32,
+                _payload: crate::AlignedBytes,
+                context: crate::TellContext<'_>,
+            ) -> Result<()> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(context.authenticated_peer_id().cloned());
+                Ok(())
+            }
+        }
+
+        let local_addr: SocketAddr = "127.0.0.1:49331".parse().unwrap();
+        let peer_addr: SocketAddr = "127.0.0.1:49332".parse().unwrap();
+        let registry = Arc::new(crate::registry::GossipRegistry::<()>::new(
+            local_addr,
+            crate::GossipConfig {
+                key_pair: Some(crate::KeyPair::new_for_testing("qa-r3-io-auth-local")),
+                ..Default::default()
+            },
+        ));
+        let captured = Arc::new(CaptureTell(std::sync::Mutex::new(Vec::new())));
+        registry
+            .set_actor_tell_handler_sync_context(captured.clone())
+            .await;
+
+        let spoofed_hint = crate::KeyPair::new_for_testing("qa-r3-spoofed-hint").peer_id();
+        let (io, mut peer) = tokio::io::duplex(4096);
+        // Leave `tell_handler_sync_context` None on ReadContext so the tell
+        // goes through `process_read_result_io` in `io_task`!
+        let ctx = ReadContext {
+            registry_weak: Arc::downgrade(&registry),
+            peer_addr,
+            session_source: peer_addr,
+            peer_id: Some(spoofed_hint),
+            authenticated_peer_id: None,
+            max_message_size: 4096,
+            expected_schema_hash: None,
+            aligned_pool: Arc::new(crate::AlignedBytesPool::default()),
+            inbound_routes: Arc::new(crate::route_interning::RouteTable::new()),
+            response_correlation: None,
+            response_writer: None,
+            tell_handler_sync: None,
+            tell_handler_sync_context: None,
+            ask_immediate_handler_sync: None,
+            ask_handler_sync: None,
+            sync_actor_handler: None,
+            streaming_state_handoff: None,
+        };
+        let (writer, task, _) = LockFreeStreamHandle::new(
+            io,
+            peer_addr,
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            Some(ctx),
+        );
+
+        let hdr = crate::framing::try_write_actor_tell_header(11, 22, 4).unwrap();
+        peer.write_all(&hdr).await.unwrap();
+        peer.write_all(b"test").await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while captured.0.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("tell must be delivered");
+
+        assert_eq!(
+            *captured.0.lock().unwrap(),
+            vec![None],
+            "process_read_result_io must pass authenticated_peer_id (None), not peer_id hint"
+        );
+        writer.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// REMOTE-5: Two peers connected over a tiny duplex both sending large
+    /// ordinary frames simultaneously must make continuous duplex progress
+    /// without hitting a 29.75s stalled-write read blackout or deadlock.
+    #[tokio::test]
+    async fn qa_r3_symmetric_stalled_ordinary_writes_make_duplex_progress() {
+        struct CountTell(Arc<AtomicUsize>);
+        impl crate::registry::ActorTellHandlerSync for CountTell {
+            fn handle_actor_tell_sync(
+                &self,
+                _actor_id: u64,
+                _type_hash: u32,
+                _payload: crate::AlignedBytes,
+            ) -> Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let addr_a: SocketAddr = "127.0.0.1:49333".parse().unwrap();
+        let addr_b: SocketAddr = "127.0.0.1:49334".parse().unwrap();
+        let reg_a = Arc::new(crate::registry::GossipRegistry::<()>::new(
+            addr_a,
+            crate::GossipConfig {
+                key_pair: Some(crate::KeyPair::new_for_testing("qa-r3-duplex-a")),
+                ..Default::default()
+            },
+        ));
+        let reg_b = Arc::new(crate::registry::GossipRegistry::<()>::new(
+            addr_b,
+            crate::GossipConfig {
+                key_pair: Some(crate::KeyPair::new_for_testing("qa-r3-duplex-b")),
+                ..Default::default()
+            },
+        ));
+        let count_a = Arc::new(AtomicUsize::new(0));
+        let count_b = Arc::new(AtomicUsize::new(0));
+        let handler_a = Arc::new(crate::registry::ActorTellHandlerSyncCell::new(Arc::new(
+            CountTell(count_a.clone()),
+        )));
+        let handler_b = Arc::new(crate::registry::ActorTellHandlerSyncCell::new(Arc::new(
+            CountTell(count_b.clone()),
+        )));
+
+        // Tiny 256-byte duplex guarantees both sides stall mid-frame!
+        let (io_a, io_b) = tokio::io::duplex(256);
+        let make_ctx =
+            |reg: &Arc<crate::registry::GossipRegistry<()>>,
+             peer: SocketAddr,
+             handler: Arc<crate::registry::ActorTellHandlerSyncCell>| {
+                ReadContext {
+                    registry_weak: Arc::downgrade(reg),
+                    peer_addr: peer,
+                    session_source: peer,
+                    peer_id: None,
+                    authenticated_peer_id: None,
+                    max_message_size: 1024 * 1024,
+                    expected_schema_hash: None,
+                    aligned_pool: Arc::new(crate::AlignedBytesPool::default()),
+                    inbound_routes: Arc::new(crate::route_interning::RouteTable::new()),
+                    response_correlation: None,
+                    response_writer: None,
+                    tell_handler_sync: Some(handler),
+                    tell_handler_sync_context: None,
+                    ask_immediate_handler_sync: None,
+                    ask_handler_sync: None,
+                    sync_actor_handler: None,
+                    streaming_state_handoff: None,
+                }
+            };
+
+        let (handle_a, task_a, _) = LockFreeStreamHandle::new(
+            io_a,
+            addr_b,
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            Some(make_ctx(&reg_a, addr_b, handler_a)),
+        );
+        let (handle_b, task_b, _) = LockFreeStreamHandle::new(
+            io_b,
+            addr_a,
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            Some(make_ctx(&reg_b, addr_a, handler_b)),
+        );
+
+        const FRAMES: usize = 8;
+        let payload = bytes::Bytes::from(vec![0xABu8; 4096]);
+        let hdr = crate::framing::try_write_actor_tell_header(1, 2, payload.len()).unwrap();
+        let send_all = |h: LockFreeStreamHandle, p: bytes::Bytes| async move {
+            for _ in 0..FRAMES {
+                h.write_header_and_payload_control_inline(hdr, 16, p.clone())
+                    .await
+                    .unwrap();
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                send_all(handle_a.clone(), payload.clone()),
+                send_all(handle_b.clone(), payload),
+            );
+            while count_a.load(Ordering::Relaxed) < FRAMES
+                || count_b.load(Ordering::Relaxed) < FRAMES
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect(
+            "symmetric stalled ordinary writes must complete promptly without deadlock/blackout",
+        );
+
+        handle_a.shutdown();
+        handle_b.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_a).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_b).await;
+    }
+
+    /// REMOTE-5: `signal_shutdown()` must immediately wake BOTH an IO task
+    /// parked on `!identify_ready` AND an IO task parked in the stalled-write
+    /// `select!`.
+    #[tokio::test]
+    async fn qa_r3_shutdown_wakes_identify_gate_and_stalled_ordinary_write_immediately() {
+        // 1) Parked on !identify_ready
+        let (io1, _peer1) = tokio::io::duplex(256);
+        let (handle1, task1, _) = LockFreeStreamHandle::new_with_instance_id(
+            io1,
+            "127.0.0.1:49335".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+            LockFreeStreamHandle::allocate_instance_id(),
+            true,
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        handle1.shutdown();
+        tokio::time::timeout(Duration::from_millis(500), task1)
+            .await
+            .expect("shutdown must immediately wake io_task parked on !identify_ready")
+            .expect("task1 clean exit");
+
+        // 2) Parked in stalled-write select! on a full duplex (peer not reading)
+        let (io2, _peer2) = tokio::io::duplex(64);
+        let (handle2, task2, _) = LockFreeStreamHandle::new(
+            io2,
+            "127.0.0.1:49336".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+        let payload = bytes::Bytes::from(vec![0xCDu8; 4096]);
+        let hdr = crate::framing::try_write_actor_tell_header(1, 2, payload.len()).unwrap();
+        handle2
+            .write_header_and_payload_control_inline(hdr, 16, payload)
+            .await
+            .unwrap();
+        // Give writer time to enter the stalled-write select! (past first 250ms slice)
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        handle2.shutdown();
+        tokio::time::timeout(Duration::from_millis(500), task2)
+            .await
+            .expect("shutdown must immediately wake io_task parked in stalled-write select!")
+            .expect("task2 clean exit");
+    }
+
+    /// REMOTE-5: Stalled-write `select!` must never overwrite an already-staged
+    /// `pending_cmd` or `pending_immediate_cmd` when subsequent frames arrive.
+    #[tokio::test]
+    async fn qa_r3_stalled_ordinary_write_never_drops_pending_cmd_or_immediate_cmd() {
+        let (io, mut peer) = tokio::io::duplex(64);
+        let (handle, task, _) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:49337".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+
+        let make_tell = |actor_id: u64, body: &[u8]| {
+            let hdr = crate::framing::try_write_actor_tell_header(actor_id, 1, body.len()).unwrap();
+            (hdr, bytes::Bytes::copy_from_slice(body))
+        };
+
+        // 0) Stall the writer mid-frame on a 512-byte tell over a 64-byte duplex.
+        let (h0, p0) = make_tell(100, &[0x11u8; 512]);
+        handle
+            .write_header_and_payload_control_inline(h0, 16, p0)
+            .await
+            .unwrap();
+        // Wait until writer enters the stalled-write select!
+        tokio::time::sleep(Duration::from_millis(320)).await;
+
+        // Enqueue 3 normal frames and 3 immediate frames while stalled, with pauses
+        // so the stalled-write select! wakes on each one and tries to overwrite
+        // `pending_cmd` / `pending_immediate_cmd` if unguarded.
+        for i in 1..=3u64 {
+            let (h, p) = make_tell(200 + i, &[i as u8; 8]);
+            handle
+                .write_header_and_payload_control_inline(h, 16, p)
+                .await
+                .unwrap();
+            handle.write_queue.wake_consumer();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        for i in 1..=3u64 {
+            let (h, p) = make_tell(300 + i, &[10 + i as u8; 8]);
+            handle
+                .write_identifying_gossip_inline(h, 16, p)
+                .await
+                .unwrap();
+            handle.immediate_write_queue.wake_consumer();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Now drain ALL 7 frames from the peer side and verify none were dropped!
+        let mut received_actors = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for _ in 0..7 {
+                let mut hdr = [0u8; crate::framing::ACTOR_TELL_FRAME_HEADER_LEN];
+                peer.read_exact(&mut hdr).await.unwrap();
+                let control = crate::framing::decode_control(hdr[..4].try_into().unwrap()).unwrap();
+                assert_eq!(control.kind, crate::framing::WireKind::ActorTell);
+                let actor_id = u64::from_be_bytes(hdr[4..12].try_into().unwrap());
+                let body_len = control.body_len - crate::framing::ACTOR_TELL_HEADER_LEN;
+                let mut body = vec![0u8; body_len];
+                peer.read_exact(&mut body).await.unwrap();
+                received_actors.push(actor_id);
+            }
+        })
+        .await
+        .expect("all 7 frames (stalled + 3 normal + 3 immediate) must arrive without silent drops");
+
+        assert_eq!(received_actors[0], 100);
+        // Immediate frames drain ahead of normal frames once stalled write completes,
+        // and every single one of 301..=303 and 201..=203 must be present in order.
+        let mut imm: Vec<u64> = received_actors
+            .iter()
+            .copied()
+            .filter(|id| (301..=303).contains(id))
+            .collect();
+        let mut norm: Vec<u64> = received_actors
+            .iter()
+            .copied()
+            .filter(|id| (201..=203).contains(id))
+            .collect();
+        assert_eq!(imm, vec![301, 302, 303], "no immediate frame dropped");
+        assert_eq!(norm, vec![201, 202, 203], "no normal frame dropped");
+        imm.clear();
+        norm.clear();
+
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// REMOTE-5: `bounded_stream_flush` must treat an I/O error from
+    /// `stream.flush()` as `AutoFlushOutcome::TearDown`, NOT `Completed`.
+    #[tokio::test]
+    async fn qa_r3_bounded_stream_flush_treats_io_error_as_teardown() {
+        struct FailingFlushStream;
+        impl AsyncWrite for FailingFlushStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "flush broken pipe",
+                )))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut s = FailingFlushStream;
+        let mut write_wedged = None;
+        let mut flush_wedged = None;
+        let outcome = bounded_stream_flush(&mut s, &mut write_wedged, &mut flush_wedged).await;
+        assert!(
+            matches!(outcome, AutoFlushOutcome::TearDown),
+            "bounded_stream_flush must return TearDown on flush I/O error"
+        );
+    }
+
+    /// REMOTE-3 / REMOTE-5 / A3: Queue-full stream cancellation must NEVER call
+    /// `signal_shutdown()` and must emit `StreamAbort` in causal order after
+    /// `StreamStart` while skipping remaining queued `StreamData` chunks.
+    #[tokio::test]
+    async fn qa_r3_queue_full_stream_abort_never_shuts_down_connection() {
+        let (io, mut peer) = tokio::io::duplex(256);
+        let (writer, task, _) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:49338".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default().with_write_queue_capacity(64),
+            None,
+            None,
+        );
+
+        let stream_id = 17u32;
+        let total_size = 100 * 64u32;
+        let start_hdr = crate::framing::try_write_stream_request_start_header(
+            stream_id, 1, total_size, 2, 3, 64,
+        )
+        .unwrap();
+        writer
+            .streaming_queue
+            .push(StreamingCommand::VectoredWrite(VectoredSendItem {
+                header: InlineFrameHeader::from_array(start_hdr),
+                payload: bytes::Bytes::from(vec![0xAAu8; 64]),
+            }))
+            .await
+            .unwrap();
+
+        // Read StreamStart so we know it has reached the wire.
+        let mut got_start = vec![0u8; start_hdr.len() + 64];
+        peer.read_exact(&mut got_start).await.unwrap();
+        assert_eq!(&got_start[..start_hdr.len()], &start_hdr);
+
+        // Now fill the entire streaming_queue with StreamData chunks (large enough to
+        // stall the 256-byte duplex so try_push returns Full).
+        let mut chunk_idx = 1u32;
+        loop {
+            let hdr =
+                crate::framing::try_write_stream_data_header(false, stream_id, chunk_idx, 512)
+                    .unwrap();
+            match writer
+                .streaming_queue
+                .try_push(StreamingCommand::VectoredWrite(VectoredSendItem {
+                    header: InlineFrameHeader::from_array(hdr),
+                    payload: bytes::Bytes::from(vec![0xBBu8; 512]),
+                })) {
+                Ok(()) => chunk_idx += 1,
+                Err(StreamingTryPushError::Full(_)) => break,
+                Err(StreamingTryPushError::Closed(_)) => panic!("queue unexpectedly closed"),
+            }
+        }
+
+        // Cancel the stream while streaming_queue is 100% FULL!
+        drop(StreamAbortGuard::new(&writer, stream_id));
+        assert!(
+            !writer.shutdown_signal.load(Ordering::Acquire),
+            "cancelling a backpressured stream on a full streaming_queue must NOT shut down the connection"
+        );
+
+        // Queue a follow-up normal tell to prove the connection remains alive.
+        let follow_hdr = crate::framing::try_write_actor_tell_header(99, 88, 5).unwrap();
+        writer
+            .write_header_and_payload_control_inline(
+                follow_hdr,
+                16,
+                bytes::Bytes::from_static(b"alive"),
+            )
+            .await
+            .expect("connection must remain open after stream abort");
+
+        // Drain frames from peer: at most 1 in-flight StreamData frame (if writer had
+        // already started writing it), then StreamAbort(17), then NEVER another
+        // StreamData(17), and finally the follow-up ActorTell(99)!
+        let mut saw_abort = false;
+        let mut saw_follow = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !saw_follow {
+                let mut ctrl_bytes = [0u8; 4];
+                peer.read_exact(&mut ctrl_bytes).await.unwrap();
+                let control = crate::framing::decode_control(ctrl_bytes).unwrap();
+                let mut body = vec![0u8; control.body_len];
+                peer.read_exact(&mut body).await.unwrap();
+                match control.kind {
+                    crate::framing::WireKind::StreamData => {
+                        let sid = u32::from_be_bytes(body[..4].try_into().unwrap());
+                        assert!(
+                            !saw_abort || sid != stream_id,
+                            "no StreamData for aborted stream_id may follow StreamAbort"
+                        );
+                    }
+                    crate::framing::WireKind::StreamAbort => {
+                        let sid = u32::from_be_bytes(body[..4].try_into().unwrap());
+                        assert_eq!(sid, stream_id);
+                        assert!(!saw_abort, "StreamAbort must be emitted at most once");
+                        saw_abort = true;
+                    }
+                    crate::framing::WireKind::ActorTell => {
+                        let actor = u64::from_be_bytes(body[..8].try_into().unwrap());
+                        assert_eq!(actor, 99);
+                        saw_follow = true;
+                    }
+                    other => panic!("unexpected frame kind {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("must observe StreamAbort and follow-up ActorTell");
+        assert!(
+            saw_abort,
+            "must emit StreamAbort after StreamStart reached wire"
+        );
+
+        writer.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// REMOTE-3 / REMOTE-5: If an outbound stream is aborted BEFORE its
+    /// `StreamStart` reaches the wire, the writer skips its chunks with ZERO
+    /// wire traffic (neither `StreamStart` nor `StreamAbort` is sent).
+    #[tokio::test(flavor = "current_thread")]
+    async fn qa_r3_unstarted_aborted_stream_emits_zero_wire_traffic() {
+        let (io, mut peer) = tokio::io::duplex(1024);
+        let (writer, task, _) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:49339".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+
+        // Current-thread: enqueue StreamStart, StreamData, and abort BEFORE
+        // yielding to the writer task, so StreamStart has NOT hit the wire yet.
+        let stream_id = 33u32;
+        let start_hdr =
+            crate::framing::try_write_stream_request_start_header(stream_id, 1, 16, 2, 3, 8)
+                .unwrap();
+        let data_hdr =
+            crate::framing::try_write_stream_data_header(false, stream_id, 1, 8).unwrap();
+        writer
+            .streaming_queue
+            .try_push(StreamingCommand::VectoredWrite(VectoredSendItem {
+                header: InlineFrameHeader::from_array(start_hdr),
+                payload: bytes::Bytes::from_static(b"12345678"),
+            }))
+            .unwrap();
+        writer
+            .streaming_queue
+            .try_push(StreamingCommand::VectoredWrite(VectoredSendItem {
+                header: InlineFrameHeader::from_array(data_hdr),
+                payload: bytes::Bytes::from_static(b"abcdefgh"),
+            }))
+            .unwrap();
+        drop(StreamAbortGuard::new(&writer, stream_id));
+
+        // Follow with a normal tell; it must be the VERY FIRST frame on the wire!
+        let tell_hdr = crate::framing::try_write_actor_tell_header(77, 1, 2).unwrap();
+        writer
+            .write_header_and_payload_control_inline(tell_hdr, 16, bytes::Bytes::from_static(b"ok"))
+            .await
+            .unwrap();
+
+        let mut ctrl_bytes = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut ctrl_bytes))
+            .await
+            .expect("follow-up tell must arrive")
+            .unwrap();
+        let control = crate::framing::decode_control(ctrl_bytes).unwrap();
+        assert_eq!(
+            control.kind,
+            crate::framing::WireKind::ActorTell,
+            "unstarted aborted stream must emit zero wire frames; got {control:?}"
+        );
+
+        writer.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// REMOTE-5: `LeasedResponseStage::WritingTerminal` must stream terminal
+    /// payloads that exceed `max_message_size - ASK_RESPONSE_HEADER_LEN` via V5
+    /// `StreamResponseStart`/`StreamResponseData` instead of framing an illegal
+    /// oversized inline response that tears down the peer's reader.
+    #[tokio::test]
+    async fn qa_r3_oversized_terminal_lease_streams_without_peer_teardown() {
+        let addr: SocketAddr = "127.0.0.1:49340".parse().unwrap();
+        let exit_notify = Arc::new(Notify::new());
+        let slots = crate::connection_pool::reply_slots::ReplySlots::new(1, addr, exit_notify);
+        let jobs = Arc::new(tokio::sync::Semaphore::new(1));
+        let bytes = Arc::new(tokio::sync::Semaphore::new(1024));
+        let terminal_bytes = vec![0x7Eu8; 600];
+        let record = slots
+            .try_reserve(
+                4242,
+                1024,
+                Arc::new(crate::ReplyPayload::copy_from_slice(&terminal_bytes)),
+                jobs.try_acquire_owned().expect("job permit"),
+                bytes.try_acquire_many_owned(1024).expect("byte permit"),
+            )
+            .expect("reserve lease slot");
+        record.cancel();
+
+        let (mut writer_io, mut reader_io) = tokio::io::duplex(4096);
+        let mut pending = PendingStreamingCommand::local(StreamingCommand::LeasedResponse(
+            Box::new(LeasedResponse {
+                record: record.clone(),
+                stage: LeasedResponseStage::Reserved,
+            }),
+        ));
+        let next_stream_id = AtomicU32::new(1);
+        let max_message_size = 256; // 600 + 12 > 256 -> MUST stream!
+
+        let write_task = tokio::spawn(async move {
+            loop {
+                let (_, complete) = write_streaming_command_slice_with_context(
+                    &mut writer_io,
+                    &mut pending,
+                    STREAMING_THRESHOLD,
+                    max_message_size,
+                    &next_stream_id,
+                )
+                .await
+                .expect("oversized terminal lease must stream cleanly");
+                if complete {
+                    break;
+                }
+            }
+        });
+
+        let ctx = ReadContext {
+            authenticated_peer_id: None,
+            streaming_state_handoff: None,
+            registry_weak: std::sync::Weak::new(),
+            peer_addr: addr,
+            session_source: addr,
+            peer_id: None,
+            max_message_size,
+            expected_schema_hash: None,
+            aligned_pool: Arc::new(crate::AlignedBytesPool::default()),
+            inbound_routes: Arc::new(crate::route_interning::RouteTable::new()),
+            response_correlation: None,
+            response_writer: None,
+            tell_handler_sync: None,
+            tell_handler_sync_context: None,
+            ask_immediate_handler_sync: None,
+            ask_handler_sync: None,
+            sync_actor_handler: None,
+        };
+        let mut read_state = ReadState::new();
+        let mut streams = crate::protocol::StreamingState::new();
+        let mut assembled = None;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while assembled.is_none() {
+                if let Some(msg) = read_message_step(
+                    &mut reader_io,
+                    &mut read_state,
+                    &ctx,
+                    &mut streams,
+                )
+                .await
+                .expect("peer reader must accept streamed terminal lease without MessageTooLarge")
+                {
+                    assembled = Some(msg);
+                }
+            }
+        })
+        .await
+        .expect("streamed terminal lease must assemble");
+        write_task.await.unwrap();
+
+        match assembled.unwrap() {
+            crate::handle::MessageReadResult::Response {
+                correlation_id,
+                payload,
+            } => {
+                assert_eq!(correlation_id, 4242);
+                assert_eq!(payload.as_ref(), terminal_bytes.as_slice());
+            }
+            other => panic!("expected Response, got {other:?}"),
+        }
+    }
+
+    /// REMOTE-5: `deferred_asks` must enforce a byte budget (`MAX_DEFERRED_ASK_BYTES`)
+    /// alongside `DEFERRED_ASK_CAP` so large deferred asks are NACKed instead of
+    /// retaining gigabytes.
+    #[test]
+    fn qa_r3_deferred_asks_enforce_byte_budget() {
+        let pool = Arc::new(crate::AlignedBytesPool::default());
+        let mut deferred = std::collections::VecDeque::new();
+        let mut queue = LocalStreamingQueue::new();
+        // Each ask carries 16 MiB: 2 fit within 32 MiB, the 3rd must overflow to NACK.
+        let make_big_ask = |corr: u32| crate::handle::MessageReadResult::Actor {
+            msg_type: crate::MessageType::ActorAsk as u8,
+            correlation_id: corr,
+            actor_id: 1,
+            type_hash: 2,
+            request_id: None,
+            schema_hash: None,
+            payload: crate::AlignedBytes::from_pooled_slice(
+                &vec![0u8; 16 * 1024 * 1024],
+                pool.clone(),
+            ),
+        };
+
+        park_deferred_ask(&mut deferred, make_big_ask(1), &mut queue, 0).unwrap();
+        park_deferred_ask(&mut deferred, make_big_ask(2), &mut queue, 0).unwrap();
+        assert_eq!(deferred.len(), 2);
+        assert_eq!(queue.pending_ask_nack_count(), 0);
+
+        park_deferred_ask(&mut deferred, make_big_ask(3), &mut queue, 0).unwrap();
+        assert_eq!(
+            deferred.len(),
+            2,
+            "3rd 16 MiB ask exceeds 32 MiB byte budget and must not be deferred"
+        );
+        assert_eq!(
+            queue.pending_ask_nack_count(),
+            1,
+            "ask exceeding deferred byte budget must be NACKed"
+        );
+    }
+
+    /// REMOTE-2: Once a route is committed in `write_routed_actor_ask`,
+    /// steady-state concurrent asks on that route must bypass `route_bind_gate`
+    /// completely instead of serializing across `.await`.
+    #[tokio::test]
+    async fn qa_r3_committed_route_bypasses_route_bind_gate() {
+        let (io, mut peer) = tokio::io::duplex(4096);
+        let (writer, task, _) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:49341".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+
+        // First ask binds and commits route (10, 20).
+        writer
+            .write_routed_actor_ask(1, 10, 20, bytes::Bytes::from_static(b"first"))
+            .await
+            .unwrap();
+
+        // Hold route_bind_gate (simulating another task mid-bind on a different route).
+        let _gate = writer.route_bind_gate.lock().await;
+
+        // Second ask on already-committed route (10, 20) MUST succeed immediately!
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            writer.write_routed_actor_ask(2, 10, 20, bytes::Bytes::from_static(b"second")),
+        )
+        .await
+        .expect("committed route must bypass route_bind_gate without blocking")
+        .expect("committed route write must succeed");
+
+        // Verify peer receives RouteBind -> RoutedActorAsk(1) -> RoutedActorAsk(2).
+        let mut kinds = Vec::new();
+        for _ in 0..3 {
+            let mut ctrl = [0u8; 4];
+            peer.read_exact(&mut ctrl).await.unwrap();
+            let c = crate::framing::decode_control(ctrl).unwrap();
+            let mut body = vec![0u8; c.body_len];
+            peer.read_exact(&mut body).await.unwrap();
+            kinds.push(c.kind);
+        }
+        assert_eq!(
+            kinds,
+            vec![
+                crate::framing::WireKind::RouteBind,
+                crate::framing::WireKind::RoutedActorAsk,
+                crate::framing::WireKind::RoutedActorAsk,
+            ]
+        );
+
+        drop(_gate);
+        writer.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// REMOTE-2 / P-11: `OwnedChunks` and `write_chunks_once`/`poll_pending_ordinary`
+    /// with >64 chunks and tiny partial writes must produce byte-exact output.
+    #[tokio::test]
+    async fn qa_r3_owned_chunks_and_ordinary_chunks_over_64_write_exact_bytes() {
+        struct ShortWriter {
+            max_per_write: usize,
+            out: Vec<u8>,
+        }
+        impl AsyncWrite for ShortWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                let take = buf.len().min(self.max_per_write);
+                self.out.extend_from_slice(&buf[..take]);
+                Poll::Ready(Ok(take))
+            }
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bufs: &[std::io::IoSlice<'_>],
+            ) -> Poll<std::io::Result<usize>> {
+                let mut budget = self.max_per_write;
+                let mut written = 0usize;
+                for slice in bufs {
+                    if budget == 0 {
+                        break;
+                    }
+                    let take = slice.len().min(budget);
+                    self.out.extend_from_slice(&slice[..take]);
+                    written += take;
+                    budget -= take;
+                }
+                Poll::Ready(Ok(written))
+            }
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let chunks: Vec<bytes::Bytes> = (0..100u8)
+            .map(|i| bytes::Bytes::from(vec![i; 13]))
+            .collect();
+        let expected: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+
+        // 1) StreamingCommand::OwnedChunks
+        let mut sw1 = ShortWriter {
+            max_per_write: 7,
+            out: Vec::new(),
+        };
+        let mut pending =
+            PendingStreamingCommand::local(StreamingCommand::OwnedChunks(chunks.clone()));
+        loop {
+            let (_, done) = write_streaming_command_slice(&mut sw1, &mut pending)
+                .await
+                .unwrap();
+            if done {
+                break;
+            }
+        }
+        assert_eq!(sw1.out, expected);
+
+        // 2) PendingOrdinaryWrite::Chunks via poll_pending_ordinary_nowait
+        let mut sw2 = ShortWriter {
+            max_per_write: 19,
+            out: Vec::new(),
+        };
+        let mut ord = PendingOrdinaryWrite::Chunks { chunks, offset: 0 };
+        loop {
+            match poll_pending_ordinary_nowait(&mut sw2, &mut ord).await {
+                OrdinaryWriteProgress::Complete(_) => break,
+                OrdinaryWriteProgress::Partial(n) => assert!(n > 0),
+                OrdinaryWriteProgress::Failed => panic!("unexpected failure"),
+            }
+        }
+        assert_eq!(sw2.out, expected);
+    }
+
+    /// REMOTE-5: While `pending_ordinary_write` is stalled on an unread duplex
+    /// past `STREAM_WRITE_SLICE_TIMEOUT` (so `stream_write_wedged_since` is
+    /// armed), inbound frames from the peer must STILL be read and delivered
+    /// immediately (no 29.75s read blackout).
+    #[tokio::test]
+    async fn qa_r3_stalled_write_processes_inbound_reads_without_29s_blackout() {
+        struct CountTell(Arc<AtomicUsize>);
+        impl crate::registry::ActorTellHandlerSync for CountTell {
+            fn handle_actor_tell_sync(
+                &self,
+                _actor_id: u64,
+                _type_hash: u32,
+                _payload: crate::AlignedBytes,
+            ) -> Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let local_addr: SocketAddr = "127.0.0.1:49342".parse().unwrap();
+        let peer_addr: SocketAddr = "127.0.0.1:49343".parse().unwrap();
+        let registry = Arc::new(crate::registry::GossipRegistry::<()>::new(
+            local_addr,
+            crate::GossipConfig {
+                key_pair: Some(crate::KeyPair::new_for_testing("qa-r3-no-blackout")),
+                ..Default::default()
+            },
+        ));
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(crate::registry::ActorTellHandlerSyncCell::new(Arc::new(
+            CountTell(delivered.clone()),
+        )));
+        let (io, mut peer) = tokio::io::duplex(64);
+        let ctx = ReadContext {
+            registry_weak: Arc::downgrade(&registry),
+            peer_addr,
+            session_source: peer_addr,
+            peer_id: None,
+            authenticated_peer_id: None,
+            max_message_size: 4096,
+            expected_schema_hash: None,
+            aligned_pool: Arc::new(crate::AlignedBytesPool::default()),
+            inbound_routes: Arc::new(crate::route_interning::RouteTable::new()),
+            response_correlation: None,
+            response_writer: None,
+            tell_handler_sync: Some(handler),
+            tell_handler_sync_context: None,
+            ask_immediate_handler_sync: None,
+            ask_handler_sync: None,
+            sync_actor_handler: None,
+            streaming_state_handoff: None,
+        };
+        let (writer, task, _) = LockFreeStreamHandle::new(
+            io,
+            peer_addr,
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            Some(ctx),
+        );
+
+        // Stall writer on a 2048-byte outbound tell over a 64-byte duplex (peer does NOT read).
+        let big_hdr = crate::framing::try_write_actor_tell_header(1, 1, 2048).unwrap();
+        writer
+            .write_header_and_payload_control_inline(
+                big_hdr,
+                16,
+                bytes::Bytes::from(vec![0x55; 2048]),
+            )
+            .await
+            .unwrap();
+        // Wait past STREAM_WRITE_SLICE_TIMEOUT (250ms) so stream_write_wedged_since is set.
+        tokio::time::sleep(Duration::from_millis(320)).await;
+
+        // Now send an inbound tell from the non-reading peer; must be delivered promptly!
+        let in_hdr = crate::framing::try_write_actor_tell_header(2, 2, 4).unwrap();
+        peer.write_all(&in_hdr).await.unwrap();
+        peer.write_all(b"ping").await.unwrap();
+
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while delivered.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("inbound tell must be delivered promptly while outbound write is stalled (no 29.75s blackout)");
+
+        writer.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// REMOTE-3 / REMOTE-5: `abort_stream` must not push onto `write_queue` and
+    /// overtake `StreamStart` still sitting in `streaming_queue`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn qa_r3_abort_stream_does_not_overtake_queued_stream_start() {
+        let (io, mut peer) = tokio::io::duplex(1024);
+        let (writer, task, _) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:49344".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+
+        let stream_id = 55u32;
+        let start_hdr =
+            crate::framing::try_write_stream_request_start_header(stream_id, 1, 32, 2, 3, 16)
+                .unwrap();
+        writer
+            .streaming_queue
+            .try_push(StreamingCommand::VectoredWrite(VectoredSendItem {
+                header: InlineFrameHeader::from_array(start_hdr),
+                payload: bytes::Bytes::from(vec![0x11u8; 16]),
+            }))
+            .unwrap();
+        writer.abort_stream(stream_id, 7).await.unwrap();
+
+        let follow_hdr = crate::framing::try_write_actor_tell_header(88, 1, 2).unwrap();
+        writer
+            .write_header_and_payload_control_inline(
+                follow_hdr,
+                16,
+                bytes::Bytes::from_static(b"ok"),
+            )
+            .await
+            .unwrap();
+
+        // Since StreamStart had not yet hit the wire, neither StreamAbort nor
+        // StreamStart should be sent ahead of the follow-up tell.
+        let mut ctrl = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut ctrl))
+            .await
+            .expect("follow-up tell must arrive")
+            .unwrap();
+        let decoded = crate::framing::decode_control(ctrl).unwrap();
+        assert_eq!(
+            decoded.kind,
+            crate::framing::WireKind::ActorTell,
+            "abort_stream must never overtake queued StreamStart onto the wire, got {decoded:?}"
+        );
+
+        writer.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 }
 
