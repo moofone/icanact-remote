@@ -7516,11 +7516,17 @@ impl LockFreeStreamHandle {
     ///
     /// Records `(stream_id, reason)` in the bounded out-of-band `aborted_streams`
     /// table and wakes the writer via `streaming_queue.wake_consumer()` without
-    /// pushing onto `streaming_queue` (which may be full) and without calling
-    /// `signal_shutdown()`. If `StreamStart` has not yet reached the wire, the
-    /// writer drops all queued chunks with zero wire traffic; if `StreamStart`
-    /// already reached the wire, the writer skips remaining chunks and emits
-    /// one `StreamAbort` at the next frame boundary in exact causal order.
+    /// pushing onto `streaming_queue` (which may be full) and without closing
+    /// the connection on normal streaming backpressure. If `StreamStart` has
+    /// not yet reached the wire, the writer drops all queued chunks with zero
+    /// wire traffic; if `StreamStart` already reached the wire, the writer
+    /// skips remaining unstarted chunks and emits one `StreamAbort` at the
+    /// next frame boundary in exact causal order.
+    ///
+    /// Fail-closed fallback: if the bounded `aborted_streams` table itself is
+    /// full, retire the connection via `signal_shutdown()` rather than silently
+    /// losing the abort so the peer immediately releases all partial
+    /// reassemblies on disconnect.
     fn try_abort_stream(&self, stream_id: u32, reason: u32) {
         if self.aborted_streams.record(stream_id, reason) {
             self.streaming_queue.wake_consumer();
@@ -7529,8 +7535,9 @@ impl LockFreeStreamHandle {
                 peer = %self.addr,
                 stream_id,
                 reason,
-                "out-of-band aborted_streams table full; dropping duplicate stream abort"
+                "out-of-band aborted_streams table full; retiring connection to release peer reassembly"
             );
+            self.signal_shutdown();
         }
     }
 
@@ -11385,6 +11392,159 @@ mod qa_r3_writer_duplex_control_tests {
 
         writer.shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// PR #265 [P1]: Once a stream has started on the wire (`StreamStart`
+    /// written), recording an abort must skip any unstarted pending `StreamData`
+    /// chunk (offset == 0) instead of writing it before `StreamAbort`, while
+    /// still emitting the `StreamAbort` frame immediately afterward.
+    #[tokio::test]
+    async fn qa_r3_pending_stream_data_is_skipped_when_aborted_after_start_on_wire() {
+        // 1) Direct unit check on OutboundStreamTracker: chunk 0 started on
+        // wire, chunk 1 is an unstarted pending StreamData command, abort is
+        // recorded -> chunk 1 MUST be skipped and StreamAbort MUST be emitted.
+        let aborted = AbortedStreams::new();
+        let mut tracker = OutboundStreamTracker::new();
+        let stream_id = 71u32;
+        let start_cmd = StreamingCommand::VectoredWrite(VectoredSendItem {
+            header: InlineFrameHeader::from_array(
+                crate::framing::try_write_stream_request_start_header(stream_id, 1, 32, 2, 3, 16)
+                    .unwrap(),
+            ),
+            payload: bytes::Bytes::from(vec![0x11u8; 16]),
+        });
+        let data_cmd = StreamingCommand::VectoredWrite(VectoredSendItem {
+            header: InlineFrameHeader::from_array(
+                crate::framing::try_write_stream_data_header(false, stream_id, 1, 16).unwrap(),
+            ),
+            payload: bytes::Bytes::from(vec![0x22u8; 16]),
+        });
+
+        // Mark chunk 0 as written to the wire (16 of 32 bytes remaining).
+        tracker.note_wire_chunk_progress(&start_cmd, 44, true);
+        assert!(aborted.record(stream_id, 9));
+
+        assert!(
+            tracker.should_skip_queued_command(&aborted, &data_cmd),
+            "unstarted pending StreamData for an aborted started stream must be skipped"
+        );
+        assert_eq!(
+            tracker.take_ready_wire_abort(&aborted),
+            Some((stream_id, 9)),
+            "StreamAbort must still be emitted after skipping pending StreamData"
+        );
+        assert!(
+            tracker.should_skip_queued_command(&aborted, &data_cmd),
+            "any further StreamData chunks for the aborted stream must stay suppressed"
+        );
+
+        // 2) End-to-end IO task check: stall an ordinary frame after chunk 0
+        // reaches the wire so chunk 1 sits as an unstarted pending StreamData
+        // command while the abort is recorded, then unblock and verify chunk 1
+        // is NEVER written and StreamAbort IS written.
+        let (io, mut peer) = tokio::io::duplex(64);
+        let (writer, task, _) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:49345".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+        writer.streaming_queue.push(start_cmd).await.unwrap();
+        let mut got_start = vec![0u8; crate::framing::STREAM_REQUEST_START_FRAME_HEADER_LEN + 16];
+        peer.read_exact(&mut got_start).await.unwrap();
+
+        // Stall an ordinary write on the 64-byte duplex so `pending_ordinary_write`
+        // blocks new stream writes while chunk 1 is queued and then aborted.
+        let blocker_hdr = crate::framing::try_write_actor_tell_header(50, 1, 512).unwrap();
+        writer
+            .write_header_and_payload_control_inline(
+                blocker_hdr,
+                16,
+                bytes::Bytes::from(vec![0xEEu8; 512]),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        writer.streaming_queue.push(data_cmd).await.unwrap();
+        drop(StreamAbortGuard::new(&writer, stream_id));
+
+        // Drain blocker tell + StreamAbort; StreamData(chunk 1) must NEVER appear!
+        let mut saw_abort = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !saw_abort {
+                let mut ctrl = [0u8; 4];
+                peer.read_exact(&mut ctrl).await.unwrap();
+                let decoded = crate::framing::decode_control(ctrl).unwrap();
+                let mut body = vec![0u8; decoded.body_len];
+                peer.read_exact(&mut body).await.unwrap();
+                match decoded.kind {
+                    crate::framing::WireKind::ActorTell => {}
+                    crate::framing::WireKind::StreamData => {
+                        panic!("unstarted pending StreamData must not be written after abort");
+                    }
+                    crate::framing::WireKind::StreamAbort => {
+                        let sid = u32::from_be_bytes(body[..4].try_into().unwrap());
+                        assert_eq!(sid, stream_id);
+                        saw_abort = true;
+                    }
+                    other => panic!("unexpected frame kind {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("StreamAbort must be emitted promptly after unblocking");
+
+        writer.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// PR #265 [P2]: When the bounded `aborted_streams` table reaches capacity
+    /// (256 entries), `try_abort_stream` (`StreamAbortGuard::drop`) must NOT
+    /// silently drop the abort — it must deterministically retire the
+    /// connection so the peer tears down all partial reassemblies immediately.
+    #[tokio::test(flavor = "current_thread")]
+    async fn qa_r3_aborted_streams_overflow_retires_connection_instead_of_dropping_abort() {
+        let (io, _peer) = tokio::io::duplex(256);
+        let (writer, task, _) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:49346".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+
+        // Fill the bounded out-of-band abort table to capacity before the
+        // current-thread writer task is polled.
+        for id in 0..MAX_ABORTED_STREAMS_CAP as u32 {
+            assert!(
+                writer.aborted_streams.record(id + 1, 1),
+                "entry {id} must fit within MAX_ABORTED_STREAMS_CAP"
+            );
+        }
+        assert!(
+            !writer.shutdown_signal.load(Ordering::Acquire),
+            "filling table to capacity without overflow must not retire connection"
+        );
+
+        // The 257th drop-safe abort overflows the bounded table and must
+        // deterministically retire the connection rather than dropping silently.
+        drop(StreamAbortGuard::new(
+            &writer,
+            (MAX_ABORTED_STREAMS_CAP as u32) + 1,
+        ));
+        assert!(
+            writer.shutdown_signal.load(Ordering::Acquire),
+            "aborted_streams overflow in StreamAbortGuard::drop must retire the connection"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("retired IO task must exit promptly on aborted_streams overflow")
+            .expect("IO task exits cleanly");
     }
 }
 

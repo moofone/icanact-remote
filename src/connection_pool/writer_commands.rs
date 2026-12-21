@@ -1052,11 +1052,17 @@ impl OutboundStreamTracker {
                 if self.suppressed.contains(&stream_id) {
                     return true;
                 }
-                if self.pending_aborts.contains_key(&stream_id)
-                    && !self.started_on_wire.contains_key(&stream_id)
-                {
-                    self.pending_aborts.remove(&stream_id);
-                    self.suppress(stream_id);
+                if self.pending_aborts.contains_key(&stream_id) {
+                    if !self.started_on_wire.contains_key(&stream_id) {
+                        self.pending_aborts.remove(&stream_id);
+                        self.suppress(stream_id);
+                    }
+                    // Skip any unstarted `StreamData` chunk for an aborted
+                    // stream regardless of `started_on_wire`. When the stream
+                    // already started on the wire, leaving `pending_aborts` and
+                    // `started_on_wire` intact ensures `take_ready_wire_abort`
+                    // emits the `StreamAbort` frame immediately next without
+                    // writing stale post-abort chunks.
                     return true;
                 }
                 false
