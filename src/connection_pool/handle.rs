@@ -492,8 +492,10 @@ impl<T> ConnectionHandle<T> {
     #[inline]
     fn raw_tell_header(payload_len: usize) -> Result<[u8; 16]> {
         let mut header = [0u8; 16];
-        header[..framing::LENGTH_PREFIX_LEN]
-            .copy_from_slice(&framing::try_encode_control(framing::WireKind::RawTell, payload_len)?);
+        header[..framing::LENGTH_PREFIX_LEN].copy_from_slice(&framing::try_encode_control(
+            framing::WireKind::RawTell,
+            payload_len,
+        )?);
         Ok(header)
     }
 
@@ -762,18 +764,10 @@ impl<T> ConnectionHandle<T> {
 
     /// Tell using owned bytes to avoid payload copies.
     pub async fn tell_bytes(&self, data: bytes::Bytes) -> Result<()> {
-        match self.try_tell_bytes(data.clone()) {
-            Ok(()) => Ok(()),
-            Err(GossipError::WriteQueueFull) => {
-                // `try_tell_bytes` already ran `reject_oversize_inline` before
-                // returning `WriteQueueFull`, so `data` is known in-bounds here.
-                let header = Self::raw_tell_header(data.len())?;
-
-                self.write_header_and_payload_control_inline(header, 4, data)
-                    .await
-            }
-            Err(e) => Err(e),
-        }
+        self.reject_oversize_inline(0, data.len())?;
+        let header = Self::raw_tell_header(data.len())?;
+        self.write_header_and_payload_control_inline(header, 4, data)
+            .await
     }
 
     /// Non-blocking tell. Returns `GossipError::WriteQueueFull` on backpressure.
@@ -1963,7 +1957,11 @@ mod oversized_inline_send_gate_tests {
                 let mut ctrl = [0u8; crate::framing::LENGTH_PREFIX_LEN];
                 peer.read_exact(&mut ctrl).await.unwrap();
                 let control = crate::framing::decode_control(ctrl).unwrap();
-                assert_eq!(control.kind, crate::framing::WireKind::RawTell, "entry {entry}");
+                assert_eq!(
+                    control.kind,
+                    crate::framing::WireKind::RawTell,
+                    "entry {entry}"
+                );
                 assert_eq!(control.body_len, len, "entry {entry}");
                 let mut received = vec![0u8; len];
                 peer.read_exact(&mut received).await.unwrap();
@@ -1975,9 +1973,11 @@ mod oversized_inline_send_gate_tests {
     #[tokio::test]
     async fn typed_tell_frames_as_raw_tell() {
         let (conn, _stream_handle, _task, mut peer) = make_handle();
-        conn.tell_typed(&GateTestMsg { data: vec![1, 2, 3] })
-            .await
-            .unwrap();
+        conn.tell_typed(&GateTestMsg {
+            data: vec![1, 2, 3],
+        })
+        .await
+        .unwrap();
         let mut ctrl = [0u8; crate::framing::LENGTH_PREFIX_LEN];
         peer.read_exact(&mut ctrl).await.unwrap();
         let control = crate::framing::decode_control(ctrl).unwrap();

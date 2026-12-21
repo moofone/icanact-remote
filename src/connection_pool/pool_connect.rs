@@ -650,21 +650,42 @@ impl<T> ConnectionPool<T> {
         CorrelationTracker::new()
     }
 
-    pub(crate) fn observed_handle_connection(&self, handle: &ConnectionHandle<T>) -> Option<Arc<LockFreeConnection>> {
-        self.connections_by_addr.read_sync(&handle.addr, |_, target| {
-            handle.matches_stream(target).then(|| Arc::clone(target))
-        }).flatten()
+    pub(crate) fn observed_handle_connection(
+        &self,
+        handle: &ConnectionHandle<T>,
+    ) -> Option<Arc<LockFreeConnection>> {
+        self.connections_by_addr
+            .read_sync(&handle.addr, |_, target| {
+                handle.matches_stream(target).then(|| Arc::clone(target))
+            })
+            .flatten()
     }
 
     /// Control-plane mutation only. Publications/removals of this peer's
     /// current slot share this guard; established connection lookup does not.
-    pub(crate) fn with_current_session_control(&self, peer: &crate::PeerId, target: &Arc<LockFreeConnection>, apply: impl FnOnce()) -> bool {
-        self.peer_sessions.read_sync(peer, |_, session| {
-            let _guard = session.control_mutation.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if session.current_connection().is_some_and(|current| Arc::ptr_eq(&current, target)) {
-                apply(); true
-            } else { false }
-        }).unwrap_or(false)
+    pub(crate) fn with_current_session_control(
+        &self,
+        peer: &crate::PeerId,
+        target: &Arc<LockFreeConnection>,
+        apply: impl FnOnce(),
+    ) -> bool {
+        self.peer_sessions
+            .read_sync(peer, |_, session| {
+                let _guard = session
+                    .control_mutation
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if session
+                    .current_connection()
+                    .is_some_and(|current| Arc::ptr_eq(&current, target))
+                {
+                    apply();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false)
     }
 
     fn make_connection_handle(
@@ -707,7 +728,36 @@ impl<T> ConnectionPool<T> {
         Some(handle)
     }
 
+    fn disconnect_delivery_key(&self) -> usize {
+        (self as *const Self) as usize
+    }
+
+    pub(crate) fn try_arm_disconnect_delivery(
+        &self,
+    ) -> Option<crate::connection_pool::DisconnectDeliveryClaim> {
+        crate::connection_pool::try_arm_pool_disconnect_delivery(self.disconnect_delivery_key())
+    }
+
+    fn begin_disconnect_publication(&self) -> crate::connection_pool::DisconnectPublicationGuard {
+        crate::connection_pool::begin_pool_disconnect_publication(self.disconnect_delivery_key())
+    }
+
+    fn max_idle_peer_sessions(&self) -> usize {
+        self.max_connections.saturating_mul(2).clamp(64, 512)
+    }
+
     fn get_or_create_peer_session(&self, peer_id: &crate::PeerId) -> Arc<PeerSession> {
+        if let Some(session) = self
+            .peer_sessions
+            .read_sync(peer_id, |_, session| session.clone())
+        {
+            session.touch();
+            return session;
+        }
+        let max_sessions = self.max_idle_peer_sessions();
+        if self.peer_sessions.len() >= max_sessions {
+            self.evict_excess_idle_peer_sessions(max_sessions.saturating_sub(1));
+        }
         let session = self
             .peer_sessions
             .entry_sync(peer_id.clone())
@@ -819,7 +869,7 @@ impl<T> ConnectionPool<T> {
         let Some(_permit) = self.begin_publication() else {
             return false;
         };
-        let publication = crate::connection_pool::begin_disconnect_publication();
+        let publication = self.begin_disconnect_publication();
         // The connection index comes first. Instance retirement removes the
         // identity route only while this address is still empty or still
         // holds the retired connection. A successor that is already indexed
@@ -905,18 +955,58 @@ impl<T> ConnectionPool<T> {
         owner
     }
 
+    fn connection_peer_id_matches_target(
+        &self,
+        peer_id: &crate::PeerId,
+        connection: &LockFreeConnection,
+        op: &str,
+    ) -> bool {
+        if let Some(authed) = connection.authenticated_peer_id.as_ref()
+            && authed != peer_id
+        {
+            error!(
+                target_peer_id = %peer_id,
+                authenticated_peer_id = %authed,
+                addr = %connection.addr,
+                op,
+                "CONNECTION POOL: Refusing to publish connection with mismatched authenticated PeerId"
+            );
+            return false;
+        }
+        if let Some(embedded) = connection.embedded_peer_id.as_ref()
+            && embedded != peer_id
+        {
+            error!(
+                target_peer_id = %peer_id,
+                embedded_peer_id = %embedded,
+                addr = %connection.addr,
+                op,
+                "CONNECTION POOL: Refusing to publish connection with mismatched embedded PeerId"
+            );
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn publish_current_peer_connection(
         &self,
         peer_id: &crate::PeerId,
         connection: Arc<LockFreeConnection>,
     ) -> bool {
+        if !self.connection_peer_id_matches_target(
+            peer_id,
+            &connection,
+            "publish_current_peer_connection",
+        ) {
+            return false;
+        }
         let Some(permit) = self.begin_publication() else {
             return false;
         };
         // Linearize publication against a notifier that has passed its final
         // identity check. This is an atomic claim, not a mutex: a callback
         // already entering user code does not block synchronous re-entry.
-        let publication = crate::connection_pool::begin_disconnect_publication();
+        let publication = self.begin_disconnect_publication();
         let session = self.get_or_create_peer_session(peer_id);
         let stream_instance_id = connection
             .stream_handle
@@ -926,6 +1016,7 @@ impl<T> ConnectionPool<T> {
         // concurrent caller can observe neither a current connection nor an
         // active retry floor and start a redundant socket attempt.
         session.set_current_connection(Some(connection.clone()));
+        session.reset_ask_timeout_streak();
         session.outbound_dial_retry.record_published_connection();
         let _ = self
             .connections_by_peer
@@ -975,6 +1066,13 @@ impl<T> ConnectionPool<T> {
         expected: Option<&Arc<LockFreeConnection>>,
         connection: Arc<LockFreeConnection>,
     ) -> std::result::Result<(), Option<Arc<LockFreeConnection>>> {
+        if !self.connection_peer_id_matches_target(
+            peer_id,
+            &connection,
+            "compare_and_publish_peer_connection",
+        ) {
+            return Err(None);
+        }
         // A terminally closed pool installs nothing. `Err(None)` is the
         // existing "slot is empty, nothing to re-resolve against" outcome, so
         // every caller already rejects its own candidate.
@@ -984,7 +1082,7 @@ impl<T> ConnectionPool<T> {
         // Claim the publication-vs-delivery linearization before mutating the
         // current-session slot. An armed stale callback either wins entry
         // before this CAS or is suppressed; no mutex is held across user code.
-        let publication = crate::connection_pool::begin_disconnect_publication();
+        let publication = self.begin_disconnect_publication();
         let session = self.get_or_create_peer_session(peer_id);
         if let Err(current) =
             session.compare_and_set_current_connection(expected, connection.clone())
@@ -1014,6 +1112,7 @@ impl<T> ConnectionPool<T> {
             return Err(current);
         }
 
+        session.reset_ask_timeout_streak();
         session.outbound_dial_retry.record_published_connection();
 
         let stream_instance_id = connection
@@ -1607,7 +1706,8 @@ impl<T> ConnectionPool<T> {
                     addr: ephemeral_addr,
                 },
             );
-            refused |= !self.publish_address_index(ephemeral_addr, connection.clone(), Some(peer_id));
+            refused |=
+                !self.publish_address_index(ephemeral_addr, connection.clone(), Some(peer_id));
         }
 
         // Paired, insert-gated: `count_in_new_instance` only bumps
@@ -2186,20 +2286,66 @@ impl<T> ConnectionPool<T> {
                     .read_sync(peer_id, |_, v| v.clone())
             })
             .or_else(|| {
-                self.get_configured_peer_addr(peer_id)
-                    .and_then(|addr| self.connections_by_addr.read_sync(&addr, |_, v| v.clone()))
+                self.get_configured_peer_addr(peer_id).and_then(|addr| {
+                    self.connections_by_addr
+                        .read_sync(&addr, |_, v| v.clone())
+                        .filter(|conn| {
+                            self.connection_identity_compatible_with_peer(addr, conn, peer_id)
+                        })
+                })
             })
             .or_else(|| self.aliased_connection_by_peer_id(peer_id))
     }
 
-    fn connection_identity_matches_peer(
+    pub(crate) fn connection_identity_matches_peer(
         &self,
         conn: &LockFreeConnection,
         peer_id: &crate::PeerId,
     ) -> bool {
+        if let Some(authenticated_peer_id) = conn.authenticated_peer_id.as_ref() {
+            return authenticated_peer_id == peer_id;
+        }
         conn.embedded_peer_id
             .as_ref()
             .is_some_and(|embedded_peer_id| embedded_peer_id == peer_id)
+    }
+
+    /// Identity compatibility check for configured/direct `connections_by_addr`
+    /// lookups. Rejects any connection carrying a mismatched `authenticated_peer_id`
+    /// (even if `embedded_peer_id` matches) or mismatched `embedded_peer_id`, and
+    /// for unidentified synthetic connections checks that `addr_to_peer_id` does
+    /// not name a different owner.
+    fn connection_identity_compatible_with_peer(
+        &self,
+        addr: SocketAddr,
+        conn: &LockFreeConnection,
+        peer_id: &crate::PeerId,
+    ) -> bool {
+        if let Some(authenticated_peer_id) = conn.authenticated_peer_id.as_ref() {
+            return authenticated_peer_id == peer_id;
+        }
+        if let Some(embedded_peer_id) = conn.embedded_peer_id.as_ref() {
+            return embedded_peer_id == peer_id;
+        }
+        self.addr_to_peer_id
+            .read_sync(&addr, |_, owner| owner == peer_id)
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn peer_id_for_correlation_tracker(
+        &self,
+        tracker: &CorrelationTracker,
+    ) -> Option<crate::PeerId> {
+        let target_ptr = tracker as *const CorrelationTracker;
+        let mut found = None;
+        self.peer_sessions.iter_sync(|peer_id, session| {
+            if std::ptr::eq(Arc::as_ptr(&session.correlation), target_ptr) {
+                found = Some(peer_id.clone());
+                return false;
+            }
+            true
+        });
+        found
     }
 
     fn aliased_connection_by_peer_id(
@@ -2285,13 +2431,9 @@ impl<T> ConnectionPool<T> {
         succeeded: bool,
     ) {
         gate.finish(succeeded);
-        let should_remove = self
+        let _ = self
             .outbound_dial_gates
-            .read_sync(&addr, |_, current| Arc::ptr_eq(current, gate))
-            .unwrap_or(false);
-        if should_remove {
-            let _ = self.outbound_dial_gates.remove_sync(&addr);
-        }
+            .remove_if_sync(&addr, |current| Arc::ptr_eq(current, gate));
     }
 
     /// Shared pool for aligned receive buffers.
@@ -2541,7 +2683,9 @@ impl<T> ConnectionPool<T> {
         // Look up the configured address via peer session, then get the connection by address.
         if let Some(addr) = self.get_configured_peer_addr(peer_id) {
             if let Some(conn) = self.connections_by_addr.read_sync(&addr, |_, v| v.clone()) {
-                if self.is_usable_connection(&conn) {
+                if self.is_usable_connection(&conn)
+                    && self.connection_identity_compatible_with_peer(addr, &conn, peer_id)
+                {
                     debug!(
                         "CONNECTION POOL: Found connection for peer '{}' via address fallback ({})",
                         peer_id, addr
@@ -3051,9 +3195,21 @@ impl<T> ConnectionPool<T> {
             }
 
             for addr in &addrs_to_remove {
-                let _ = self.addr_to_peer_id.remove_sync(addr);
-                let _ = self.connections_by_addr.remove_sync(addr);
-                self.clear_capabilities_for_addr(addr);
+                let removed_conn = self
+                    .connections_by_addr
+                    .remove_if_sync(addr, |current| {
+                        Arc::ptr_eq(current, &connection)
+                            || self.connection_identity_matches_peer(current, peer_id)
+                    })
+                    .is_some();
+                let removed_alias = self
+                    .addr_to_peer_id
+                    .remove_if_sync(addr, |owner| owner == peer_id)
+                    .is_some();
+                if (removed_conn || removed_alias) && !self.connections_by_addr.contains_sync(addr)
+                {
+                    self.clear_capabilities_for_addr(addr);
+                }
             }
 
             self.release_counted_connection(&connection);
@@ -3624,14 +3780,22 @@ impl<T> ConnectionPool<T> {
             }
             true
         });
+        let retired_peer_id = current
+            .authenticated_peer_id
+            .as_ref()
+            .or(current.embedded_peer_id.as_ref());
         for addr in alias_addrs {
             let removed = self
                 .connections_by_addr
                 .remove_if_sync(&addr, |v| Arc::ptr_eq(v, current))
                 .is_some();
-            if removed {
-                let _ = self.addr_to_peer_id.remove_sync(&addr);
-                self.clear_capabilities_for_addr(&addr);
+            if removed && !self.address_has_successor(addr, current) {
+                let _ = self.addr_to_peer_id.remove_if_sync(&addr, |owner| {
+                    retired_peer_id.is_none_or(|peer| owner == peer)
+                });
+                if !self.connections_by_addr.contains_sync(&addr) {
+                    self.clear_capabilities_for_addr(&addr);
+                }
             }
         }
 
@@ -3648,27 +3812,94 @@ impl<T> ConnectionPool<T> {
     /// disconnect the cluster. When every connection is a configured peer this
     /// returns `None` and the soft pool cap is allowed to flex rather than
     /// dropping a required link.
-    fn select_lru_eviction_victim(&self) -> Option<SocketAddr> {
-        let mut oldest: Option<(SocketAddr, usize)> = None;
+    fn select_lru_eviction_victim_instance(&self) -> Option<(SocketAddr, Arc<LockFreeConnection>)> {
+        let mut oldest: Option<(SocketAddr, Arc<LockFreeConnection>, usize)> = None;
         self.connections_by_addr.iter_sync(|addr, conn| {
-            if let Some(peer_id) = self.addr_to_peer_id.read_sync(addr, |_, pid| pid.clone())
-                && self.is_required_peer(&peer_id)
-            {
+            let is_required = conn
+                .authenticated_peer_id
+                .as_ref()
+                .is_some_and(|pid| self.is_required_peer(pid))
+                || conn
+                    .embedded_peer_id
+                    .as_ref()
+                    .is_some_and(|pid| self.is_required_peer(pid))
+                || self
+                    .addr_to_peer_id
+                    .read_sync(addr, |_, pid| self.is_required_peer(pid))
+                    .unwrap_or(false);
+            if is_required {
                 // Required cluster peer — not an eviction candidate.
                 return true;
             }
             let last_used = conn.last_used.load(Ordering::Acquire);
             match oldest {
-                None => oldest = Some((*addr, last_used)),
-                Some((_, best_last_used)) => {
+                None => oldest = Some((*addr, conn.clone(), last_used)),
+                Some((_, _, best_last_used)) => {
                     if last_used < best_last_used {
-                        oldest = Some((*addr, last_used));
+                        oldest = Some((*addr, conn.clone(), last_used));
                     }
                 }
             }
             true
         });
-        oldest.map(|(addr, _)| addr)
+        oldest.map(|(addr, conn, _)| (addr, conn))
+    }
+
+    fn evict_lru_victim_instance(
+        &self,
+        addr: SocketAddr,
+        victim: &Arc<LockFreeConnection>,
+    ) -> bool {
+        let victim_peer_id = victim
+            .authenticated_peer_id
+            .as_ref()
+            .or(victim.embedded_peer_id.as_ref());
+        let superseded = if let Some(peer_id) = victim_peer_id {
+            if self.disconnect_connection_instance(peer_id, victim) {
+                return true;
+            }
+            // The peer's primary session slot is already owned by a newer
+            // connection instance, so `disconnect_connection_instance`
+            // declined without removing this stale alias from
+            // `connections_by_addr`. Fall through to retire only this exact
+            // superseded instance at `addr`, preserving the newer active
+            // session and its shared correlation tracker.
+            true
+        } else {
+            false
+        };
+        let removed = self
+            .connections_by_addr
+            .remove_if_sync(&addr, |current| Arc::ptr_eq(current, victim))
+            .is_some();
+        if removed {
+            if !self.address_has_successor(addr, victim) {
+                let _ = self.addr_to_peer_id.remove_if_sync(&addr, |owner| {
+                    !self.connections_by_addr.contains_sync(&addr)
+                        && victim_peer_id.is_none_or(|peer_id| owner == peer_id)
+                });
+                if !self.connections_by_addr.contains_sync(&addr)
+                    && !self.addr_to_peer_id.contains_sync(&addr)
+                {
+                    self.clear_capabilities_for_addr(&addr);
+                }
+            }
+            self.release_counted_connection(victim);
+            victim.set_state(ConnectionState::Disconnected);
+            if superseded {
+                victim.abort_tasks_keep_correlation();
+            } else {
+                victim.abort_tasks();
+            }
+            self.mark_routing_changed();
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    fn select_lru_eviction_victim(&self) -> Option<SocketAddr> {
+        self.select_lru_eviction_victim_instance()
+            .map(|(addr, _)| addr)
     }
 
     /// Decrement the connection counter by exactly one.
@@ -4044,7 +4275,26 @@ impl<T> ConnectionPool<T> {
             }
 
             if let Some(conn) = self.connections_by_addr.read_sync(&addr, |_, v| v.clone()) {
-                if conn.is_connected() {
+                let identity_ok = match resolved_node_id.as_ref() {
+                    Some(expected_node_id) => {
+                        let expected_peer_id = crate::PeerId::from(expected_node_id);
+                        self.connection_identity_compatible_with_peer(
+                            addr,
+                            &conn,
+                            &expected_peer_id,
+                        )
+                    }
+                    None => true,
+                };
+                if !identity_ok {
+                    warn!(
+                        addr = %addr,
+                        expected_node_id = ?resolved_node_id.as_ref().map(|n| n.fmt_short()),
+                        actual_authenticated = ?conn.authenticated_peer_id,
+                        actual_embedded = ?conn.embedded_peer_id,
+                        "CONNECTION POOL: Refusing to reuse address connection owned by a different peer"
+                    );
+                } else if conn.is_connected() {
                     if let Some(stream_handle) = conn.stream_handle.as_ref() {
                         if stream_handle.exit_flag.load(Ordering::Acquire) {
                             debug!(addr = %addr, "found closed stream handle, removing stale connection");
@@ -4190,10 +4440,12 @@ impl<T> ConnectionPool<T> {
             local_session_addr,
             fresh_session_node_id,
             LockFreeStreamHandle::allocate_instance_id(),
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finalize_new_outbound_connection_with_instance<S>(
         &self,
         addr: SocketAddr,
@@ -4216,6 +4468,7 @@ impl<T> ConnectionPool<T> {
         // never becomes live.
         fresh_session_node_id: Option<crate::GossipNodeId>,
         connection_instance_id: u64,
+        peer_caps: Option<crate::handshake::PeerCapabilities>,
     ) -> Result<ConnectionHandle<T>>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -4323,9 +4576,11 @@ impl<T> ConnectionPool<T> {
         }
 
         let mut conn = LockFreeConnection::new(addr, ConnectionDirection::Outbound);
-        conn.peer_capabilities = registry_weak
-            .upgrade()
-            .and_then(|registry| registry.peer_capabilities.read_sync(&addr, |_, caps| *caps));
+        conn.peer_capabilities = peer_caps.or_else(|| {
+            registry_weak
+                .upgrade()
+                .and_then(|registry| registry.peer_capabilities.read_sync(&addr, |_, caps| *caps))
+        });
         conn.remote_boot_id = conn.peer_capabilities.map(|caps| caps.remote_boot_id);
         // R-11: outbound session_source is this socket's own local
         // ephemeral port (unique per connection), not the dial target
@@ -4333,7 +4588,9 @@ impl<T> ConnectionPool<T> {
         // listening port, shared by every connection ever made to it) --
         // see `ReadContext::session_source` and `LockFreeConnection::session_source`.
         conn.session_source = local_session_addr;
-        conn.authenticated_peer_id = fresh_session_node_id.as_ref().map(crate::PeerId::from_public_key);
+        conn.authenticated_peer_id = fresh_session_node_id
+            .as_ref()
+            .map(crate::PeerId::from_public_key);
         conn.stream_handle = Some(stream_handle.clone());
         conn.set_state(ConnectionState::Connected);
         conn.update_last_used();
@@ -4416,7 +4673,9 @@ impl<T> ConnectionPool<T> {
         // or perturbing `connections_by_addr`.
         let boot_conflict_incumbent_alive: Option<bool> =
             match (peer_id_opt.as_ref(), existing_before.as_ref()) {
-                (Some(_), Some(existing)) if has_conflicting_remote_boot(existing, &connection_arc) => {
+                (Some(_), Some(existing))
+                    if has_conflicting_remote_boot(existing, &connection_arc) =>
+                {
                     match registry_weak.upgrade() {
                         Some(registry) => {
                             Some(probe_incumbent_connection_liveness(&registry, existing).await)
@@ -4683,6 +4942,22 @@ impl<T> ConnectionPool<T> {
         let identify_gate_guard =
             IdentifyGateGuard::new(self, addr, connection_arc.clone(), peer_id_opt.clone());
 
+        // REMOTE-3 / REMOTE-4: publish negotiated peer capabilities and role
+        // only after this outbound candidate won identity & tie-break acceptance.
+        if let (Some(registry_arc), Some(caps)) = (registry_weak.upgrade(), peer_caps) {
+            registry_arc.set_peer_capabilities(addr, caps);
+            let associated_node_id = fresh_session_node_id.or(tofu_node_id);
+            if let Some(node_id) = associated_node_id {
+                let _ = registry_arc.note_remote_role(
+                    &crate::PeerId::from_public_key(&node_id),
+                    caps.remote_client_only,
+                );
+                registry_arc
+                    .associate_peer_capabilities_with_node(addr, node_id)
+                    .await;
+            }
+        }
+
         // R-11: arm the one-shot lower-sequence exemption for OUTBOUND
         // sessions too, not just inbound. Every early return above (a rival
         // won the tie-break, or a publish race) happens before this point,
@@ -4738,16 +5013,16 @@ impl<T> ConnectionPool<T> {
                         crate::current_timestamp(),
                     )
                 };
-                let max_message_size = registry_arc.config.max_message_size;
-                match registry_arc.split_full_sync_for_inline_limit(
+                let identify_msg = RegistryMessage::FullSync {
                     local_actors,
                     known_actors,
-                    registry_arc.peer_id.clone(),
+                    sender_peer_id: registry_arc.peer_id.clone(),
                     sender_bind_addr,
                     sequence,
                     wall_clock_time,
-                    max_message_size,
-                ) {
+                    extensions: None,
+                };
+                match registry_arc.encode_outbound_gossip_for_inline_limit(&identify_msg) {
                     Ok(payloads) => {
                         let conn_handle: ConnectionHandle<T> = ConnectionHandle::new_stream(
                             addr,
@@ -4886,10 +5161,21 @@ impl<T> ConnectionPool<T> {
         if let Some(registry) = registry_weak.upgrade() {
             let registry_clone = registry.clone();
             let peer_addr = addr;
+            let expected_node_id =
+                fresh_session_node_id.or_else(|| peer_id_opt.as_ref().map(|p| p.to_node_id()));
+            let established_conn = connection_arc.clone();
             tokio::spawn(async move {
+                if !established_conn.is_connected() {
+                    return;
+                }
                 let mut gossip_state = registry_clone.gossip_state.lock().await;
 
                 if let Some(peer_info) = gossip_state.peers.get_mut(&peer_addr) {
+                    if let (Some(existing_node), Some(ours)) = (peer_info.node_id, expected_node_id)
+                        && existing_node != ours
+                    {
+                        return;
+                    }
                     let had_failures = peer_info.failures > 0;
                     peer_info.outbound_dial_success = true;
                     // We just independently proved this exact address is
@@ -4964,26 +5250,56 @@ impl<T> ConnectionPool<T> {
 
     /// Clean up stale connections
     pub fn cleanup_stale_connections(&self) {
-        // Find disconnected peers and use peer-id-based removal to clean up all maps
-        let mut stale_peer_ids: Vec<crate::PeerId> = Vec::new();
+        // Find disconnected peers and use instance-fenced removal so a
+        // concurrently published replacement session is never torn down.
+        let mut stale_connections: Vec<(crate::PeerId, Arc<LockFreeConnection>)> = Vec::new();
         self.peer_sessions.iter_sync(|peer_id, session| {
-            if session
-                .current_connection()
-                .map(|conn| !self.is_usable_connection(&conn))
-                .unwrap_or(false)
+            if let Some(conn) = session.current_connection()
+                && !self.is_usable_connection(&conn)
             {
-                stale_peer_ids.push(peer_id.clone());
+                stale_connections.push((peer_id.clone(), conn));
             }
             true
         });
 
-        for peer_id in stale_peer_ids {
-            if let Some(_conn) = self.disconnect_connection_by_peer_id(&peer_id) {
-                debug!(peer_id = %peer_id, "cleaned up disconnected connection (all aliases)");
+        for (peer_id, stale_conn) in stale_connections {
+            if self.disconnect_connection_instance(&peer_id, &stale_conn) {
+                debug!(peer_id = %peer_id, "cleaned up disconnected connection instance");
             }
         }
 
         self.prune_idle_peer_sessions();
+    }
+
+    fn evict_excess_idle_peer_sessions(&self, target_cap: usize) {
+        if self.peer_sessions.len() <= target_cap {
+            return;
+        }
+        let mut idle_candidates: Vec<(Instant, crate::PeerId)> = Vec::new();
+        self.peer_sessions.iter_sync(|peer_id, session| {
+            if !session.is_required_peer()
+                && session.current_connection().is_none()
+                && Arc::strong_count(session) == 1
+                && Arc::strong_count(&session.correlation) == 1
+            {
+                let touched = *session
+                    .last_touched
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                idle_candidates.push((touched, peer_id.clone()));
+            }
+            true
+        });
+        idle_candidates.sort_by_key(|(touched, _)| *touched);
+        let to_evict = self.peer_sessions.len().saturating_sub(target_cap);
+        for (_, peer_id) in idle_candidates.into_iter().take(to_evict) {
+            let _ = self.peer_sessions.remove_if_sync(&peer_id, |session| {
+                !session.is_required_peer()
+                    && session.current_connection().is_none()
+                    && Arc::strong_count(session) == 1
+                    && Arc::strong_count(&session.correlation) == 1
+            });
+        }
     }
 
     /// Bound restart-churn state without racing a reconnect. `remove_if_sync`
@@ -5021,6 +5337,8 @@ impl<T> ConnectionPool<T> {
                 debug!(peer_id = %peer_id, "pruned idle peer session");
             }
         }
+
+        self.evict_excess_idle_peer_sessions(self.max_idle_peer_sessions());
 
         // ACTOR_REM_2 R7: also reclaim route entries whose address has been
         // taken over by a different identity, so the (session-independent)
@@ -5294,6 +5612,14 @@ async fn claim_authenticated_gossip_addr(
         }
     }
     Some((observed_addr, receipt.generation()))
+}
+
+impl<T> Drop for ConnectionPool<T> {
+    fn drop(&mut self) {
+        crate::connection_pool::remove_pool_disconnect_delivery_state(
+            self.disconnect_delivery_key(),
+        );
+    }
 }
 
 /// Handle an incoming message on a bidirectional connection
@@ -5753,8 +6079,9 @@ pub(crate) fn handle_incoming_message_with_instance(
                 // Only remaining async operation. Peer bookkeeping keys on
                 // the bind-derived address; address REPAIR anchors on the
                 // verified TCP source (§1.6).
+                let mut rejected_by_compact_cap = 0usize;
                 let from_current_session = registry
-                    .merge_full_sync_from_owned(
+                    .merge_full_sync_from_owned_tracking_compact_cap(
                         local_actors.into_iter().collect(),
                         known_actors.into_iter().collect(),
                         sender_peer_id.clone(),
@@ -5764,6 +6091,7 @@ pub(crate) fn handle_incoming_message_with_instance(
                         sequence,
                         wall_clock_time,
                         commit_seq,
+                        &mut rejected_by_compact_cap,
                     )
                     .await;
 
@@ -5844,6 +6172,16 @@ pub(crate) fn handle_incoming_message_with_instance(
                             )
                             .await,
                     };
+
+                    if rejected_by_compact_cap > 0 {
+                        warn!(
+                            peer = %sender_socket_addr,
+                            rejected_by_compact_cap,
+                            max = registry.config.max_message_size,
+                            "Skipping FullSyncResponse after incoming FullSync exceeded compact frame budget"
+                        );
+                        return Ok(());
+                    }
 
                     // Send the response back through existing connection.
                     // Split oversized snapshots the same way periodic gossip
@@ -6172,8 +6510,9 @@ pub(crate) fn handle_incoming_message_with_instance(
                     "RECEIVED: FullSyncResponse from peer (using bind_addr)"
                 );
 
+                let mut rejected_by_compact_cap = 0usize;
                 let from_current_session = registry
-                    .merge_full_sync_from_owned(
+                    .merge_full_sync_from_owned_tracking_compact_cap(
                         local_actors.into_iter().collect(),
                         known_actors.into_iter().collect(),
                         sender_peer_id.clone(),
@@ -6183,6 +6522,7 @@ pub(crate) fn handle_incoming_message_with_instance(
                         sequence,
                         wall_clock_time,
                         commit_seq,
+                        &mut rejected_by_compact_cap,
                     )
                     .await;
 
@@ -6299,7 +6639,12 @@ pub(crate) fn handle_incoming_message_with_instance(
                 }
 
                 let candidates = registry
-                    .on_peer_list_gossip(peers, &authenticated_sender, timestamp)
+                    .on_peer_list_gossip_from(
+                        peers,
+                        &authenticated_sender,
+                        authenticated_peer_id.as_ref(),
+                        timestamp,
+                    )
                     .await;
 
                 if candidates.is_empty() {
@@ -6307,9 +6652,15 @@ pub(crate) fn handle_incoming_message_with_instance(
                 }
 
                 let candidates_for_tracker = candidates.clone();
-                let registry_clone = registry.clone();
+                let registry_weak = std::sync::Arc::downgrade(&registry);
                 let discovery_handle = tokio::spawn(async move {
                     for (addr, _claim_generation) in candidates {
+                        let Some(registry_clone) = registry_weak.upgrade() else {
+                            break;
+                        };
+                        if registry_clone.is_shutdown().await {
+                            break;
+                        }
                         // PeerListGossip is only a discovery hint. Keep its
                         // claimed identity in `known_peers` (where
                         // `on_peer_list_gossip` put it), but create no

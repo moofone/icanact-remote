@@ -1188,6 +1188,12 @@ enum OwnerCommand {
     /// processed it, only that the send is durably enqueued before this
     /// call returns (`mpsc::Sender::send` itself is the ordering
     /// guarantee -- see this variant's caller).
+    /// Bound `liveness_evidence_at` and `configure_peer_generation` over
+    /// long-running churn by pruning stale unowned/unpinned entries.
+    PruneSideTables {
+        max_liveness_age: std::time::Duration,
+        max_configure_generations: usize,
+    },
     NoteLivenessEvidence {
         addr: SocketAddr,
         at: std::time::Instant,
@@ -1661,6 +1667,23 @@ impl RegistryOwnerHandle {
             return u64::MAX;
         }
         response.await.unwrap_or(u64::MAX)
+    }
+
+    /// Best-effort pruning of owner-internal side tables (`liveness_evidence_at`
+    /// and `configure_peer_generation`) so ephemeral addresses and reconfigured
+    /// peers do not accumulate unboundedly.
+    pub fn prune_side_tables(
+        &self,
+        max_liveness_age: std::time::Duration,
+        max_configure_generations: usize,
+    ) {
+        if !self.shared.pending_start.is_empty() {
+            return;
+        }
+        let _ = self.shared.tx.try_send(OwnerCommand::PruneSideTables {
+            max_liveness_age,
+            max_configure_generations,
+        });
     }
 
     /// Atomically check the causal fence against `evidence_before` AND
@@ -2542,6 +2565,12 @@ impl PeerRegistryOwner {
                     .unwrap_or(0);
                 let _ = reply.send(generation);
             }
+            OwnerCommand::PruneSideTables {
+                max_liveness_age,
+                max_configure_generations,
+            } => {
+                self.prune_side_tables(max_liveness_age, max_configure_generations);
+            }
             OwnerCommand::ReserveForReap {
                 addr,
                 evidence_before,
@@ -3226,6 +3255,18 @@ impl PeerRegistryOwner {
             );
             return None;
         }
+        if self
+            .liveness_evidence_at
+            .get(&addr)
+            .is_some_and(|seen_at| *seen_at > evidence_before)
+        {
+            trace!(
+                addr = %addr,
+                "reap reservation refused: address has newer liveness evidence after the \
+                 failure this reap is acting on"
+            );
+            return None;
+        }
         if self.current_ownership_token(&addr) != expected_ownership {
             trace!(
                 addr = %addr,
@@ -3589,6 +3630,40 @@ impl PeerRegistryOwner {
     /// that reconnect's own eventual teardown then finds an apparently
     /// still-live second session that in fact tore down long ago --
     /// permanently stranding the address.
+    fn prune_side_tables(
+        &mut self,
+        max_liveness_age: std::time::Duration,
+        max_configure_generations: usize,
+    ) {
+        let now = std::time::Instant::now();
+        self.liveness_evidence_at.retain(|addr, seen_at| {
+            self.addr_ownership.contains_key(addr)
+                || self.reap_reserved.contains_key(addr)
+                || now.saturating_duration_since(*seen_at) <= max_liveness_age
+        });
+
+        let cap = max_configure_generations.max(1);
+        if self.configure_peer_generation.len() > cap {
+            let active_peers: std::collections::HashSet<&PeerId> = self
+                .addr_ownership
+                .values()
+                .map(|owner| &owner.node_id)
+                .chain(self.operator_pinned.values())
+                .collect();
+            let mut removable: Vec<(u64, PeerId)> = self
+                .configure_peer_generation
+                .iter()
+                .filter(|(peer_id, _)| !active_peers.contains(*peer_id))
+                .map(|(peer_id, generation)| (*generation, peer_id.clone()))
+                .collect();
+            removable.sort_by_key(|(generation, _)| *generation);
+            let excess = self.configure_peer_generation.len().saturating_sub(cap);
+            for (_, peer_id) in removable.into_iter().take(excess) {
+                self.configure_peer_generation.remove(&peer_id);
+            }
+        }
+    }
+
     fn retract_owner(&mut self, addr: SocketAddr, owner: Owner) -> CommitSeq {
         self.claim_generation.remove(&addr);
         self.claim_committed_at.remove(&addr);
@@ -6344,5 +6419,33 @@ mod tests {
                  after a migrate races a concurrent pin"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn reserve_for_reap_refuses_when_liveness_evidence_is_newer() {
+        let (owner, _publisher) = owner_handle();
+        let target_addr = addr(41030);
+        let target_peer = peer("r4-reap-liveness-peer");
+
+        owner
+            .claim(
+                target_addr,
+                claim_of(target_peer.clone(), ClaimKind::Verified),
+                false,
+            )
+            .await;
+        let token = owner.ownership_token(&target_addr);
+        let evidence_before = std::time::Instant::now();
+        // Record direct liveness evidence strictly after `evidence_before`.
+        let newer = evidence_before + std::time::Duration::from_millis(1);
+        owner.note_liveness_evidence(target_addr, newer).await;
+
+        let reservation = owner
+            .reserve_for_reap(target_addr, evidence_before, token, None, Some(target_peer))
+            .await;
+        assert!(
+            reservation.is_none(),
+            "reserve_for_reap must refuse when liveness_evidence_at > evidence_before"
+        );
     }
 }

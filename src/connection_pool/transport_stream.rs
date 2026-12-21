@@ -336,9 +336,10 @@ impl<T> ConnectionPool<T> {
         // a new (often transient/discovered) dial cannot disconnect a live
         // cluster member to fit under the pool cap.
         if self.connections_by_addr.len() >= max_connections {
-            if let Some(oldest_addr) = self.select_lru_eviction_victim() {
-                let _ = self.remove_connection(oldest_addr);
-                warn!(addr = %oldest_addr, "removed oldest connection to make room");
+            if let Some((oldest_addr, oldest_conn)) = self.select_lru_eviction_victim_instance() {
+                if self.evict_lru_victim_instance(oldest_addr, &oldest_conn) {
+                    warn!(addr = %oldest_addr, "removed oldest connection to make room");
+                }
             }
         }
 
@@ -838,60 +839,9 @@ impl<T> ConnectionPool<T> {
                             return Err(e);
                         }
                     };
-                    registry_arc.set_peer_capabilities(addr, peer_caps);
-                    if let Some(node_id) = discovered_node_id.as_ref() {
-                        // REMOTE-3: role bound to the TLS-authenticated identity.
-                        let _ = registry_arc
-                            .note_remote_role(&crate::PeerId::from(node_id), peer_caps.remote_client_only);
-                    }
-
-                    let associated_node_id = match discovered_node_id {
-                        Some(node_id) => Some(node_id),
-                        None => registry_arc.lookup_node_id(&addr).await,
-                    };
-                    if let Some(node_id) = associated_node_id {
-                        registry_arc
-                            .associate_peer_capabilities_with_node(addr, node_id)
-                            .await;
-                    }
-
-                    // R-11: precompute what OUTBOUND sessions need to arm
-                    // the one-shot lower-sequence exemption, but do NOT arm
-                    // it here. `finalize_new_outbound_connection` can still
-                    // reject this exact candidate (a concurrent/preferred
-                    // rival wins the tie-break, or a publish race) without
-                    // erroring the connect attempt overall; arming before
-                    // that decision is known would strand the exemption on
-                    // a socket that never becomes live while the surviving
-                    // connection's subsequent gossip is rejected (its source
-                    // no longer matches this failed candidate). Arming is
-                    // therefore done inside `finalize_new_outbound_connection`
-                    // itself, only once this candidate is confirmed to be
-                    // the peer's live connection.
-                    //
-                    // The node_id is deliberately independent of
-                    // `associated_node_id` above: that value can fall back
-                    // to a cached `lookup_node_id` lookup when this
-                    // handshake itself didn't yield a cert-derived identity,
-                    // which is not evidence tied to this session. Arming
-                    // must only ever be backed by an identity this exact TLS
-                    // handshake cryptographically proved, so it is derived
-                    // here straight from the live connection's own peer
-                    // certificate -- before `tls_stream` is moved into
-                    // `finalize_new_outbound_connection`.
-                    //
-                    // The session discriminator is this outbound socket's
-                    // OWN local ephemeral port, not the dial target `addr`.
-                    // `addr` is the peer's fixed listening port, identical
-                    // for every connection we ever make to it, so it cannot
-                    // tell a redial's new connection apart from an old one
-                    // still draining -- unlike the inbound side, where the
-                    // remote's ephemeral port is naturally unique per
-                    // connection. `local_session_addr` is threaded through
-                    // this connection's own `ReadContext` and is what the
-                    // receive path compares against, so only a FullSync
-                    // arriving on THIS socket can consume or extend the
-                    // exemption.
+                    // Defer publishing peer capabilities and remote client-only role until
+                    // `finalize_new_outbound_connection_with_instance` confirms identity &
+                    // tie-break acceptance (REMOTE-3 / REMOTE-4).
                     let fresh_session_node_id = outbound_session_authenticated_node_id(&tls_stream);
 
                     // `finalize_new_outbound_connection_with_instance` builds the
@@ -913,6 +863,7 @@ impl<T> ConnectionPool<T> {
                             local_session_addr,
                             fresh_session_node_id,
                             connection_instance_id,
+                            Some(peer_caps),
                         )
                         .await;
                     match &result {

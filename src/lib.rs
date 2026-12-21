@@ -551,19 +551,52 @@ impl VectorClock {
 
     /// Compact the vector clock if it exceeds the maximum size (thread-safe)
     pub fn compact(&self, max_size: usize) {
+        self.compact_keeping_nodes(max_size, &[]);
+    }
+
+    /// Compact the vector clock if it exceeds `max_size`, always retaining the
+    /// `owner` node's entry when present (and `max_size > 0`).
+    pub fn compact_keeping_owner(&self, max_size: usize, owner: GossipNodeId) {
+        self.compact_keeping_nodes(max_size, &[owner]);
+    }
+
+    /// Compact the vector clock if it exceeds `max_size`, always retaining
+    /// entries for `protected` nodes (in priority order, up to `max_size`)
+    /// when present.
+    pub fn compact_keeping_nodes(&self, max_size: usize, protected: &[GossipNodeId]) {
         loop {
             let current = self.clocks.load();
             if current.len() <= max_size {
                 break;
             }
 
-            // Collect all entries and sort by clock value desc (drop small entries first).
-            let mut entries: Vec<(GossipNodeId, u64)> =
-                current.iter().map(|(k, v)| (*k, *v)).collect();
+            let mut kept_protected: Vec<(GossipNodeId, u64)> = Vec::new();
+            for node_id in protected {
+                if kept_protected.len() >= max_size {
+                    break;
+                }
+                if kept_protected.iter().any(|(kept, _)| kept == node_id) {
+                    continue;
+                }
+                if let Some(&clock) = current.get(node_id) {
+                    kept_protected.push((*node_id, clock));
+                }
+            }
+
+            // Collect non-protected entries and sort by clock value desc (drop small entries first).
+            let mut entries: Vec<(GossipNodeId, u64)> = current
+                .iter()
+                .filter(|(k, _)| !kept_protected.iter().any(|(kept, _)| kept == *k))
+                .map(|(k, v)| (*k, *v))
+                .collect();
             entries.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-            entries.truncate(max_size);
+            let remaining = max_size.saturating_sub(kept_protected.len());
+            entries.truncate(remaining);
 
             let mut next = BTreeMap::new();
+            for (node_id, clock) in kept_protected {
+                next.insert(node_id, clock);
+            }
             for (node_id, clock) in entries {
                 next.insert(node_id, clock);
             }
@@ -948,6 +981,54 @@ impl<T: 'static> Peer<T> {
     /// check are unaffected: the former never goes through the owner's
     /// pin/route machinery, and the latter keys off whatever connection is
     /// currently published, not off `addr`.
+    /// Atomically fence and claim `addr_to_peer_id[addr]` for a discovered
+    /// pre-dial route before mutating session routing or reindexing.
+    ///
+    /// Holds the `addr_to_peer_id` shard entry lock across ownership
+    /// validation and insertion so a concurrent inbound claim, reindex, or
+    /// competing discovered connect cannot be overwritten or stolen between
+    /// validation and publication.
+    fn try_claim_discovered_route(&self, addr: SocketAddr) -> bool {
+        let pool = &self.registry.connection_pool;
+        let addr_owned_by_other = || {
+            let owned_by_other_owner = self
+                .registry
+                .registry_owner
+                .owner_of(&addr)
+                .is_some_and(|owner| owner.node_id != self.peer_id);
+            let owned_by_other_conn = pool
+                .connections_by_addr
+                .read_sync(&addr, |_, conn| {
+                    conn.authenticated_peer_id
+                        .as_ref()
+                        .or(conn.embedded_peer_id.as_ref())
+                        .is_some_and(|owner| owner != &self.peer_id)
+                })
+                .unwrap_or(false);
+            owned_by_other_owner || owned_by_other_conn
+        };
+
+        let claimed = match pool.addr_to_peer_id.entry_sync(addr) {
+            scc::hash_map::Entry::Occupied(occupied) => {
+                occupied.get() == &self.peer_id && !addr_owned_by_other()
+            }
+            scc::hash_map::Entry::Vacant(vacant) => {
+                if addr_owned_by_other() {
+                    false
+                } else {
+                    vacant.insert_entry(self.peer_id.clone());
+                    true
+                }
+            }
+        };
+
+        if claimed {
+            pool.set_discovered_peer_addr(&self.peer_id, addr);
+            pool.reindex_connection_addr(&self.peer_id, addr);
+        }
+        claimed
+    }
+
     async fn connect_with_route_mode(&self, addr: &SocketAddr, required_peer: bool) -> Result<()> {
         if self.peer_id == self.registry.peer_id {
             tracing::warn!(
@@ -1005,13 +1086,13 @@ impl<T: 'static> Peer<T> {
                      one"
                 );
             }
-        } else {
-            let pool = &self.registry.connection_pool;
-            pool.set_discovered_peer_addr(&self.peer_id, *addr);
-            let _ = pool
-                .addr_to_peer_id
-                .upsert_sync(*addr, self.peer_id.clone());
-            pool.reindex_connection_addr(&self.peer_id, *addr);
+        } else if !self.try_claim_discovered_route(*addr) {
+            tracing::warn!(
+                peer_id = %self.peer_id,
+                addr = %addr,
+                "discovered connect target is currently owned by another peer; skipping \
+                 pre-dial route/alias overwrite"
+            );
         }
 
         // `gossip_state.peers` is deliberately NOT touched here, before the
@@ -1085,21 +1166,25 @@ impl<T: 'static> Peer<T> {
                 .await
                 .1
         } else {
-            self.registry.get_connection(*addr).await.map(|conn| {
-                // `conn.addr` may be a reused inbound connection's raw
-                // transport source rather than a corroborated dial target
-                // -- `ResolvedRoute::from_connection` needs the direction.
-                // Read from `conn` itself, captured when this exact handle
-                // was built, not re-looked-up by address: `connections_by_
-                // addr` can be evicted or reassigned to a DIFFERENT
-                // connection between resolving `conn` and a fresh lookup
-                // (pin-alias eviction is one such reassignment), which
-                // would attribute the wrong connection's direction here.
-                let direction = Some(conn.direction());
-                crate::registry::ConnectOutcome::resolved(
-                    crate::registry::ResolvedRoute::from_connection(conn.addr, direction),
-                )
-            })
+            self.registry
+                .connection_pool
+                .get_connection_with_node_id(*addr, Some(self.peer_id.to_node_id()))
+                .await
+                .map(|conn| {
+                    // `conn.addr` may be a reused inbound connection's raw
+                    // transport source rather than a corroborated dial target
+                    // -- `ResolvedRoute::from_connection` needs the direction.
+                    // Read from `conn` itself, captured when this exact handle
+                    // was built, not re-looked-up by address: `connections_by_
+                    // addr` can be evicted or reassigned to a DIFFERENT
+                    // connection between resolving `conn` and a fresh lookup
+                    // (pin-alias eviction is one such reassignment), which
+                    // would attribute the wrong connection's direction here.
+                    let direction = Some(conn.direction());
+                    crate::registry::ConnectOutcome::resolved(
+                        crate::registry::ResolvedRoute::from_connection(conn.addr, direction),
+                    )
+                })
         };
         match connect_result {
             Ok(outcome) => {
@@ -1127,14 +1212,24 @@ impl<T: 'static> Peer<T> {
                     );
                     let mut gossip_state = self.registry.gossip_state.lock().await;
                     let node_id = Some(self.peer_id.to_node_id());
-                    let peer_info = gossip_state.peers.entry(effective_addr).or_insert_with(|| {
-                        crate::registry::PeerInfo::for_connect_attempt(route, node_id)
-                    });
-                    peer_info.failures = 0;
-                    peer_info.last_failure_time = None;
-                    peer_info.last_failure_instant = None;
-                    peer_info.last_success = crate::current_timestamp();
-                    peer_info.last_response_received_ms = crate::current_timestamp_millis();
+                    let owned_by_foreign =
+                        gossip_state
+                            .peers
+                            .get(&effective_addr)
+                            .is_some_and(|existing| {
+                                existing.node_id.is_some() && existing.node_id != node_id
+                            });
+                    if !owned_by_foreign {
+                        let peer_info =
+                            gossip_state.peers.entry(effective_addr).or_insert_with(|| {
+                                crate::registry::PeerInfo::for_connect_attempt(route, node_id)
+                            });
+                        peer_info.failures = 0;
+                        peer_info.last_failure_time = None;
+                        peer_info.last_failure_instant = None;
+                        peer_info.last_success = crate::current_timestamp();
+                        peer_info.last_response_received_ms = crate::current_timestamp_millis();
+                    }
                 }
                 // Trigger an immediate gossip round to sync
                 let _ = self.registry.trigger_immediate_gossip().await;
@@ -1157,21 +1252,26 @@ impl<T: 'static> Peer<T> {
                 if !required_peer {
                     let mut gossip_state = self.registry.gossip_state.lock().await;
                     let node_id = Some(self.peer_id.to_node_id());
-                    let peer_info = gossip_state.peers.entry(*addr).or_insert_with(|| {
-                        crate::registry::PeerInfo::for_failed_connect_attempt(
-                            crate::registry::AttemptedRoute::new(*addr),
-                            node_id,
-                        )
+                    let owned_by_foreign = gossip_state.peers.get(addr).is_some_and(|existing| {
+                        existing.node_id.is_some() && existing.node_id != node_id
                     });
-                    peer_info.failures = self.registry.config.max_peer_failures;
-                    peer_info.last_failure_time = Some(crate::current_timestamp());
-                    peer_info.last_failure_instant = Some(std::time::Instant::now());
-                    tracing::debug!(
-                        peer_id = %self.peer_id,
-                        addr = %addr,
-                        failures = peer_info.failures,
-                        "Updated peer failure state after connection error"
-                    );
+                    if !owned_by_foreign {
+                        let peer_info = gossip_state.peers.entry(*addr).or_insert_with(|| {
+                            crate::registry::PeerInfo::for_failed_connect_attempt(
+                                crate::registry::AttemptedRoute::new(*addr),
+                                node_id,
+                            )
+                        });
+                        peer_info.failures = self.registry.config.max_peer_failures;
+                        peer_info.last_failure_time = Some(crate::current_timestamp());
+                        peer_info.last_failure_instant = Some(std::time::Instant::now());
+                        tracing::debug!(
+                            peer_id = %self.peer_id,
+                            addr = %addr,
+                            failures = peer_info.failures,
+                            "Updated peer failure state after connection error"
+                        );
+                    }
                 }
 
                 Err(GossipError::Network(std::io::Error::new(
@@ -1194,15 +1294,20 @@ impl<T: 'static> Peer<T> {
                 if !required_peer {
                     let mut gossip_state = self.registry.gossip_state.lock().await;
                     let node_id = Some(self.peer_id.to_node_id());
-                    let peer_info = gossip_state.peers.entry(*addr).or_insert_with(|| {
-                        crate::registry::PeerInfo::for_failed_connect_attempt(
-                            crate::registry::AttemptedRoute::new(*addr),
-                            node_id,
-                        )
+                    let owned_by_foreign = gossip_state.peers.get(addr).is_some_and(|existing| {
+                        existing.node_id.is_some() && existing.node_id != node_id
                     });
-                    peer_info.failures = self.registry.config.max_peer_failures;
-                    peer_info.last_failure_time = Some(crate::current_timestamp());
-                    peer_info.last_failure_instant = Some(std::time::Instant::now());
+                    if !owned_by_foreign {
+                        let peer_info = gossip_state.peers.entry(*addr).or_insert_with(|| {
+                            crate::registry::PeerInfo::for_failed_connect_attempt(
+                                crate::registry::AttemptedRoute::new(*addr),
+                                node_id,
+                            )
+                        });
+                        peer_info.failures = self.registry.config.max_peer_failures;
+                        peer_info.last_failure_time = Some(crate::current_timestamp());
+                        peer_info.last_failure_instant = Some(std::time::Instant::now());
+                    }
                 }
 
                 Err(GossipError::Network(std::io::Error::new(
@@ -1255,18 +1360,11 @@ impl<T: 'static> Peer<T> {
     pub async fn disconnect(&self) -> Result<()> {
         let pool = &self.registry.connection_pool;
 
-        if let Some(conn) = pool.get_connection_by_peer_id(&self.peer_id) {
-            // Mark connection as disconnected
+        if let Some(conn) = pool.disconnect_connection_by_peer_id(&self.peer_id) {
             conn.set_state(crate::connection_pool::ConnectionState::Disconnected);
-
-            // Get the peer address for mark_disconnected
-            let peer_addr = pool.get_configured_peer_addr(&self.peer_id);
-            if let Some(addr) = peer_addr {
-                pool.mark_disconnected(addr);
-            }
-
             tracing::info!(
                 peer_id = %self.peer_id,
+                addr = %conn.addr,
                 "Disconnected from peer"
             );
             Ok(())
@@ -2160,28 +2258,9 @@ mod tests {
             registry: registry.clone(),
         };
 
-        // Hold `gossip_state`'s lock across the window `connect_discovered`'s
-        // own `get_connection` call needs it, inside `lookup_node_id`'s
-        // identity resolution.
-        let guard = registry.gossip_state.lock().await;
-
-        let connect_task = {
-            let peer = peer.clone();
-            tokio::spawn(async move { peer.connect_discovered(&requested_addr).await })
-        };
-
-        // Let the spawned task run until it genuinely blocks on the lock
-        // this test still holds -- deterministic on the current-thread
-        // runtime `#[tokio::test]` defaults to: nothing else can make
-        // progress until this task yields, and there is no `.await` point
-        // between `connect_discovered`'s entry and that lock acquisition
-        // for it to have reached instead.
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
-
         // Establish peer_id's ONLY connection -- an OUTBOUND connection at
-        // `A`, never at `B` -- while the discovered call is provably
-        // blocked before it can observe it.
+        // `A`, never at `B` -- before calling `connect_discovered(B)` so the
+        // identity-pinned lookup resolves via `A` without dialing `B`.
         let (io, _peer_io) = tokio::io::duplex(1024);
         let (stream_handle, _writer_task, _reader_task) = LockFreeStreamHandle::new(
             io,
@@ -2194,6 +2273,7 @@ mod tests {
         let mut conn = LockFreeConnection::new(existing_addr, ConnectionDirection::Outbound);
         conn.stream_handle = Some(std::sync::Arc::new(stream_handle));
         conn.embedded_peer_id = Some(peer_id.clone());
+        conn.authenticated_peer_id = Some(peer_id.clone());
         conn.set_state(ConnectionState::Connected);
         let conn = std::sync::Arc::new(conn);
         registry.connection_pool.add_connection_by_peer_id(
@@ -2202,11 +2282,8 @@ mod tests {
             conn.clone(),
         );
 
-        drop(guard);
-
-        connect_task
+        peer.connect_discovered(&requested_addr)
             .await
-            .expect("connect_discovered task must not panic")
             .expect("must resolve the peer's existing outbound connection without a real dial");
 
         let gossip_state = registry.gossip_state.lock().await;
@@ -2385,5 +2462,158 @@ mod tests {
         } else {
             (second, first)
         }
+    }
+
+    #[tokio::test]
+    async fn discovered_alias_claim_preserves_existing_active_owner() {
+        let local_key = KeyPair::new_for_testing("alias-fence-local");
+        let owner_peer_id = KeyPair::new_for_testing("alias-fence-owner").peer_id();
+        let intruder_peer_id = KeyPair::new_for_testing("alias-fence-intruder").peer_id();
+
+        let registry = std::sync::Arc::new(registry::GossipRegistry::<()>::new(
+            "127.0.0.1:41030".parse().unwrap(),
+            GossipConfig {
+                key_pair: Some(local_key),
+                enable_peer_discovery: true,
+                allow_loopback_discovery: true,
+                ..GossipConfig::default()
+            },
+        ));
+        registry.connection_pool.set_registry(registry.clone());
+
+        let owned_addr: SocketAddr = "127.0.0.1:41031".parse().unwrap();
+        let conn_only_addr: SocketAddr = "127.0.0.1:41032".parse().unwrap();
+
+        // 1. Existing active owner in `addr_to_peer_id` must not be overwritten.
+        let _ = registry
+            .connection_pool
+            .addr_to_peer_id
+            .upsert_sync(owned_addr, owner_peer_id.clone());
+
+        let intruder = Peer {
+            peer_id: intruder_peer_id.clone(),
+            registry: registry.clone(),
+        };
+        assert!(
+            !intruder.try_claim_discovered_route(owned_addr),
+            "discovering peer must not claim an address already mapped to another owner"
+        );
+        assert_eq!(
+            registry
+                .connection_pool
+                .addr_to_peer_id
+                .read_sync(&owned_addr, |_, owner| owner.clone()),
+            Some(owner_peer_id.clone()),
+            "existing active owner in addr_to_peer_id must remain intact"
+        );
+        assert_eq!(
+            registry
+                .connection_pool
+                .get_configured_peer_addr(&intruder_peer_id),
+            None,
+            "declined discovering peer must not record a route to the other peer's address"
+        );
+
+        // 2. Active connection at `conn_only_addr` (mid-publish before `addr_to_peer_id`
+        //    is populated) must also block the alias claim.
+        let mut conn = crate::connection_pool::LockFreeConnection::new(
+            conn_only_addr,
+            crate::connection_pool::ConnectionDirection::Inbound,
+        );
+        conn.authenticated_peer_id = Some(owner_peer_id.clone());
+        let _ = registry
+            .connection_pool
+            .connections_by_addr
+            .upsert_sync(conn_only_addr, std::sync::Arc::new(conn));
+        assert!(
+            !intruder.try_claim_discovered_route(conn_only_addr),
+            "discovering peer must not claim an address with an active connection owned by another peer"
+        );
+        assert_eq!(
+            registry
+                .connection_pool
+                .addr_to_peer_id
+                .read_sync(&conn_only_addr, |_, owner| owner.clone()),
+            None,
+            "declined claim must leave addr_to_peer_id vacant"
+        );
+
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn discovered_alias_claim_is_atomic_under_concurrent_claims() {
+        let local_key = KeyPair::new_for_testing("alias-race-local");
+        let peer_a_id = KeyPair::new_for_testing("alias-race-a").peer_id();
+        let peer_b_id = KeyPair::new_for_testing("alias-race-b").peer_id();
+
+        let registry = std::sync::Arc::new(registry::GossipRegistry::<()>::new(
+            "127.0.0.1:41035".parse().unwrap(),
+            GossipConfig {
+                key_pair: Some(local_key),
+                enable_peer_discovery: true,
+                allow_loopback_discovery: true,
+                ..GossipConfig::default()
+            },
+        ));
+        registry.connection_pool.set_registry(registry.clone());
+
+        let peer_a = Peer {
+            peer_id: peer_a_id.clone(),
+            registry: registry.clone(),
+        };
+        let peer_b = Peer {
+            peer_id: peer_b_id.clone(),
+            registry: registry.clone(),
+        };
+
+        for iter in 0..400u16 {
+            let target_addr: SocketAddr = format!("127.0.0.1:{}", 42000 + iter).parse().unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+            let b1 = barrier.clone();
+            let pa = peer_a.clone();
+            let h1 = std::thread::spawn(move || {
+                b1.wait();
+                pa.try_claim_discovered_route(target_addr)
+            });
+
+            let b2 = barrier.clone();
+            let pb = peer_b.clone();
+            let h2 = std::thread::spawn(move || {
+                b2.wait();
+                pb.try_claim_discovered_route(target_addr)
+            });
+
+            let claimed_a = h1.join().expect("thread A must not panic");
+            let claimed_b = h2.join().expect("thread B must not panic");
+
+            assert!(
+                claimed_a ^ claimed_b,
+                "iter {iter}: exactly one peer must atomically win the vacant alias claim \
+                 (claimed_a={claimed_a}, claimed_b={claimed_b})"
+            );
+
+            let (winner, loser) = if claimed_a {
+                (&peer_a_id, &peer_b_id)
+            } else {
+                (&peer_b_id, &peer_a_id)
+            };
+            assert_eq!(
+                registry
+                    .connection_pool
+                    .addr_to_peer_id
+                    .read_sync(&target_addr, |_, owner| owner.clone()),
+                Some(winner.clone()),
+                "iter {iter}: addr_to_peer_id must point to the sole winning peer"
+            );
+            assert_ne!(
+                registry.connection_pool.get_configured_peer_addr(loser),
+                Some(target_addr),
+                "iter {iter}: losing peer must not have its session route polluted with target_addr"
+            );
+        }
+
+        registry.shutdown().await;
     }
 }
