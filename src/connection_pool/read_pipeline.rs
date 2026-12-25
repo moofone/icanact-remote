@@ -1810,19 +1810,44 @@ where
     Ok(())
 }
 
-fn ask_context_from_context(
-    ctx: &ReadContext,
+fn ask_context_from_context_with_guard<'a>(
+    ctx: &'a ReadContext,
     correlation_id: u32,
     request_id: Option<u64>,
-) -> Option<crate::AskContext<'_>> {
+    guard_slot: &'a crate::ask_responder::AskContextGuardSlot,
+) -> Option<crate::AskContext<'a>> {
     ctx.response_writer.as_ref().map(|writer| {
-        crate::AskContext::from_writer_with_request_id(
+        crate::AskContext::from_writer_with_guard_slot(
             correlation_id,
             writer,
             ctx.authenticated_peer_id.as_deref(),
             request_id,
+            guard_slot,
         )
     })
+}
+
+#[inline]
+fn finalize_sync_ask_disposition(
+    result: Result<crate::registry::AskDisposition>,
+    guard_slot: &crate::ask_responder::AskContextGuardSlot,
+) -> crate::registry::AskDisposition {
+    let disposition = match result {
+        Ok(disposition) => disposition,
+        Err(e) => crate::registry::AskDisposition::Nack(e.ask_nack_reason()),
+    };
+    match disposition {
+        crate::registry::AskDisposition::Deferred => crate::registry::AskDisposition::Deferred,
+        other => {
+            if guard_slot.claim_for_sync_disposition() {
+                other
+            } else {
+                // A responder minted from this AskContext already claimed the
+                // single reply token; suppress the duplicate wire frame (UP-1).
+                crate::registry::AskDisposition::Deferred
+            }
+        }
+    }
 }
 
 fn park_pooled_inline_response(
@@ -2293,6 +2318,7 @@ async fn process_read_result_io<S>(
     connection_instance_id: Option<u64>,
     authenticated_peer_id: Option<&crate::PeerId>,
     response_correlation: Option<&CorrelationTracker>,
+    response_writer: Option<&Arc<crate::ask_responder::ResponseWriter>>,
     sync_actor_handler: Option<&crate::registry::ActorMessageHandlerSyncCell>,
     stream: &mut S,
     bytes_written_counter: &Arc<AtomicUsize>,
@@ -2314,7 +2340,6 @@ where
             schema_hash,
             payload,
         } => {
-            let _ = request_id;
             if let (Some(expected), Some(received)) = (registry.config.schema_hash, schema_hash) {
                 // V5 authenticates the schema during Hello, so normal V5
                 // actor frames intentionally carry no repeated schema hash.
@@ -2335,34 +2360,114 @@ where
                 0
             };
             let correlation_opt = if corr_id == 0 { None } else { Some(corr_id) };
-            if msg_type == crate::MessageType::ActorTell as u8
-                && let Some(cell) = registry.actor_tell_handler_sync_context.load_full()
-            {
-                let handle_start = perf.map(|_| Instant::now());
-                cell.handle(
-                    actor_id,
-                    type_hash,
-                    payload,
-                    crate::TellContext::new(authenticated_peer_id),
-                )?;
-                if let (Some(perf), Some(start)) = (perf, handle_start) {
-                    perf.actor_handle_calls.fetch_add(1, Ordering::Relaxed);
-                    perf.actor_handle_ns
-                        .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if msg_type == crate::MessageType::ActorTell as u8 {
+                let guard = registry.actor_tell_handler_sync_context.load();
+                if let Some(cell) = guard.as_ref() {
+                    let handle_start = perf.map(|_| Instant::now());
+                    cell.handle(
+                        actor_id,
+                        type_hash,
+                        payload,
+                        crate::TellContext::new(authenticated_peer_id),
+                    )?;
+                    if let (Some(perf), Some(start)) = (perf, handle_start) {
+                        perf.actor_handle_calls.fetch_add(1, Ordering::Relaxed);
+                        perf.actor_handle_ns
+                            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                drop(guard);
+                let guard = registry.actor_tell_handler_sync.load();
+                if let Some(cell) = guard.as_ref() {
+                    let handle_start = perf.map(|_| Instant::now());
+                    cell.handle(actor_id, type_hash, payload)?;
+                    if let (Some(perf), Some(start)) = (perf, handle_start) {
+                        perf.actor_handle_calls.fetch_add(1, Ordering::Relaxed);
+                        perf.actor_handle_ns
+                            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    return Ok(());
+                }
             }
-            if msg_type == crate::MessageType::ActorTell as u8
-                && let Some(cell) = registry.actor_tell_handler_sync.load_full()
-            {
-                let handle_start = perf.map(|_| Instant::now());
-                cell.handle(actor_id, type_hash, payload)?;
-                if let (Some(perf), Some(start)) = (perf, handle_start) {
-                    perf.actor_handle_calls.fetch_add(1, Ordering::Relaxed);
-                    perf.actor_handle_ns
-                        .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+
+            // REM-READ-P1-02 (F-05): connections accepted before RemoteNode
+            // finishes installing split ask handlers snapshot `None` in
+            // `ReadContext` and fall through here. Check the live registry
+            // ask handlers for ActorAsk / RoutedActorAsk frames so deferred
+            // asks are never blackholed.
+            if msg_type == crate::MessageType::ActorAsk as u8 && corr_id != 0 {
+                if let Some(cell) = registry.actor_ask_immediate_handler_sync.load_full()
+                    && cell.can_handle(actor_id, type_hash)
+                {
+                    let handle_start = perf.map(|_| Instant::now());
+                    let disposition = match cell.handle(actor_id, type_hash, payload) {
+                        Ok(disposition) => disposition,
+                        Err(e) => crate::registry::AskDisposition::Nack(e.ask_nack_reason()),
+                    };
+                    if let (Some(perf), Some(start)) = (perf, handle_start) {
+                        perf.actor_handle_calls.fetch_add(1, Ordering::Relaxed);
+                        perf.actor_handle_ns
+                            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    drop(cell);
+                    let mut wrote_response_bytes = false;
+                    write_ask_disposition_io(
+                        registry.config.max_message_size,
+                        registry.config.schema_hash,
+                        stream,
+                        bytes_written_counter,
+                        bytes_since_flush,
+                        response_batch,
+                        streaming_responses,
+                        &mut wrote_response_bytes,
+                        corr_id,
+                        disposition,
+                        perf,
+                    )
+                    .await?;
+                    return Ok(());
                 }
-                return Ok(());
+                if let Some(cell) = registry.actor_ask_handler_sync.load_full()
+                    && let Some(writer) = response_writer
+                {
+                    let guard_slot = crate::ask_responder::AskContextGuardSlot::new();
+                    let context = crate::AskContext::from_writer_with_guard_slot(
+                        corr_id,
+                        writer,
+                        authenticated_peer_id,
+                        request_id,
+                        &guard_slot,
+                    );
+                    let handle_start = perf.map(|_| Instant::now());
+                    let disposition = finalize_sync_ask_disposition(
+                        cell.handle(actor_id, type_hash, payload, context),
+                        &guard_slot,
+                    );
+                    if let (Some(perf), Some(start)) = (perf, handle_start) {
+                        perf.actor_handle_calls.fetch_add(1, Ordering::Relaxed);
+                        perf.actor_handle_ns
+                            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    drop(guard_slot);
+                    drop(cell);
+                    let mut wrote_response_bytes = false;
+                    write_ask_disposition_io(
+                        registry.config.max_message_size,
+                        registry.config.schema_hash,
+                        stream,
+                        bytes_written_counter,
+                        bytes_since_flush,
+                        response_batch,
+                        streaming_responses,
+                        &mut wrote_response_bytes,
+                        corr_id,
+                        disposition,
+                        perf,
+                    )
+                    .await?;
+                    return Ok(());
+                }
             }
 
             let handle_start = perf.map(|_| Instant::now());
@@ -2429,12 +2534,13 @@ where
             correlation_id,
             payload,
         } => {
-            crate::handle::handle_response_message(
+            crate::handle::handle_response_message_with_peer(
                 registry,
                 peer_addr,
                 correlation_id,
                 payload,
                 response_correlation,
+                authenticated_peer_id,
             )
             .await;
             Ok(())
@@ -2520,46 +2626,6 @@ where
     where
         S: AsyncWrite + Unpin,
     {
-        if msg_type == crate::MessageType::ActorAsk as u8
-            && ctx.ask_immediate_handler_sync.is_none()
-            && ctx.ask_handler_sync.is_none()
-            && let Some(cell) = ctx.sync_actor_handler.as_ref()
-        {
-            let handle_start = perf.map(|_| Instant::now());
-            let response = cell.handle(actor_id, type_hash, payload, correlation_id);
-            if let (Some(perf), Some(start)) = (perf, handle_start) {
-                perf.actor_handle_calls.fetch_add(1, Ordering::Relaxed);
-                perf.actor_handle_ns
-                    .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            }
-            if let Some(correlation_id) = correlation_id {
-                let disposition = match response {
-                    Ok(Some(response)) => {
-                        Some(crate::registry::AskDisposition::Immediate(response))
-                    }
-                    Ok(None) => None,
-                    Err(e) => Some(crate::registry::AskDisposition::Nack(e.ask_nack_reason())),
-                };
-                if let Some(disposition) = disposition {
-                    write_ask_disposition_io(
-                        ctx.max_message_size,
-                        ctx.expected_schema_hash,
-                        stream,
-                        bytes_written_counter,
-                        bytes_since_flush,
-                        response_batch,
-                        streaming_responses,
-                        wrote_response_bytes,
-                        correlation_id,
-                        disposition,
-                        perf,
-                    )
-                    .await?;
-                }
-            }
-            return Ok(());
-        }
-
         if msg_type == crate::MessageType::ActorTell as u8 {
             if let Some(cell) = ctx.tell_handler_sync_context.as_ref() {
                 let handle_start = perf.map(|_| Instant::now());
@@ -2576,6 +2642,25 @@ where
                 }
                 result?;
                 return Ok(());
+            }
+            if let Some(registry) = ctx.registry_weak.upgrade() {
+                let guard = registry.actor_tell_handler_sync_context.load();
+                if let Some(cell) = guard.as_ref() {
+                    let handle_start = perf.map(|_| Instant::now());
+                    let result = cell.handle(
+                        actor_id,
+                        type_hash,
+                        payload,
+                        crate::TellContext::new(ctx.authenticated_peer_id.as_deref()),
+                    );
+                    if let (Some(perf), Some(start)) = (perf, handle_start) {
+                        perf.actor_handle_calls.fetch_add(1, Ordering::Relaxed);
+                        perf.actor_handle_ns
+                            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    result?;
+                    return Ok(());
+                }
             }
             if let Some(cell) = ctx.tell_handler_sync.as_ref() {
                 let handle_start = perf.map(|_| Instant::now());
@@ -2626,12 +2711,13 @@ where
                 .await?;
                 return Ok(());
             }
-            if let Some(cell) = ctx.ask_handler_sync.as_ref()
-                && let Some(context) = ask_context_from_context(ctx, correlation_id, request_id)
+            if ctx.ask_immediate_handler_sync.is_none()
+                && let Some(registry) = ctx.registry_weak.upgrade()
+                && let Some(cell) = registry.actor_ask_immediate_handler_sync.load_full()
+                && cell.can_handle(actor_id, type_hash)
             {
                 let handle_start = perf.map(|_| Instant::now());
-                // Same reasoning as the ask_immediate_handler_sync arm above.
-                let disposition = match cell.handle(actor_id, type_hash, payload, context) {
+                let disposition = match cell.handle(actor_id, type_hash, payload) {
                     Ok(disposition) => disposition,
                     Err(e) => crate::registry::AskDisposition::Nack(e.ask_nack_reason()),
                 };
@@ -2640,6 +2726,8 @@ where
                     perf.actor_handle_ns
                         .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
+                drop(cell);
+                drop(registry);
                 write_ask_disposition_io(
                     ctx.max_message_size,
                     ctx.expected_schema_hash,
@@ -2655,6 +2743,82 @@ where
                 )
                 .await?;
                 return Ok(());
+            }
+            if let Some(cell) = ctx.ask_handler_sync.as_ref() {
+                let guard_slot = crate::ask_responder::AskContextGuardSlot::new();
+                if let Some(context) = ask_context_from_context_with_guard(
+                    ctx,
+                    correlation_id,
+                    request_id,
+                    &guard_slot,
+                ) {
+                    let handle_start = perf.map(|_| Instant::now());
+                    // Same reasoning as the ask_immediate_handler_sync arm above.
+                    let disposition = finalize_sync_ask_disposition(
+                        cell.handle(actor_id, type_hash, payload, context),
+                        &guard_slot,
+                    );
+                    if let (Some(perf), Some(start)) = (perf, handle_start) {
+                        perf.actor_handle_calls.fetch_add(1, Ordering::Relaxed);
+                        perf.actor_handle_ns
+                            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    drop(guard_slot);
+                    write_ask_disposition_io(
+                        ctx.max_message_size,
+                        ctx.expected_schema_hash,
+                        stream,
+                        bytes_written_counter,
+                        bytes_since_flush,
+                        response_batch,
+                        streaming_responses,
+                        wrote_response_bytes,
+                        correlation_id,
+                        disposition,
+                        perf,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            } else if let Some(registry) = ctx.registry_weak.upgrade()
+                && let Some(cell) = registry.actor_ask_handler_sync.load_full()
+            {
+                let guard_slot = crate::ask_responder::AskContextGuardSlot::new();
+                if let Some(context) = ask_context_from_context_with_guard(
+                    ctx,
+                    correlation_id,
+                    request_id,
+                    &guard_slot,
+                ) {
+                    let handle_start = perf.map(|_| Instant::now());
+                    let disposition = finalize_sync_ask_disposition(
+                        cell.handle(actor_id, type_hash, payload, context),
+                        &guard_slot,
+                    );
+                    if let (Some(perf), Some(start)) = (perf, handle_start) {
+                        perf.actor_handle_calls.fetch_add(1, Ordering::Relaxed);
+                        perf.actor_handle_ns
+                            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    drop(guard_slot);
+                    drop(cell);
+                    drop(registry);
+                    write_ask_disposition_io(
+                        ctx.max_message_size,
+                        ctx.expected_schema_hash,
+                        stream,
+                        bytes_written_counter,
+                        bytes_since_flush,
+                        response_batch,
+                        streaming_responses,
+                        wrote_response_bytes,
+                        correlation_id,
+                        disposition,
+                        perf,
+                    )
+                    .await?;
+                    return Ok(());
+                }
             }
         }
 
@@ -3085,7 +3249,10 @@ mod write_actor_response_direct_size_gate_tests {
             sync_actor_handler: None,
             streaming_state_handoff: None,
         };
-        let ask_ctx_unauth = ask_context_from_context(&ctx_unauth, 1, None).expect("ask context");
+        let guard_slot_unauth = crate::ask_responder::AskContextGuardSlot::new();
+        let ask_ctx_unauth =
+            ask_context_from_context_with_guard(&ctx_unauth, 1, None, &guard_slot_unauth)
+                .expect("ask context");
         assert_eq!(
             ask_ctx_unauth.authenticated_peer_id(),
             None,
@@ -3125,7 +3292,10 @@ mod write_actor_response_direct_size_gate_tests {
         // Case 2: peer_id != authenticated_peer_id -> must use authenticated_peer_id.
         let mut ctx_auth = ctx_unauth.clone();
         ctx_auth.authenticated_peer_id = Some(Arc::new(cert_proven.clone()));
-        let ask_ctx_auth = ask_context_from_context(&ctx_auth, 2, None).expect("ask context");
+        let guard_slot_auth = crate::ask_responder::AskContextGuardSlot::new();
+        let ask_ctx_auth =
+            ask_context_from_context_with_guard(&ctx_auth, 2, None, &guard_slot_auth)
+                .expect("ask context");
         assert_eq!(
             ask_ctx_auth.authenticated_peer_id(),
             Some(&cert_proven),

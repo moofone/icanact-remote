@@ -83,6 +83,14 @@ impl PooledAlignedBuffer {
         }
     }
 
+    /// Grow the underlying aligned buffer incrementally to `new_len` bytes,
+    /// preserving already-received prefix bytes and 16-byte alignment (`C-06c`).
+    pub(crate) fn grow_to(&mut self, new_len: usize) {
+        if new_len > self.buffer.len() {
+            self.buffer.resize(new_len, 0);
+        }
+    }
+
     pub fn into_aligned_bytes(self) -> AlignedBytes {
         AlignedBytes::from_pooled_buffer(self)
     }

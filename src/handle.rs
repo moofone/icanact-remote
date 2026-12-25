@@ -1058,6 +1058,34 @@ impl<T> GossipClient<T> {
         ))
     }
 
+    /// Lookup a peer by address without re-pinning TLS SNI to a stale cached
+    /// peer identity when no operator-configured address pin exists.
+    ///
+    /// Intended for SWIM `connect_address` TOFU fallbacks when a dynamic peer
+    /// restarts on the same `SocketAddr` with a rotated ephemeral TLS `PeerId`.
+    /// Any configured `PeerAllowlist` and operator `configured_peer_id_for_addr`
+    /// pin remain enforced.
+    pub async fn lookup_address_unpinned(&self, addr: SocketAddr) -> Result<crate::RemoteActorRef> {
+        let conn = self
+            .registry
+            .connection_pool
+            .get_connection_unpinned_address(addr)
+            .await?;
+        let peer_id = self
+            .registry
+            .connection_pool
+            .peer_id_for_connected_addr(&addr, conn.addr)
+            .ok_or_else(|| {
+                crate::GossipError::ActorNotFound(format!("No peer ID found for {}", addr))
+            })?;
+        let location = crate::RemoteActorLocation::new_with_peer(addr, peer_id);
+        Ok(crate::RemoteActorRef::with_registry(
+            location,
+            Some(conn),
+            Arc::clone(&self.registry),
+        ))
+    }
+
     /// Instance id of the peer's live transport session. Capture this *before*
     /// an ask and pass it back to [`Self::note_peer_ask_streak_timeout`] /
     /// [`Self::note_peer_ask_hard_fault`] so eviction is guarded against
@@ -4568,39 +4596,6 @@ pub(crate) fn bind_with_reuseaddr(
         return bind_fallback_std(bind_addr, &cancel);
     }
 
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "linux",
-        target_os = "android",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))]
-    fn set_reuse_port_best_effort(socket: &Socket) -> std::io::Result<()> {
-        // Best-effort only. This is not required for correctness, so callers should ignore errors.
-        use std::os::unix::io::AsRawFd;
-
-        // Safety: setsockopt with stable pointers; any error is returned and treated as best-effort.
-        unsafe {
-            let fd = socket.as_raw_fd();
-            let optval: libc::c_int = 1;
-            let rc = libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_REUSEPORT,
-                &optval as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&optval) as libc::socklen_t,
-            );
-            if rc == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        }
-    }
-
     let domain = match bind_addr {
         SocketAddr::V4(_) => Domain::IPV4,
         SocketAddr::V6(_) => Domain::IPV6,
@@ -4614,24 +4609,12 @@ pub(crate) fn bind_with_reuseaddr(
         }
         Err(e) => return Err(GossipError::Network(e)),
     };
-    // Best-effort: some sandboxed environments return EPERM for these sockopts.
-    // They are not required for correctness (especially for ephemeral ports), so
-    // we don't fail startup if they're blocked.
+    // Best-effort: some sandboxed environments return EPERM for this sockopt.
+    // SO_REUSEADDR handles TIME_WAIT rebinding on restart while preserving
+    // EADDRINUSE against two live listeners binding the same fixed TCP port
+    // (never set SO_REUSEPORT on TCP listeners, which would allow split-brain
+    // dual-binding under the same UID).
     let _ = socket.set_reuse_address(true);
-    // Best-effort: allow immediate rebinding during restarts on platforms that support it.
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "linux",
-        target_os = "android",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        let _ = set_reuse_port_best_effort(&socket);
-    }
 
     if let Err(e) = socket.bind(&bind_addr.into()) {
         if is_sandbox_eperm(&e) {
@@ -6768,6 +6751,7 @@ pub(crate) async fn send_pooled_response(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) async fn handle_response_message(
     registry: &Arc<GossipRegistry>,
     peer_addr: SocketAddr,
@@ -6800,9 +6784,14 @@ pub(crate) async fn handle_response_message_with_peer(
     authenticated_peer_id: Option<&crate::PeerId>,
 ) {
     let mut payload = Some(payload);
+    let authenticated_peer_arc = authenticated_peer_id.map(|peer| Arc::new(peer.clone()));
 
     if let Some(correlation) = response_correlation {
-        if correlation.complete(correlation_id, &mut payload) {
+        if correlation.complete_attributed(
+            correlation_id,
+            &mut payload,
+            authenticated_peer_arc.as_ref(),
+        ) {
             return;
         }
     }
@@ -6810,33 +6799,37 @@ pub(crate) async fn handle_response_message_with_peer(
     let pool = &registry.connection_pool;
 
     // First, try to deliver via connection's embedded correlation tracker —
-    // never crossing to a different authenticated peer occupying `peer_addr`.
+    // never crossing to a different authenticated peer occupying `peer_addr`,
+    // and never letting an unauthenticated frame (`authenticated_peer_id == None`)
+    // complete an authenticated peer's tracker (REMOTE-3).
     let addr_conn = pool.get_connection_by_addr(&peer_addr);
     if let Some(ref conn) = addr_conn {
         let identity_ok = match authenticated_peer_id {
             Some(authed) => pool.connection_identity_matches_peer(conn, authed),
-            None => true,
+            None => conn.authenticated_peer_id.is_none(),
         };
         if identity_ok
             && let Some(ref correlation) = conn.correlation
-            && correlation.complete(correlation_id, &mut payload)
+            && correlation.complete_attributed(
+                correlation_id,
+                &mut payload,
+                authenticated_peer_arc.as_ref(),
+            )
         {
             return;
         }
     }
 
-    // FALLBACK: Use shared correlation tracker by authenticated peer_id (never
-    // falling back to a foreign peer's addr_to_peer_id row).
-    let fallback_peer_id = match authenticated_peer_id {
-        Some(authed) => Some(authed.clone()),
-        None => addr_conn
-            .as_ref()
-            .and_then(|conn| conn.authenticated_peer_id.clone())
-            .or_else(|| pool.get_peer_id_by_addr(&peer_addr)),
-    };
-    if let Some(peer_id) = fallback_peer_id {
-        if let Some(correlation) = pool.get_shared_correlation_tracker(&peer_id) {
-            if correlation.complete(correlation_id, &mut payload) {
+    // FALLBACK: Use shared correlation tracker strictly by authenticated
+    // peer_id — never widen `None` via unauthenticated `addr_to_peer_id` or
+    // `addr_conn.authenticated_peer_id` (REMOTE-3).
+    if let Some(peer_id) = authenticated_peer_id {
+        if let Some(correlation) = pool.get_shared_correlation_tracker(peer_id) {
+            if correlation.complete_attributed(
+                correlation_id,
+                &mut payload,
+                authenticated_peer_arc.as_ref(),
+            ) {
                 return;
             }
         }
@@ -6853,6 +6846,7 @@ pub(crate) async fn handle_response_message_with_peer(
 /// the shared-by-peer-id fallback) exactly, but completes the slot with
 /// `complete_nack` so the waiter resolves to `Err(GossipError::AskNacked)`
 /// immediately instead of the response payload path.
+#[allow(dead_code)]
 pub(crate) async fn handle_response_nack_message(
     registry: &Arc<GossipRegistry>,
     peer_addr: SocketAddr,
@@ -6896,7 +6890,7 @@ pub(crate) async fn handle_response_nack_message_with_peer(
     if let Some(ref conn) = addr_conn {
         let identity_ok = match authenticated_peer_id {
             Some(authed) => pool.connection_identity_matches_peer(conn, authed),
-            None => true,
+            None => conn.authenticated_peer_id.is_none(),
         };
         if identity_ok
             && let Some(ref correlation) = conn.correlation
@@ -6906,15 +6900,10 @@ pub(crate) async fn handle_response_nack_message_with_peer(
         }
     }
 
-    let fallback_peer_id = match authenticated_peer_id {
-        Some(authed) => Some(authed.clone()),
-        None => addr_conn
-            .as_ref()
-            .and_then(|conn| conn.authenticated_peer_id.clone())
-            .or_else(|| pool.get_peer_id_by_addr(&peer_addr)),
-    };
-    if let Some(peer_id) = fallback_peer_id {
-        if let Some(correlation) = pool.get_shared_correlation_tracker(&peer_id) {
+    // Never widen `None` via unauthenticated `addr_to_peer_id` or
+    // `addr_conn.authenticated_peer_id` (REMOTE-3).
+    if let Some(peer_id) = authenticated_peer_id {
+        if let Some(correlation) = pool.get_shared_correlation_tracker(peer_id) {
             if correlation.complete_nack(correlation_id, reason) {
                 return;
             }
@@ -7292,14 +7281,43 @@ where
     let pool = aligned_pool
         .cloned()
         .unwrap_or_else(|| Arc::new(crate::AlignedBytesPool::default()));
-    let mut buffer = crate::PooledAlignedBuffer::with_len(
-        crate::framing::LENGTH_PREFIX_LEN + decoded.body_len,
-        pool,
-    );
+    // C-06c (REM-READ-P1-03): pre-identification inbound first-frame read
+    // starts at <= 64 KiB and grows incrementally only as body bytes arrive,
+    // preventing a 4-byte length prefix from triggering a 10 MiB allocation on
+    // half-open connections before the Sybil connection cap runs.
+    const INITIAL_FIRST_FRAME_ALLOC_CAP: usize = 64 * 1024;
+    let total_len = crate::framing::LENGTH_PREFIX_LEN + decoded.body_len;
+    let initial_len = total_len.min(INITIAL_FIRST_FRAME_ALLOC_CAP);
+    let mut buffer = crate::PooledAlignedBuffer::with_len(initial_len, pool);
     buffer.as_mut_slice()[..crate::framing::LENGTH_PREFIX_LEN].copy_from_slice(&control);
-    reader
-        .read_exact(&mut buffer.as_mut_slice()[crate::framing::LENGTH_PREFIX_LEN..])
-        .await?;
+    if total_len <= INITIAL_FIRST_FRAME_ALLOC_CAP {
+        reader
+            .read_exact(&mut buffer.as_mut_slice()[crate::framing::LENGTH_PREFIX_LEN..])
+            .await?;
+    } else {
+        let mut read = crate::framing::LENGTH_PREFIX_LEN;
+        while read < total_len {
+            if read >= buffer.as_ref().len() {
+                let doubled = buffer
+                    .as_ref()
+                    .len()
+                    .saturating_mul(2)
+                    .max(INITIAL_FIRST_FRAME_ALLOC_CAP);
+                let next_len = doubled
+                    .min(total_len)
+                    .max(read.saturating_add(1).min(total_len));
+                buffer.grow_to(next_len);
+            }
+            let n = reader.read(&mut buffer.as_mut_slice()[read..]).await?;
+            if n == 0 {
+                return Err(GossipError::Network(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "early eof while reading initial TLS frame body",
+                )));
+            }
+            read += n;
+        }
+    }
     parse_message_from_pooled_buffer(buffer, decoded.body_len)
 }
 
@@ -7426,6 +7444,128 @@ mod framing_tests {
         );
         drop(slot_b);
         registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn handle_response_message_with_peer_attributes_and_blocks_unauthenticated_widening() {
+        let registry = std::sync::Arc::new(crate::registry::GossipRegistry::<()>::new(
+            "127.0.0.1:41022".parse().unwrap(),
+            crate::GossipConfig {
+                key_pair: Some(crate::KeyPair::new_for_testing("r4-resp-local-2")),
+                ..Default::default()
+            },
+        ));
+        let peer_b = crate::KeyPair::new_for_testing("r4-resp-peer-b-2").peer_id();
+        let shared_addr: SocketAddr = "127.0.0.1:41023".parse().unwrap();
+
+        let tracker_b = registry
+            .connection_pool
+            .get_or_create_correlation_tracker(&peer_b);
+        let slot_b = tracker_b.allocate().expect("allocate ask slot for peer B");
+        let corr_id = slot_b.id();
+        let mut authed_conn = crate::connection_pool::LockFreeConnection::new(
+            shared_addr,
+            crate::connection_pool::ConnectionDirection::Outbound,
+        );
+        authed_conn.authenticated_peer_id = Some(peer_b.clone());
+        authed_conn.embedded_peer_id = Some(peer_b.clone());
+        authed_conn.correlation = Some(tracker_b.clone());
+        let _ = registry
+            .connection_pool
+            .connections_by_addr
+            .upsert_sync(shared_addr, std::sync::Arc::new(authed_conn));
+        registry
+            .connection_pool
+            .add_addr_to_peer_id(shared_addr, peer_b.clone());
+
+        let aligned_pool = std::sync::Arc::new(crate::AlignedBytesPool::default());
+
+        // Unauthenticated (`None`) response/NACK must NOT widen via addr_to_peer_id
+        // or conn.authenticated_peer_id to complete peer_b's slot (REMOTE-3).
+        super::handle_response_message_with_peer(
+            &registry,
+            shared_addr,
+            corr_id,
+            crate::AlignedBytes::from_pooled_slice(b"unauth", aligned_pool.clone()),
+            None,
+            None,
+        )
+        .await;
+        super::handle_response_nack_message_with_peer(
+            &registry,
+            shared_addr,
+            corr_id,
+            framing::AskNackReason::NoDispatcher,
+            None,
+            None,
+        )
+        .await;
+
+        // Authenticated completion via Tier 3 (shared tracker) must preserve
+        // certificate attribution so `into_attributed_result` succeeds.
+        super::handle_response_message_with_peer(
+            &registry,
+            "127.0.0.1:41024".parse().unwrap(),
+            corr_id,
+            crate::AlignedBytes::from_pooled_slice(b"verified-reply", aligned_pool),
+            None,
+            Some(&peer_b),
+        )
+        .await;
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tracker_b.wait_for_response_no_timeout_outcome(corr_id),
+        )
+        .await
+        .expect("timed out waiting for peer_b slot")
+        .expect("peer_b slot must complete via attributed path");
+        let _ = slot_b.disarm();
+        let (answered_by, payload) = outcome
+            .into_attributed_result()
+            .expect("attributed completion must preserve PeerId");
+        assert_eq!(answered_by, peer_b);
+        assert_eq!(payload.as_ref(), b"verified-reply");
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn read_message_from_tls_reader_grows_incrementally_above_64k() {
+        // 160 KiB RawTell frame (> 64 KiB incremental cap) must decode intact.
+        let body = vec![0xABu8; 160 * 1024];
+        let control = framing::encode_control(framing::WireKind::RawTell, body.len());
+        let (mut writer, mut reader) = tokio::io::duplex(16 * 1024);
+        let write_body = body.clone();
+        let writer_task = tokio::spawn(async move {
+            writer.write_all(&control).await.unwrap();
+            writer.write_all(&write_body).await.unwrap();
+        });
+        let msg = read_message_from_tls_reader(&mut reader, 1024 * 1024, None)
+            .await
+            .expect("large first frame should grow incrementally and succeed");
+        writer_task.await.unwrap();
+        match msg {
+            MessageReadResult::Raw(bytes) => assert_eq!(bytes.as_ref(), body.as_slice()),
+            other => panic!("expected Raw frame, got {other:?}"),
+        }
+
+        // A 4-byte prefix claiming 10 MiB followed by immediate EOF must fail
+        // cleanly without allocating 10 MiB.
+        let huge_control = framing::encode_control(framing::WireKind::RawTell, 10 * 1024 * 1024);
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        let pool = std::sync::Arc::new(crate::AlignedBytesPool::default());
+        writer.write_all(&huge_control).await.unwrap();
+        drop(writer);
+        let err = read_message_from_tls_reader(&mut reader, 10 * 1024 * 1024, Some(&pool))
+            .await
+            .expect_err("truncated huge first frame must fail with EOF");
+        assert!(matches!(err, crate::GossipError::Network(_)));
+        let returned = pool.get_buffer(1);
+        assert!(
+            returned.capacity() <= 64 * 1024,
+            "stalled huge prefix must not allocate > 64 KiB before body bytes arrive, got {}",
+            returned.capacity()
+        );
     }
 
     fn parse_with_routes(

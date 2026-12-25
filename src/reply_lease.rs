@@ -322,12 +322,14 @@ impl ReplyLease {
             }
             return Err(error);
         }
-        if let Some(observed) = observed {
-            self.notify_observer(&observed);
-        }
         self.record.activate();
         let result = self.record.wait_complete().await;
         self.transferred = true;
+        if result.is_ok()
+            && let Some(observed) = observed
+        {
+            self.notify_observer(&observed);
+        }
         result
     }
 }

@@ -10938,6 +10938,16 @@ impl<T: 'static> GossipRegistry<T> {
             for addr in stale_known {
                 gossip_state.known_peers.pop(&addr);
             }
+            // Release the client-only session record once all dialable gossip
+            // state for this ephemeral peer has been scrubbed, still fenced by
+            // `session` and `!has_connection_by_peer_id(peer)`. Operator-
+            // configured required peers keep their client-only marker so the
+            // supervisor never redials them after disconnect.
+            if !self.connection_pool.has_connection_by_peer_id(peer)
+                && !self.connection_pool.is_required_peer(peer)
+            {
+                self.client_only_peers.remove_if_current(peer, session);
+            }
             (removed_any, pubsub_changed, should_trigger_immediate)
         };
         if removed_any {
@@ -22510,10 +22520,54 @@ mod tests {
             !registry.gossip_state.lock().await.peers.contains_key(&addr),
             "ending the current client-only session drops its peer state"
         );
-        assert!(registry.is_client_only_peer(&peer_id));
+        assert!(
+            !registry.is_client_only_peer(&peer_id),
+            "ending an unconfigured client-only session must remove its entry from ClientOnlyPeers"
+        );
 
+        let reconnected = registry
+            .note_remote_role(&peer_id, true)
+            .expect("reconnected client-only session");
+        assert!(registry.client_only_peers.is_current(&peer_id, reconnected));
         assert!(registry.note_remote_role(&peer_id, false).is_none());
         assert!(!registry.is_client_only_peer(&peer_id));
+    }
+
+    #[tokio::test]
+    async fn client_only_ephemeral_disconnect_cycles_never_evict_live_client() {
+        let registry = GossipRegistry::<()>::new(
+            "127.0.0.1:41950".parse().unwrap(),
+            GossipConfig {
+                key_pair: Some(crate::KeyPair::new_for_testing("client-only-cycle-server")),
+                ..Default::default()
+            },
+        );
+        let live_peer = PeerId::from_public_key(&crate::SecretKey::generate().public());
+        let live_session = registry
+            .note_remote_role(&live_peer, true)
+            .expect("live client-only session");
+
+        // 4,200 ephemeral client-only connect/disconnect cycles (> 4,096 cap).
+        for _ in 0..4200 {
+            let ephemeral_peer = PeerId::from_public_key(&crate::SecretKey::generate().public());
+            let session = registry
+                .note_remote_role(&ephemeral_peer, true)
+                .expect("ephemeral client-only session");
+            registry
+                .release_client_only_session(&ephemeral_peer, session)
+                .await;
+        }
+
+        assert!(
+            registry.is_client_only_peer(&live_peer),
+            "live client-only peer must remain registered after >4,096 ephemeral connect/disconnect cycles"
+        );
+        assert!(
+            registry
+                .client_only_peers
+                .is_current(&live_peer, live_session),
+            "live client-only session receipt must remain current"
+        );
     }
 
     /// A successful outbound dial is definitive, independent proof that

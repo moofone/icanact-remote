@@ -242,13 +242,34 @@ mod r11_outbound_arming_tests {
 }
 
 impl<T> ConnectionPool<T> {
+    #[cfg(test)]
     pub(super) async fn connect_via_stream(
+        &self,
+        addr: SocketAddr,
+        resolved_node_id: Option<crate::GossipNodeId>,
+        max_connections: usize,
+        connection_timeout: Duration,
+        registry_weak: std::sync::Weak<GossipRegistry>,
+    ) -> Result<ConnectionHandle<T>> {
+        self.connect_via_stream_with_options(
+            addr,
+            resolved_node_id,
+            max_connections,
+            connection_timeout,
+            registry_weak,
+            false,
+        )
+        .await
+    }
+
+    pub(super) async fn connect_via_stream_with_options(
         &self,
         mut addr: SocketAddr,
         resolved_node_id: Option<crate::GossipNodeId>,
         max_connections: usize,
         connection_timeout: Duration,
         registry_weak: std::sync::Weak<GossipRegistry>,
+        skip_stale_addr_pin: bool,
     ) -> Result<ConnectionHandle<T>> {
         let attempt_id = OUTBOUND_CONNECT_ATTEMPT_ID.fetch_add(1, Ordering::Relaxed);
         let requested_addr = addr;
@@ -313,8 +334,12 @@ impl<T> ConnectionPool<T> {
                 .as_ref()
                 .map(crate::PeerId::from)
                 .or_else(|| {
-                    self.addr_to_peer_id
-                        .read_sync(&addr, |_, peer| peer.clone())
+                    if skip_stale_addr_pin {
+                        None
+                    } else {
+                        self.addr_to_peer_id
+                            .read_sync(&addr, |_, peer| peer.clone())
+                    }
                 });
             if let Some(target_peer_id) = target_peer_id
                 && registry_arc.is_client_only_peer(&target_peer_id)
@@ -631,6 +656,7 @@ impl<T> ConnectionPool<T> {
 
                     let mut discovered_node_id = match resolved_node_id {
                         Some(node_id) => Some(node_id),
+                        None if skip_stale_addr_pin => None,
                         None => registry_arc.lookup_node_id(&addr).await,
                     };
 
