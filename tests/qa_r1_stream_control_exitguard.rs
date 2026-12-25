@@ -99,7 +99,21 @@ fn qa_r1_global_active_stream_budget_enforced_and_released_via_raii() {
         MAX_GLOBAL_ACTIVE_STREAM_BYTES
     );
 
+    // Serialize and wait for any concurrent test stream reservation to release
+    // so this global-budget assertion is deterministic and isolated.
+    static GLOBAL_BUDGET_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = GLOBAL_BUDGET_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let wait_start = std::time::Instant::now();
+    while global_active_stream_bytes() != 0 && wait_start.elapsed() < Duration::from_secs(5) {
+        std::thread::yield_now();
+    }
     let baseline = global_active_stream_bytes();
+    assert_eq!(
+        baseline, 0,
+        "global active stream budget must be idle before deterministic budget test"
+    );
     let mut states = Vec::with_capacity(conns_needed);
     let mut next_id = 1u64;
     for _ in 0..conns_needed {

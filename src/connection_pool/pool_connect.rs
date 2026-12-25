@@ -698,12 +698,15 @@ impl<T> ConnectionPool<T> {
             if !conn.is_connected() || stream_handle.exit_flag.load(Ordering::Acquire) {
                 return None;
             }
-            return Some(ConnectionHandle::new_stream(
-                addr,
-                conn.direction,
-                stream_handle.clone(),
-                correlation,
-            ));
+            return Some(
+                ConnectionHandle::new_stream(
+                    addr,
+                    conn.direction,
+                    stream_handle.clone(),
+                    correlation,
+                )
+                .with_remote_boot_id(conn.remote_boot_id),
+            );
         }
 
         None
@@ -1811,7 +1814,7 @@ impl<T> ConnectionPool<T> {
                         self.clear_address_route_if_retired(addr, connection);
                     }
                 }
-                connection.abort_tasks();
+                self.abort_retired_connection(connection, Some(peer_id));
             }
         }
         false
@@ -3485,7 +3488,7 @@ impl<T> ConnectionPool<T> {
         self.release_counted_connection(target);
 
         // H-004: Abort background tasks (writer, reader) to prevent resource leaks.
-        target.abort_tasks();
+        self.abort_retired_connection(target, Some(peer_id));
         if routing_changed {
             self.mark_routing_changed();
         }
@@ -3566,10 +3569,10 @@ impl<T> ConnectionPool<T> {
         // actually cleared the slot, never an unconditional
         // peer-id-keyed removal that could delete a newer instance already
         // reinserted under the same `peer_id`.
-        if let Some(peer_id) = peer_id_at_addr {
+        if let Some(peer_id) = peer_id_at_addr.as_ref() {
             let cleared = self
                 .peer_sessions
-                .read_sync(&peer_id, |_, session| {
+                .read_sync(peer_id, |_, session| {
                     session.compare_and_clear_current_connection(&connection)
                 })
                 .unwrap_or(false);
@@ -3603,12 +3606,12 @@ impl<T> ConnectionPool<T> {
                 );
                 let _ = self
                     .connections_by_peer
-                    .remove_if_sync(&peer_id, |v| Arc::ptr_eq(v, &connection));
+                    .remove_if_sync(peer_id, |v| Arc::ptr_eq(v, &connection));
             }
         }
 
         self.release_counted_connection(&connection);
-        connection.abort_tasks();
+        self.abort_retired_connection(&connection, peer_id_at_addr.as_ref());
         self.mark_routing_changed();
         Some(connection)
     }
@@ -3800,20 +3803,71 @@ impl<T> ConnectionPool<T> {
         }
 
         self.release_displaced_connection_count(failed_instance_id);
-        current.abort_tasks();
+        self.abort_retired_connection(current, None);
+    }
+
+    /// Retire a connection instance without cancelling a surviving live
+    /// sibling's asks on the shared session `CorrelationTracker`.
+    ///
+    /// When a different live `current_connection` exists for the peer and
+    /// shares `connection`'s tracker Arc, calls `abort_tasks_keep_correlation`
+    /// (which still cancels asks tagged with *this* instance's `instance_id`
+    /// so dead-socket `no_timeout` asks never hang). Otherwise falls through
+    /// to `abort_tasks()` so final teardown cancels every slot.
+    fn abort_retired_connection(
+        &self,
+        connection: &Arc<LockFreeConnection>,
+        peer_id_hint: Option<&crate::PeerId>,
+    ) {
+        let peer_id = peer_id_hint
+            .or(connection.authenticated_peer_id.as_ref())
+            .or(connection.embedded_peer_id.as_ref());
+        let shares_with_live_current = peer_id
+            .and_then(|pid| {
+                self.peer_sessions
+                    .read_sync(pid, |_, session| session.current_connection())
+                    .flatten()
+            })
+            .is_some_and(|current| {
+                !Arc::ptr_eq(&current, connection)
+                    && current.has_live_stream()
+                    && current.shares_correlation_tracker(connection)
+            });
+        if shares_with_live_current {
+            connection.abort_tasks_keep_correlation();
+        } else {
+            connection.abort_tasks();
+        }
+    }
+
+    /// Count distinct live connection instances indexed in `connections_by_addr`,
+    /// avoiding double-counting `peer_state_addr` + `ephemeral_addr` aliases of
+    /// the same underlying stream.
+    pub(crate) fn distinct_live_session_count(&self) -> usize {
+        let mut live_instances = std::collections::HashSet::new();
+        self.connections_by_addr.iter_sync(|_, conn| {
+            if conn.has_live_stream()
+                && let Some(handle) = conn.stream_handle.as_ref()
+            {
+                live_instances.insert(handle.instance_id());
+            }
+            true
+        });
+        live_instances.len()
     }
 
     /// Choose the least-recently-used connection eligible for eviction when
     /// the pool is at capacity.
     ///
-    /// Connections belonging to a configured/required peer (one we hold a
-    /// stable dial address for) are never selected: evicting a live cluster
-    /// member to admit a new — often transient or discovered — dial would
-    /// disconnect the cluster. When every connection is a configured peer this
-    /// returns `None` and the soft pool cap is allowed to flex rather than
-    /// dropping a required link.
+    /// Live healthy current peer sessions (and required cluster peers) are
+    /// NEVER selected: only dead/closed entries or superseded stale aliases
+    /// (whose peer already owns a different live `current_connection`) are
+    /// eligible. Dead/closed entries are preferred ahead of superseded ones.
+    /// When no eligible victim exists this returns `None` and the soft pool cap
+    /// flexes rather than tearing down a healthy live session.
     fn select_lru_eviction_victim_instance(&self) -> Option<(SocketAddr, Arc<LockFreeConnection>)> {
-        let mut oldest: Option<(SocketAddr, Arc<LockFreeConnection>, usize)> = None;
+        let mut oldest_dead: Option<(SocketAddr, Arc<LockFreeConnection>, usize)> = None;
+        let mut oldest_superseded: Option<(SocketAddr, Arc<LockFreeConnection>, usize)> = None;
         self.connections_by_addr.iter_sync(|addr, conn| {
             let is_required = conn
                 .authenticated_peer_id
@@ -3832,17 +3886,44 @@ impl<T> ConnectionPool<T> {
                 return true;
             }
             let last_used = conn.last_used.load(Ordering::Acquire);
-            match oldest {
-                None => oldest = Some((*addr, conn.clone(), last_used)),
-                Some((_, _, best_last_used)) => {
-                    if last_used < best_last_used {
-                        oldest = Some((*addr, conn.clone(), last_used));
+            if !conn.has_live_stream() {
+                match oldest_dead {
+                    None => oldest_dead = Some((*addr, conn.clone(), last_used)),
+                    Some((_, _, best_last_used)) if last_used < best_last_used => {
+                        oldest_dead = Some((*addr, conn.clone(), last_used));
                     }
+                    _ => {}
+                }
+                return true;
+            }
+            // Live open connection: only eligible if it has been superseded by
+            // a DIFFERENT live current session for the same peer.
+            let peer_id = conn
+                .authenticated_peer_id
+                .as_ref()
+                .or(conn.embedded_peer_id.as_ref())
+                .cloned()
+                .or_else(|| self.addr_to_peer_id.read_sync(addr, |_, pid| pid.clone()));
+            let is_superseded = peer_id.is_some_and(|pid| {
+                self.peer_sessions
+                    .read_sync(&pid, |_, session| session.current_connection())
+                    .flatten()
+                    .is_some_and(|current| !Arc::ptr_eq(&current, conn) && current.has_live_stream())
+            });
+            if is_superseded {
+                match oldest_superseded {
+                    None => oldest_superseded = Some((*addr, conn.clone(), last_used)),
+                    Some((_, _, best_last_used)) if last_used < best_last_used => {
+                        oldest_superseded = Some((*addr, conn.clone(), last_used));
+                    }
+                    _ => {}
                 }
             }
             true
         });
-        oldest.map(|(addr, conn, _)| (addr, conn))
+        oldest_dead
+            .or(oldest_superseded)
+            .map(|(addr, conn, _)| (addr, conn))
     }
 
     fn evict_lru_victim_instance(
@@ -4718,7 +4799,7 @@ impl<T> ConnectionPool<T> {
                 peer_id = ?peer_id_opt,
                 "outbound finalize rejected duplicate-boot candidate before address publication; live incumbent responded"
             );
-            connection_arc.abort_tasks();
+            self.abort_retired_connection(&connection_arc, peer_id_opt.as_ref());
             return Err(crate::GossipError::ConnectionExists);
         }
 
@@ -5059,7 +5140,8 @@ impl<T> ConnectionPool<T> {
                                 .correlation
                                 .clone()
                                 .unwrap_or_else(CorrelationTracker::new),
-                        );
+                        )
+                        .with_remote_boot_id(connection_arc.remote_boot_id);
                         let mut send_ok = true;
                         let identify_start = stream_handle.bytes_written();
                         let mut first_identify_end = None;
@@ -5244,7 +5326,8 @@ impl<T> ConnectionPool<T> {
                 .correlation
                 .clone()
                 .unwrap_or_else(CorrelationTracker::new),
-        ))
+        )
+        .with_remote_boot_id(connection_arc.remote_boot_id))
     }
 
     /// Mark a connection as disconnected

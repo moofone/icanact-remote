@@ -177,6 +177,11 @@ pub(crate) struct CorrelationTracker {
     next_id: AtomicU32,
     /// Fixed-size pending responses (boxed to avoid large stack allocations)
     pending: Box<[PendingResponseSlot]>,
+    /// Owning stream-handle `instance_id` for each slot (`0` = untagged/legacy).
+    /// Written with `Release` between `SLOT_RESERVED` and `SLOT_WAITING`, so
+    /// `cancel_instance` cancels only asks sent on a retiring connection
+    /// without touching a surviving sibling's live asks on the shared tracker.
+    slot_owners: Box<[AtomicU64]>,
 }
 
 impl std::fmt::Debug for CorrelationTracker {
@@ -299,9 +304,12 @@ impl CorrelationTracker {
             response: UnsafeCell::new(MaybeUninit::uninit()),
             waker: AtomicWaker::new(),
         });
+        let mut slot_owners = Vec::with_capacity(PENDING_RESPONSES_SIZE);
+        slot_owners.resize_with(PENDING_RESPONSES_SIZE, || AtomicU64::new(0));
         Arc::new(Self {
             next_id: AtomicU32::new(1),
             pending: pending.into_boxed_slice(),
+            slot_owners: slot_owners.into_boxed_slice(),
         })
     }
 
@@ -321,7 +329,19 @@ impl CorrelationTracker {
     /// The returned guard borrows from `self` rather than holding an Arc
     /// clone, so the success path adds zero atomic refcount traffic over
     /// the previous bare-`u16` API.
+    #[cfg(test)]
     pub(crate) fn allocate(&self) -> std::result::Result<SlotGuard<'_>, NoFreeSlots> {
+        self.allocate_for_instance(0)
+    }
+
+    /// Allocate a correlation ID tagged with the owning stream-handle
+    /// `instance_id` (`0` = untagged/legacy). Allows superseded-connection
+    /// teardown to cancel only asks written onto that dead socket while
+    /// preserving live sibling asks sharing this `CorrelationTracker`.
+    pub(crate) fn allocate_for_instance(
+        &self,
+        instance_id: u64,
+    ) -> std::result::Result<SlotGuard<'_>, NoFreeSlots> {
         // Bounded sweep: at most one full pass over the ring. On the
         // overwhelmingly common uncontended hot path the loop exits on the
         // first iteration, so the bound adds one register-resident counter
@@ -349,6 +369,7 @@ impl CorrelationTracker {
                 )
                 .is_ok()
             {
+                self.slot_owners[slot].store(instance_id, Ordering::Release);
                 slot_ref.waker.wake();
                 slot_ref
                     .state
@@ -535,6 +556,82 @@ impl CorrelationTracker {
                     std::hint::spin_loop();
                 }
                 _ => return,
+            }
+        }
+    }
+
+    /// Cancel all pending requests owned by `instance_id` (used when a
+    /// superseded connection is torn down while a sibling session remains live
+    /// on this shared tracker). Untagged slots (`0`) and other instances' slots
+    /// are left untouched.
+    pub(crate) fn cancel_instance(&self, instance_id: u64) {
+        if instance_id == 0 {
+            return;
+        }
+        for (slot, slot_ref) in self.pending.iter().enumerate() {
+            loop {
+                let current = slot_ref.state.load_packed(Ordering::Acquire);
+                let state = unpack_state(current);
+                if state == SLOT_EMPTY {
+                    break;
+                }
+                match state {
+                    SLOT_WAITING => {
+                        if self.slot_owners[slot].load(Ordering::Acquire) != instance_id {
+                            break;
+                        }
+                        if slot_ref
+                            .state
+                            .compare_exchange_packed(
+                                current,
+                                PACKED_EMPTY,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            slot_ref.waker.wake();
+                            break;
+                        }
+                    }
+                    SLOT_READY => {
+                        if self.slot_owners[slot].load(Ordering::Acquire) != instance_id {
+                            break;
+                        }
+                        let id = unpack_id(current);
+                        if slot_ref
+                            .state
+                            .compare_exchange_packed(
+                                current,
+                                pack_slot_state(id, SLOT_WRITING),
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            // SAFETY: `(id, SLOT_READY)` -> `(id, SLOT_WRITING)` with
+                            // `AcqRel` grants exclusive ownership of `response` until
+                            // `PACKED_EMPTY` is published with `Release` below.
+                            unsafe {
+                                (*slot_ref.response.get()).assume_init_drop();
+                            }
+                            slot_ref.state.store_packed(PACKED_EMPTY, Ordering::Release);
+                            slot_ref.waker.wake();
+                            break;
+                        }
+                    }
+                    SLOT_WRITING | SLOT_RESERVED | SLOT_REGISTERING => {
+                        // Fast skip if this busy slot doesn't belong to us once
+                        // reserved/waiting is stable; otherwise retry briefly.
+                        if state != SLOT_RESERVED
+                            && self.slot_owners[slot].load(Ordering::Acquire) != instance_id
+                        {
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    _ => break,
+                }
             }
         }
     }
@@ -1339,5 +1436,34 @@ mod correlation_tests {
 
         stop.store(true, Ordering::Relaxed);
         hammer.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_instance_cancels_only_matching_instance_and_preserves_sibling_and_untagged() {
+        let tracker = CorrelationTracker::new();
+        let untagged = tracker.allocate().expect("untagged slot");
+        let dead_a = tracker.allocate_for_instance(101).expect("dead A slot");
+        let dead_a2 = tracker.allocate_for_instance(101).expect("dead A2 slot");
+        let live_b = tracker.allocate_for_instance(202).expect("live B slot");
+
+        let s_untagged = CorrelationTracker::slot_index(untagged.id());
+        let s_a = CorrelationTracker::slot_index(dead_a.id());
+        let s_a2 = CorrelationTracker::slot_index(dead_a2.id());
+        let s_b = CorrelationTracker::slot_index(live_b.id());
+
+        tracker.cancel_instance(0);
+        assert_eq!(tracker.pending[s_untagged].state.load(Ordering::Acquire), SLOT_WAITING);
+        assert_eq!(tracker.pending[s_a].state.load(Ordering::Acquire), SLOT_WAITING);
+
+        tracker.cancel_instance(101);
+        assert_eq!(tracker.pending[s_a].state.load(Ordering::Acquire), SLOT_EMPTY);
+        assert_eq!(tracker.pending[s_a2].state.load(Ordering::Acquire), SLOT_EMPTY);
+        assert_eq!(tracker.pending[s_b].state.load(Ordering::Acquire), SLOT_WAITING);
+        assert_eq!(tracker.pending[s_untagged].state.load(Ordering::Acquire), SLOT_WAITING);
+
+        untagged.disarm();
+        dead_a.disarm();
+        dead_a2.disarm();
+        live_b.disarm();
     }
 }

@@ -1052,17 +1052,30 @@ impl RoutedPubSub {
                     && hot.topic_key == topic_key
                 {
                     for entry in hot.entries.iter() {
-                        self.publish_frame_to_conn(
-                            &entry.next_hop,
-                            &entry.conn,
-                            entry.destinations.as_ref(),
-                            topic_key,
-                            type_hash,
-                            payload.as_ref(),
-                            policy,
-                            metadata,
-                            stats,
-                        );
+                        if !entry.conn.is_closed() {
+                            self.publish_frame_to_conn(
+                                &entry.next_hop,
+                                &entry.conn,
+                                entry.destinations.as_ref(),
+                                topic_key,
+                                type_hash,
+                                payload.as_ref(),
+                                policy,
+                                metadata,
+                                stats,
+                            );
+                        } else {
+                            self.publish_frame_to_next_hop(
+                                &entry.next_hop,
+                                entry.destinations.as_ref(),
+                                topic_key,
+                                type_hash,
+                                payload.as_ref(),
+                                policy,
+                                metadata,
+                                stats,
+                            );
+                        }
                     }
                     return Ok(());
                 }
@@ -1310,7 +1323,15 @@ impl RoutedPubSub {
                 for (next_hop, destinations) in grouped {
                     let cached_live = next_conns
                         .get(&next_hop)
-                        .map(|conn| !conn.is_closed())
+                        .map(|conn| {
+                            !conn.is_closed()
+                                && conn.instance_id().is_some()
+                                && conn.instance_id()
+                                    == self
+                                        .registry
+                                        .connection_pool
+                                        .current_peer_connection_instance(&next_hop)
+                        })
                         .unwrap_or(false);
                     if cached_live {
                         routable.insert(next_hop, destinations);

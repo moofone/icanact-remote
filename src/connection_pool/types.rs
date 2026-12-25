@@ -189,6 +189,14 @@ impl LockFreeConnection {
             handle.known_superseded.store(true, Ordering::Release);
         }
         self.abort_tasks_inner(false);
+        // Still cancel asks that were allocated on *this* retiring instance so
+        // `no_timeout` asks written onto the dead TCP socket never hang forever,
+        // while leaving a surviving sibling's asks (and untagged slots) intact.
+        if let (Some(handle), Some(correlation)) =
+            (self.stream_handle.as_ref(), self.correlation.as_ref())
+        {
+            correlation.cancel_instance(handle.instance_id());
+        }
     }
 
     fn abort_tasks_inner(&self, cancel_correlation: bool) {

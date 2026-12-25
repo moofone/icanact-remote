@@ -2037,6 +2037,121 @@ fn send_inline_response_nonblocking(
     }
 }
 
+const MAX_FALLBACK_INFLIGHT_STREAMING_REPLIES: usize = 64;
+static FALLBACK_INFLIGHT_STREAMING_REPLIES: AtomicUsize = AtomicUsize::new(0);
+
+struct FallbackStreamingReplyGuard;
+
+impl FallbackStreamingReplyGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut current = FALLBACK_INFLIGHT_STREAMING_REPLIES.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_FALLBACK_INFLIGHT_STREAMING_REPLIES {
+                return None;
+            }
+            match FALLBACK_INFLIGHT_STREAMING_REPLIES.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for FallbackStreamingReplyGuard {
+    fn drop(&mut self) {
+        FALLBACK_INFLIGHT_STREAMING_REPLIES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Spawn a bounded detached streaming reply off `io_task` so
+/// `handle_assembled_message` never self-deadlocks awaiting `stream_gate` or
+/// `streaming_queue` space that only `io_task` drains (including during the
+/// first-frame accept handoff). When the per-connection cap is saturated,
+/// NACKs immediately with `AskNackReason::Backpressure`.
+fn spawn_streaming_response_nonblocking(
+    registry: &Arc<GossipRegistry>,
+    peer_addr: SocketAddr,
+    response_connection: Option<&Arc<crate::connection_pool::LockFreeConnection>>,
+    correlation_id: u32,
+    response: bytes::Bytes,
+) {
+    if let Some(stream_handle) =
+        resolve_response_stream_handle(registry, peer_addr, response_connection)
+    {
+        let Some(guard) = stream_handle.try_acquire_streaming_reply_guard() else {
+            warn!(
+                peer = %peer_addr,
+                correlation_id,
+                "In-flight streaming reply cap reached; NACKing with backpressure"
+            );
+            send_ask_nack_nonblocking(
+                registry,
+                peer_addr,
+                response_connection,
+                correlation_id,
+                crate::framing::AskNackReason::Backpressure,
+            );
+            return;
+        };
+        tokio::spawn(async move {
+            let _guard = guard;
+            let mut stream_started = false;
+            if let Err(e) = stream_handle
+                .stream_response_bytes_tracked(response, correlation_id, Some(&mut stream_started))
+                .await
+            {
+                warn!(
+                    peer = %peer_addr,
+                    error = %e,
+                    correlation_id,
+                    stream_started,
+                    "Failed to send streaming response"
+                );
+                if !stream_started
+                    && !matches!(e, GossipError::ConnectionClosed(_) | GossipError::Shutdown)
+                    && let Ok(header) = crate::framing::try_write_ask_nack_header(
+                        correlation_id,
+                        e.ask_nack_reason(),
+                    )
+                {
+                    let _ = stream_handle
+                        .write_header_and_payload_control_inline_immediate_nonblocking(
+                            header,
+                            16,
+                            bytes::Bytes::new(),
+                        )
+                        .or_else(|_| {
+                            stream_handle.write_header_and_payload_control_inline_nonblocking(
+                                header,
+                                16,
+                                bytes::Bytes::new(),
+                            )
+                        });
+                }
+            }
+        });
+    } else {
+        let Some(guard) = FallbackStreamingReplyGuard::try_acquire() else {
+            warn!(
+                peer = %peer_addr,
+                correlation_id,
+                "Fallback streaming reply cap reached; dropping reply to avoid OOM"
+            );
+            return;
+        };
+        let registry = Arc::clone(registry);
+        tokio::spawn(async move {
+            let _guard = guard;
+            send_streaming_response(&registry, peer_addr, correlation_id, response).await;
+        });
+    }
+}
+
 /// Non-blocking aligned inline response emission safe to invoke directly on
 /// `io_task`. Falls back to `send_inline_response_aligned` only when no
 /// `LockFreeStreamHandle` exists.
@@ -2304,7 +2419,13 @@ async fn handle_assembled_message(
                             response.len(),
                             response_mode,
                         ) {
-                            send_streaming_response(registry, peer_addr, corr_id, response).await;
+                            spawn_streaming_response_nonblocking(
+                                registry,
+                                peer_addr,
+                                response_connection,
+                                corr_id,
+                                response,
+                            );
                         } else {
                             send_inline_response_nonblocking(
                                 registry,
@@ -2323,7 +2444,13 @@ async fn handle_assembled_message(
                             response_mode,
                         ) {
                             let bytes = response.into_bytes();
-                            send_streaming_response(registry, peer_addr, corr_id, bytes).await;
+                            spawn_streaming_response_nonblocking(
+                                registry,
+                                peer_addr,
+                                response_connection,
+                                corr_id,
+                                bytes,
+                            );
                         } else {
                             send_inline_response_aligned_nonblocking(
                                 registry,
@@ -2364,7 +2491,13 @@ async fn handle_assembled_message(
                             }
                             let bytes = buf.freeze();
 
-                            send_streaming_response(registry, peer_addr, corr_id, bytes).await;
+                            spawn_streaming_response_nonblocking(
+                                registry,
+                                peer_addr,
+                                response_connection,
+                                corr_id,
+                                bytes,
+                            );
                         } else {
                             send_pooled_response_nonblocking(
                                 registry,

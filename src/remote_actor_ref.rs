@@ -50,6 +50,16 @@ impl RemoteConnection {
         self.inner.is_closed()
     }
 
+    /// Authenticated remote process incarnation reported during Hello, if any.
+    pub fn remote_boot_id(&self) -> Option<crate::handshake::RemoteBootId> {
+        self.inner.remote_boot_id()
+    }
+
+    /// Raw 16-byte representation of [`Self::remote_boot_id`], if present.
+    pub fn remote_boot_id_bytes(&self) -> Option<[u8; 16]> {
+        self.inner.remote_boot_id_bytes()
+    }
+
     pub async fn tell_bytes(&self, message: bytes::Bytes) -> crate::Result<()> {
         self.inner.tell_bytes(message).await
     }
@@ -549,38 +559,33 @@ impl<T> RemoteActorRef<T> {
             .await
     }
 
-    #[inline]
-    fn current_connection_or_not_listening(&self) -> crate::Result<Arc<RemoteConnection>> {
-        self.connection_slot.load_full().ok_or_else(|| {
-            crate::GossipError::ActorNotFound(format!(
-                "'{}' - not listening yet",
-                self.location.address
-            ))
-        })
-    }
-
-    /// Return a usable cached connection, waiting for an already-running
-    /// self-heal when the slot still contains a closed transport. The first
-    /// request that observes a closed slot owns the repair; later requests do
-    /// not fail spuriously with `ConnectionClosed` while that repair is in
-    /// flight. Waiting is bounded by the caller's deadline when one exists.
+    /// Return a usable cached connection, resolving/connecting lazily when the
+    /// slot starts as `None` (e.g. a `RemoteActorRef` returned by `lookup`
+    /// before the peer link finished establishing) and waiting for an
+    /// already-running self-heal when the slot still contains a closed
+    /// transport. Waiting is bounded by the caller's deadline when one exists.
     async fn current_connection_for_operation(
         &self,
         deadline: Option<tokio::time::Instant>,
     ) -> crate::Result<Arc<RemoteConnection>> {
         // Fast path for steady-state healthy sends (and first caller on a newly
         // closed slot): avoid touching the shared `watch` subscription entirely.
-        let current = self.current_connection_or_not_listening()?;
-        if !current.is_closed() {
-            return Ok(current);
-        }
-        if !self.recovery_in_flight.load(Ordering::Acquire) {
-            return Ok(current);
+        if let Some(current) = self.connection_slot.load_full() {
+            if !current.is_closed() {
+                return Ok(current);
+            }
+            if !self.recovery_in_flight.load(Ordering::Acquire) {
+                return Ok(current);
+            }
+        } else {
+            return self.resolve_missing_connection(deadline).await;
         }
 
         let mut completed = self.recovery_completed.subscribe();
         loop {
-            let current = self.current_connection_or_not_listening()?;
+            let Some(current) = self.connection_slot.load_full() else {
+                return self.resolve_missing_connection(deadline).await;
+            };
             if !current.is_closed() {
                 return Ok(current);
             }
@@ -608,6 +613,92 @@ impl<T> RemoteActorRef<T> {
                 }
             }
         }
+    }
+
+    /// Resolve and cache a live connection for a `RemoteActorRef` whose
+    /// `connection_slot` was initialized as `None`.
+    async fn resolve_missing_connection(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> crate::Result<Arc<RemoteConnection>> {
+        let Some(registry) = self.registry.upgrade() else {
+            return Err(crate::GossipError::Shutdown);
+        };
+        if registry.shutdown.load(Ordering::Acquire) {
+            return Err(crate::GossipError::Shutdown);
+        }
+        // Fast lock-free adoption if the pool already holds a connected session.
+        if let Some(handle) = registry
+            .connection_pool
+            .get_connected_connection_to_peer(&self.location.peer_id)
+        {
+            let conn = Arc::new(RemoteConnection::from_handle(handle));
+            if !conn.is_closed() {
+                return match self.compare_and_set_connection(None, Arc::clone(&conn)) {
+                    Ok(()) => Ok(conn),
+                    Err(Some(winner)) if !winner.is_closed() => Ok(winner),
+                    Err(_) => Ok(conn),
+                };
+            }
+        }
+        let dial_handle =
+            Self::dial_connection_to_peer(&registry, &self.location.peer_id, deadline).await?;
+        let conn = Arc::new(RemoteConnection::from_handle(dial_handle));
+        if conn.is_closed() {
+            return Err(crate::GossipError::ConnectionClosed(conn.addr));
+        }
+        match self.compare_and_set_connection(None, Arc::clone(&conn)) {
+            Ok(()) => Ok(conn),
+            Err(Some(winner)) if !winner.is_closed() => Ok(winner),
+            Err(_) => Ok(conn),
+        }
+    }
+
+    /// Non-blocking connection lookup that heals a `None` or closed slot via
+    /// the pool's lock-free `get_connected_connection_to_peer` snapshot.
+    /// Zero overhead on the steady-state open fast path.
+    #[inline]
+    fn current_or_heal_connected_nonblocking(&self) -> crate::Result<Arc<RemoteConnection>> {
+        let current = self.connection_slot.load_full();
+        if let Some(conn) = current.as_ref()
+            && !conn.is_closed()
+        {
+            return Ok(Arc::clone(conn));
+        }
+        if let Some(registry) = self.registry.upgrade()
+            && !registry.shutdown.load(Ordering::Acquire)
+            && let Some(fresh_handle) = registry
+                .connection_pool
+                .get_connected_connection_to_peer(&self.location.peer_id)
+        {
+            let fresh = Arc::new(RemoteConnection::from_handle(fresh_handle));
+            if !fresh.is_closed() {
+                return match self.compare_and_set_connection(current.as_ref(), Arc::clone(&fresh)) {
+                    Ok(()) => Ok(fresh),
+                    Err(Some(winner)) if !winner.is_closed() => Ok(winner),
+                    Err(_) => Ok(fresh),
+                };
+            }
+        }
+        current.ok_or_else(|| {
+            crate::GossipError::ActorNotFound(format!(
+                "'{}' - not listening yet",
+                self.location.address
+            ))
+        })
+    }
+
+    /// Treat per-connection `Shutdown` as a recoverable transport failure when
+    /// the owning registry itself is still running.
+    fn is_transport_failure_for_ref(&self, err: &crate::GossipError) -> bool {
+        if Self::is_transport_failure(err) {
+            return true;
+        }
+        matches!(err, crate::GossipError::Shutdown)
+            && self
+                .registry
+                .upgrade()
+                .is_some_and(|registry| !registry.shutdown.load(Ordering::Acquire))
     }
 
     /// Classify whether `err` indicates a dead/broken transport session (as
@@ -1153,7 +1244,7 @@ impl<T> RemoteActorRef<T> {
         // Direct call - ZERO LOCKS
         // ConnectionHandle.tell_bytes() avoids an extra payload clone.
         match conn.tell_bytes(message).await {
-            Err(err) if Self::is_transport_failure(&err) => {
+            Err(err) if self.is_transport_failure_for_ref(&err) => {
                 Err(self.preserve_ambiguous_ask_error(&conn, err, None).await)
             }
             other => other,
@@ -1168,7 +1259,7 @@ impl<T> RemoteActorRef<T> {
     /// relies on, so it benefits from a healed connection only if a previous
     /// `async` call on this ref already repaired the slot.
     pub fn try_tell_bytes(&self, message: bytes::Bytes) -> crate::Result<()> {
-        let conn = self.current_connection_or_not_listening()?;
+        let conn = self.current_or_heal_connected_nonblocking()?;
         conn.try_tell_bytes(message)
     }
 
@@ -1181,7 +1272,7 @@ impl<T> RemoteActorRef<T> {
     ) -> crate::Result<()> {
         let conn = self.current_connection_for_operation(None).await?;
         match conn.tell_actor_frame(actor_id, type_hash, payload).await {
-            Err(err) if Self::is_transport_failure(&err) => {
+            Err(err) if self.is_transport_failure_for_ref(&err) => {
                 Err(self.preserve_ambiguous_ask_error(&conn, err, None).await)
             }
             other => other,
@@ -1197,7 +1288,7 @@ impl<T> RemoteActorRef<T> {
         type_hash: u32,
         payload: bytes::Bytes,
     ) -> crate::Result<()> {
-        let conn = self.current_connection_or_not_listening()?;
+        let conn = self.current_or_heal_connected_nonblocking()?;
         conn.try_tell_actor_frame(actor_id, type_hash, payload)
     }
 
@@ -1282,7 +1373,7 @@ impl<T> RemoteActorRef<T> {
                     }
                 }
             }
-            Err(err) if Self::is_transport_failure(&err) => Err(self
+            Err(err) if self.is_transport_failure_for_ref(&err) => Err(self
                 .preserve_ambiguous_ask_error(&conn, err, Some(deadline))
                 .await),
             result => result,
@@ -1301,7 +1392,7 @@ impl<T> RemoteActorRef<T> {
             .ask_actor_frame_no_timeout(actor_id, type_hash, payload)
             .await
         {
-            Err(err) if Self::is_transport_failure(&err) => {
+            Err(err) if self.is_transport_failure_for_ref(&err) => {
                 Err(self.preserve_ambiguous_ask_error(&conn, err, None).await)
             }
             other => other,
@@ -1321,7 +1412,7 @@ impl<T> RemoteActorRef<T> {
         let conn = self.current_connection_for_operation(None).await?;
         // Direct call - ZERO LOCKS
         match conn.ask(request).await {
-            Err(err) if Self::is_transport_failure(&err) => {
+            Err(err) if self.is_transport_failure_for_ref(&err) => {
                 Err(self.preserve_ambiguous_ask_error(&conn, err, None).await)
             }
             other => other,
@@ -1343,7 +1434,7 @@ impl<T> RemoteActorRef<T> {
             .await?;
         let remaining = Self::remaining_until(deadline)?;
         match conn.ask_with_timeout_bytes(request, remaining).await {
-            Err(err) if Self::is_transport_failure(&err) => Err(self
+            Err(err) if self.is_transport_failure_for_ref(&err) => Err(self
                 .preserve_ambiguous_ask_error(&conn, err, Some(deadline))
                 .await),
             other => other,
@@ -1362,7 +1453,7 @@ impl<T> RemoteActorRef<T> {
             .await?;
         let remaining = Self::remaining_until(deadline)?;
         match conn.ask_direct(request, remaining).await {
-            Err(err) if Self::is_transport_failure(&err) => Err(self
+            Err(err) if self.is_transport_failure_for_ref(&err) => Err(self
                 .preserve_ambiguous_ask_error(&conn, err, Some(deadline))
                 .await),
             other => other,
@@ -1376,7 +1467,7 @@ impl<T> RemoteActorRef<T> {
     ) -> crate::Result<bytes::Bytes> {
         let conn = self.current_connection_for_operation(None).await?;
         match conn.ask_direct_no_timeout(request).await {
-            Err(err) if Self::is_transport_failure(&err) => {
+            Err(err) if self.is_transport_failure_for_ref(&err) => {
                 Err(self.preserve_ambiguous_ask_error(&conn, err, None).await)
             }
             other => other,
@@ -1391,7 +1482,7 @@ impl<T> RemoteActorRef<T> {
     pub async fn ask_deferred(&self, request: bytes::Bytes) -> crate::Result<crate::DeferredAsk> {
         let conn = self.current_connection_for_operation(None).await?;
         match conn.ask_deferred(request).await {
-            Err(err) if Self::is_transport_failure(&err) => {
+            Err(err) if self.is_transport_failure_for_ref(&err) => {
                 Err(self.preserve_ambiguous_ask_error(&conn, err, None).await)
             }
             other => other,
@@ -1414,7 +1505,7 @@ impl<T> RemoteActorRef<T> {
 
         let conn = self.current_connection_for_operation(None).await?;
         match conn.tell_typed(message).await {
-            Err(err) if Self::is_transport_failure(&err) => {
+            Err(err) if self.is_transport_failure_for_ref(&err) => {
                 Err(self.preserve_ambiguous_ask_error(&conn, err, None).await)
             }
             other => other,
@@ -1438,7 +1529,7 @@ impl<T> RemoteActorRef<T> {
     {
         let conn = self.current_connection_for_operation(None).await?;
         match conn.ask_typed(request).await {
-            Err(err) if Self::is_transport_failure(&err) => {
+            Err(err) if self.is_transport_failure_for_ref(&err) => {
                 Err(self.preserve_ambiguous_ask_error(&conn, err, None).await)
             }
             other => other,
@@ -1466,7 +1557,7 @@ impl<T> RemoteActorRef<T> {
     {
         let conn = self.current_connection_for_operation(None).await?;
         match conn.ask_typed_archived(request).await {
-            Err(err) if Self::is_transport_failure(&err) => {
+            Err(err) if self.is_transport_failure_for_ref(&err) => {
                 Err(self.preserve_ambiguous_ask_error(&conn, err, None).await)
             }
             other => other,
@@ -1502,7 +1593,7 @@ impl<T> RemoteActorRef<T> {
             .ask_typed_archived_with_timeout(request, remaining)
             .await
         {
-            Err(err) if Self::is_transport_failure(&err) => Err(self
+            Err(err) if self.is_transport_failure_for_ref(&err) => Err(self
                 .preserve_ambiguous_ask_error(&conn, err, Some(deadline))
                 .await),
             other => other,
@@ -1532,7 +1623,7 @@ impl<T> RemoteActorRef<T> {
             .ask_streaming_bytes(payload, type_hash, actor_id, remaining)
             .await
         {
-            Err(err) if Self::is_transport_failure(&err) => Err(self
+            Err(err) if self.is_transport_failure_for_ref(&err) => Err(self
                 .preserve_ambiguous_ask_error(&conn, err, Some(deadline))
                 .await),
             other => other,
@@ -1878,5 +1969,64 @@ mod tests {
 
         handle_a.shutdown().await;
         handle_b.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn none_connection_ref_resolves_lazily_and_heals_try_tell() {
+        let (key_pair_a, key_pair_b) = ordered_pair("none_ref_lazy_a", "none_ref_lazy_b");
+        let peer_id_b = key_pair_b.peer_id();
+        let config = GossipConfig {
+            gossip_interval: Duration::from_secs(300),
+            peer_supervisor_interval: Duration::from_secs(300),
+            ..Default::default()
+        };
+        let handle_a = GossipRegistryHandle::new_with_transport_stack(
+            "127.0.0.1:0".parse().unwrap(),
+            key_pair_a.to_secret_key(),
+            Some(config.clone()),
+            crate::BuilderTlsBootstrap,
+        )
+        .await
+        .unwrap();
+        let handle_b = GossipRegistryHandle::new_with_transport_stack(
+            "127.0.0.1:0".parse().unwrap(),
+            key_pair_b.to_secret_key(),
+            Some(config),
+            crate::BuilderTlsBootstrap,
+        )
+        .await
+        .unwrap();
+
+        let location =
+            RemoteActorLocation::new_with_peer(handle_b.registry.bind_addr, peer_id_b.clone());
+        handle_a
+            .registry
+            .connection_pool
+            .set_configured_peer_addr(&peer_id_b, handle_b.registry.bind_addr);
+
+        let lazy_ref: RemoteActorRef<()> =
+            RemoteActorRef::with_registry(location.clone(), None, Arc::clone(&handle_a.registry));
+        assert!(lazy_ref.connection_ref().is_none());
+
+        // Async `tell_actor_frame` on a `None`-connection ref must connect lazily instead of
+        // returning "not listening yet".
+        lazy_ref
+            .tell_actor_frame(1, 2, bytes::Bytes::from_static(b"lazy-tell"))
+            .await
+            .expect("async tell on None-connection ref must dial/resolve lazily");
+        assert!(lazy_ref.connection_ref().is_some());
+
+        // A separate `None`-connection ref calling `try_tell_bytes` must adopt the now-live pool
+        // session lock-free.
+        let uncached_try_ref: RemoteActorRef<()> =
+            RemoteActorRef::with_registry(location, None, Arc::clone(&handle_a.registry));
+        assert!(uncached_try_ref.connection_ref().is_none());
+        uncached_try_ref
+            .try_tell_actor_frame(1, 2, bytes::Bytes::from_static(b"healed-try"))
+            .expect("try_tell_actor_frame must adopt live pool session when slot is None");
+        assert!(uncached_try_ref.connection_ref().is_some());
+
+        handle_a.shutdown_and_wait().await;
+        handle_b.shutdown_and_wait().await;
     }
 }

@@ -740,6 +740,44 @@ mod disconnect_delivery_tests {
             "connections_by_peer must remain empty for target peer"
         );
     }
+
+    #[tokio::test]
+    async fn lru_eviction_never_evicts_live_healthy_session_and_deduplicates_aliases() {
+        let pool = ConnectionPool::<()>::new(1, Duration::from_secs(1));
+        let peer_id = crate::KeyPair::new_for_testing("r9-live-session-no-evict").peer_id();
+        let peer_state_addr: SocketAddr = "127.0.0.1:41301".parse().unwrap();
+        let ephemeral_addr: SocketAddr = "127.0.0.1:41302".parse().unwrap();
+
+        let (io, _peer_io) = tokio::io::duplex(1024);
+        let (handle, _w, _r) = super::LockFreeStreamHandle::new(
+            io,
+            peer_state_addr,
+            super::ChannelId::Global,
+            super::BufferConfig::default(),
+            None,
+            None,
+        );
+        let mut conn = LockFreeConnection::new(peer_state_addr, ConnectionDirection::Inbound);
+        conn.authenticated_peer_id = Some(peer_id.clone());
+        conn.embedded_peer_id = Some(peer_id.clone());
+        conn.stream_handle = Some(Arc::new(handle));
+        conn.set_state(super::ConnectionState::Connected);
+        let conn = Arc::new(conn);
+
+        assert!(pool.add_connection_by_peer_id(peer_id.clone(), peer_state_addr, conn.clone()));
+        pool.publish_address_index(ephemeral_addr, conn.clone(), Some(&peer_id));
+
+        assert_eq!(pool.connections_by_addr.len(), 2);
+        assert_eq!(
+            pool.distinct_live_session_count(),
+            1,
+            "peer_state_addr and ephemeral_addr aliases of one stream must count as 1 live session"
+        );
+        assert!(
+            pool.select_lru_eviction_victim_instance().is_none(),
+            "LRU eviction must never select a healthy live current session"
+        );
+    }
 }
 
 #[cfg(test)]

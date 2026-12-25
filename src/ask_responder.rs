@@ -274,15 +274,22 @@ impl AskResponseSink {
             })
     }
 
-    async fn send_response_bytes(&self, correlation_id: u32, payload: Bytes) -> Result<()> {
+    async fn send_response_bytes_tracked(
+        &self,
+        correlation_id: u32,
+        payload: Bytes,
+        stream_started: Option<&mut bool>,
+    ) -> Result<()> {
         match self {
             Self::StreamHandle(stream_handle) => {
                 stream_handle
-                    .send_response_auto_bytes(correlation_id, payload)
+                    .send_response_auto_bytes_tracked(correlation_id, payload, stream_started)
                     .await
             }
             Self::DeferredWriter(writer) => {
-                writer.send_response_bytes(correlation_id, payload).await
+                writer
+                    .send_response_bytes_tracked(correlation_id, payload, stream_started)
+                    .await
             }
         }
     }
@@ -786,9 +793,17 @@ impl ImmediateReplyFallback {
         } else {
             None
         };
+        // Once `StreamResponseStart` enters `streaming_queue`,
+        // `StreamAbortGuard` owns ordered `StreamAbort` cleanup; flipping
+        // `self.resolved = true` at that point prevents `Drop` from emitting a
+        // racing out-of-order `AskNack(Backpressure)` on cancellation/timeout.
         let result = responder
             .sink
-            .send_response_bytes(responder.correlation_id, response)
+            .send_response_bytes_tracked(
+                responder.correlation_id,
+                response,
+                Some(&mut self.resolved),
+            )
             .await;
         if result.is_ok() {
             self.resolved = true;
@@ -997,9 +1012,10 @@ impl AskResponder {
             None
         };
         let mut nack_guard = AsyncReplyNackGuard::new(self.correlation_id, &self.sink);
+        let mut stream_started = false;
         let result = self
             .sink
-            .send_response_bytes(self.correlation_id, response)
+            .send_response_bytes_tracked(self.correlation_id, response, Some(&mut stream_started))
             .await;
         match result {
             Ok(()) => {
@@ -1011,7 +1027,7 @@ impl AskResponder {
                 Ok(())
             }
             Err(error) => {
-                if matches!(error, GossipError::ConnectionClosed(_)) {
+                if stream_started || matches!(error, GossipError::ConnectionClosed(_)) {
                     nack_guard.disarm();
                 } else {
                     let reason = match &error {
@@ -1071,6 +1087,14 @@ impl AskResponder {
         mut self,
         response: Bytes,
     ) -> std::result::Result<(), TryReplyError> {
+        if response.len() > crate::MAX_STREAM_SIZE {
+            return Err(TryReplyError::ClaimUnavailable(
+                GossipError::MessageTooLarge {
+                    size: response.len(),
+                    max: crate::MAX_STREAM_SIZE,
+                },
+            ));
+        }
         if let Err(error) = claim_reply(&self.reply_guard) {
             return Err(TryReplyError::ClaimUnavailable(error));
         }
@@ -1158,6 +1182,14 @@ impl AskResponder {
         mut self,
         response: Bytes,
     ) -> std::result::Result<(), TryReplyError> {
+        if response.len() > crate::MAX_STREAM_SIZE {
+            return Err(TryReplyError::ClaimUnavailable(
+                GossipError::MessageTooLarge {
+                    size: response.len(),
+                    max: crate::MAX_STREAM_SIZE,
+                },
+            ));
+        }
         if let Err(error) = claim_reply(&self.reply_guard) {
             return Err(TryReplyError::ClaimUnavailable(error));
         }
@@ -1313,9 +1345,14 @@ impl ResponseWriter {
         })
     }
 
-    async fn send_response_bytes(&self, correlation_id: u32, payload: Bytes) -> Result<()> {
+    async fn send_response_bytes_tracked(
+        &self,
+        correlation_id: u32,
+        payload: Bytes,
+        stream_started: Option<&mut bool>,
+    ) -> Result<()> {
         self.stream_handle()?
-            .send_response_auto_bytes(correlation_id, payload)
+            .send_response_auto_bytes_tracked(correlation_id, payload, stream_started)
             .await
     }
 

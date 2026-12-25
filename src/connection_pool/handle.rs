@@ -19,6 +19,7 @@ pub struct ConnectionHandle<T = ()> {
     // Stream-based writer path (TCP/TLS/Noise/QUIC stream transports).
     stream_handle: Option<Arc<LockFreeStreamHandle>>,
     schema_hash: Option<u64>,
+    remote_boot_id: Option<crate::handshake::RemoteBootId>,
     // Correlation tracker for ask/response
     correlation: Arc<CorrelationTracker>,
     _marker: PhantomData<fn() -> T>,
@@ -214,9 +215,36 @@ impl<T> ConnectionHandle<T> {
             direction,
             stream_handle: Some(stream_handle),
             schema_hash,
+            remote_boot_id: None,
             correlation,
             _marker: PhantomData,
         }
+    }
+
+    pub(crate) fn with_remote_boot_id(
+        mut self,
+        remote_boot_id: Option<crate::handshake::RemoteBootId>,
+    ) -> Self {
+        self.remote_boot_id = remote_boot_id;
+        self
+    }
+
+    /// Authenticated remote process incarnation reported during Hello, if any.
+    #[inline]
+    pub fn remote_boot_id(&self) -> Option<crate::handshake::RemoteBootId> {
+        self.remote_boot_id
+    }
+
+    /// Raw 16-byte representation of [`Self::remote_boot_id`], if present.
+    #[inline]
+    pub fn remote_boot_id_bytes(&self) -> Option<[u8; 16]> {
+        self.remote_boot_id.map(|id| *id.as_bytes())
+    }
+
+    #[inline]
+    fn allocate_correlation(&self) -> Result<SlotGuard<'_>> {
+        let instance_id = self.instance_id().unwrap_or(0);
+        Ok(self.correlation.allocate_for_instance(instance_id)?)
     }
 
     /// This connection's direction, captured once at construction from the
@@ -400,12 +428,15 @@ impl<T> ConnectionHandle<T> {
         }
     }
 
-    /// Returns true if the underlying IO task has exited and the connection is closed.
+    /// Returns true if the underlying IO task has exited, shutdown was
+    /// signalled, or no stream handle is attached.
     pub fn is_closed(&self) -> bool {
         self.stream_handle
             .as_ref()
-            .map(|h| h.exit_flag.load(Ordering::Acquire))
-            .unwrap_or(false)
+            .map(|h| {
+                h.exit_flag.load(Ordering::Acquire) || h.shutdown_signal.load(Ordering::Acquire)
+            })
+            .unwrap_or(true)
     }
 
     /// Observability hook for tests/diagnostics: total bytes written to the socket by the IO task.
@@ -993,7 +1024,7 @@ impl<T> ConnectionHandle<T> {
     ) -> Result<CorrelationOutcome> {
         require_positive_timeout(timeout)?;
         let started_at = Instant::now();
-        let slot = self.correlation.allocate()?;
+        let slot = self.allocate_correlation()?;
         let correlation_id = slot.id();
         // One absolute deadline covers identification, route-bind admission,
         // write-queue admission, and the response wait. Admission used to
@@ -1098,7 +1129,7 @@ impl<T> ConnectionHandle<T> {
         type_hash: u32,
         payload: bytes::Bytes,
     ) -> Result<crate::AlignedBytes> {
-        let slot = self.correlation.allocate()?;
+        let slot = self.allocate_correlation()?;
         let correlation_id = slot.id();
         if let Err(e) = self
             .write_routed_actor_ask(correlation_id, actor_id, type_hash, payload)
@@ -1128,7 +1159,7 @@ impl<T> ConnectionHandle<T> {
     ) -> Result<PendingAsk> {
         require_positive_timeout(timeout)?;
         let started_at = Instant::now();
-        let slot = self.correlation.allocate()?;
+        let slot = self.allocate_correlation()?;
         let correlation_id = slot.id();
         let _remaining = admit_ask_with_deadline(
             timeout,
@@ -1334,7 +1365,7 @@ impl<T> ConnectionHandle<T> {
     ) -> Result<bytes::Bytes> {
         require_positive_timeout(timeout)?;
         self.reject_oversize_inline(framing::ASK_RESPONSE_HEADER_LEN, payload_len)?;
-        let slot = self.correlation.allocate()?;
+        let slot = self.allocate_correlation()?;
         let correlation_id = slot.id();
         let header = framing::try_write_ask_response_header(
             crate::MessageType::Ask,
@@ -1369,7 +1400,7 @@ impl<T> ConnectionHandle<T> {
     ) -> Result<bytes::Bytes> {
         require_positive_timeout(timeout)?;
         self.reject_oversize_inline(framing::ASK_RESPONSE_HEADER_LEN, request.len())?;
-        let slot = self.correlation.allocate()?;
+        let slot = self.allocate_correlation()?;
         let correlation_id = slot.id();
 
         let header = framing::try_write_ask_response_header(
@@ -1407,7 +1438,7 @@ impl<T> ConnectionHandle<T> {
     ) -> Result<bytes::Bytes> {
         require_positive_timeout(timeout)?;
         self.reject_oversize_inline(framing::DIRECT_ASK_HEADER_LEN, request.len())?;
-        let slot = self.correlation.allocate()?;
+        let slot = self.allocate_correlation()?;
         let correlation_id = slot.id();
         self.ask_direct_on_slot(
             correlation_id,
@@ -1438,7 +1469,7 @@ impl<T> ConnectionHandle<T> {
                 "ask_direct_with_id: request_id must be nonzero".to_string(),
             ));
         }
-        let slot = self.correlation.allocate()?;
+        let slot = self.allocate_correlation()?;
         let correlation_id = slot.id();
         self.ask_direct_on_slot(correlation_id, request_id, request, timeout, slot)
             .await
@@ -1468,7 +1499,7 @@ impl<T> ConnectionHandle<T> {
     /// `request_id` here.
     pub async fn ask_direct_no_timeout(&self, request: bytes::Bytes) -> Result<bytes::Bytes> {
         self.reject_oversize_inline(framing::DIRECT_ASK_HEADER_LEN, request.len())?;
-        let slot = self.correlation.allocate()?;
+        let slot = self.allocate_correlation()?;
         let correlation_id = slot.id();
 
         // Build DirectAsk header
@@ -1529,7 +1560,7 @@ impl<T> ConnectionHandle<T> {
         // `SlotGuard` cancels this exact correlation slot on every `?` or
         // cancellation path below. Only a successful terminal response calls
         // `disarm`, after `wait_for_response` has removed the waiter.
-        let slot = self.correlation.allocate()?;
+        let slot = self.allocate_correlation()?;
         let correlation_id = slot.id();
         let result = match tokio::time::timeout(timeout, async {
             let gate_guard = stream_handle.acquire_streaming_mode().await?;
@@ -1616,7 +1647,7 @@ impl<T> ConnectionHandle<T> {
         require_positive_timeout(timeout)?;
         self.reject_oversize_inline(framing::ASK_RESPONSE_HEADER_LEN, request.len())?;
         let started_at = Instant::now();
-        let slot = self.correlation.allocate()?;
+        let slot = self.allocate_correlation()?;
         let correlation_id = slot.id();
 
         let header = framing::try_write_ask_response_header(
@@ -1679,7 +1710,7 @@ impl<T> ConnectionHandle<T> {
         let mut batch_message = bytes::BytesMut::with_capacity(total_size);
 
         for request in requests {
-            let slot = self.correlation.allocate()?;
+            let slot = self.allocate_correlation()?;
 
             let header = framing::try_write_ask_response_header(
                 crate::MessageType::Ask,
@@ -2571,5 +2602,28 @@ mod zero_timeout_gate_tests {
             conn.ask_streaming_bytes(bytes::Bytes::from_static(b"stream"), 9, 7, Duration::ZERO),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn is_closed_returns_true_when_shutdown_signal_or_no_stream_handle() {
+        let conn = make_handle();
+        assert!(!conn.is_closed());
+        conn.stream_handle
+            .as_ref()
+            .expect("handle has stream")
+            .shutdown_signal
+            .store(true, Ordering::Release);
+        assert!(conn.is_closed());
+
+        let detached = ConnectionHandle::<()> {
+            addr: "127.0.0.1:1".parse().unwrap(),
+            direction: ConnectionDirection::Outbound,
+            stream_handle: None,
+            schema_hash: None,
+            remote_boot_id: None,
+            correlation: CorrelationTracker::new(),
+            _marker: PhantomData,
+        };
+        assert!(detached.is_closed());
     }
 }

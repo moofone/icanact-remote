@@ -17,6 +17,7 @@ pub struct AuthenticatedSessionReceipt {
     pub(crate) connection: Weak<LockFreeConnection>,
     peer: crate::PeerId,
     address: SocketAddr,
+    remote_boot_id: Option<crate::handshake::RemoteBootId>,
     exited: Arc<AtomicBool>,
     notify: Arc<Notify>,
 }
@@ -26,6 +27,7 @@ impl std::fmt::Debug for AuthenticatedSessionReceipt {
         f.debug_struct("AuthenticatedSessionReceipt")
             .field("peer", &self.peer)
             .field("address", &self.address)
+            .field("remote_boot_id", &self.remote_boot_id)
             .finish_non_exhaustive()
     }
 }
@@ -103,6 +105,7 @@ impl AuthenticatedSessionReceipt {
             connection: Arc::downgrade(target),
             peer,
             address: target.addr,
+            remote_boot_id: target.remote_boot_id,
             exited,
             notify,
         })
@@ -114,6 +117,14 @@ impl AuthenticatedSessionReceipt {
     /// Observed physical endpoint; informational, never teardown authority.
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+    /// Authenticated remote process incarnation reported during Hello, if any.
+    pub fn remote_boot_id(&self) -> Option<crate::handshake::RemoteBootId> {
+        self.remote_boot_id
+    }
+    /// Raw 16-byte representation of [`Self::remote_boot_id`], if present.
+    pub fn remote_boot_id_bytes(&self) -> Option<[u8; 16]> {
+        self.remote_boot_id.map(|id| *id.as_bytes())
     }
     /// The IO owner closed admission on this exact stream.
     pub fn is_closed(&self) -> bool {
