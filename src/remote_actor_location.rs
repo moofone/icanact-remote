@@ -292,12 +292,15 @@ impl RemoteActorLocation {
         hasher.update(format!("fallback_node_id:{}", peer_id));
         let hash_result = hasher.finalize();
 
-        // Convert the hash to a 32-byte array for GossipNodeId
-        let mut node_id_bytes = [0u8; 32];
-        node_id_bytes.copy_from_slice(&hash_result[..32]);
+        // Derive a deterministic, guaranteed-valid Ed25519 curve point from the
+        // SHA-256 seed instead of passing raw hash bytes (which fail curve
+        // decompression ~50% of the time).
+        let mut seed_bytes = [0u8; 32];
+        seed_bytes.copy_from_slice(&hash_result[..32]);
+        let verifying_key = ed25519_dalek::SigningKey::from_bytes(&seed_bytes).verifying_key();
 
-        GossipNodeId::from_bytes(&node_id_bytes)
-            .expect("SHA-256 output should always be valid GossipNodeId bytes")
+        GossipNodeId::from_bytes(verifying_key.as_bytes())
+            .expect("Ed25519 verifying key bytes should always be valid GossipNodeId bytes")
     }
 
     /// Derive the `GossipNodeId` for a peer from its verifying key, falling

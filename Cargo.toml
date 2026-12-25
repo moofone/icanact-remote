@@ -13,6 +13,7 @@ strict-zero-copy = []
 # feature lets production strip it entirely. Bonus optimisation discovered
 # during the slot-leak forensic investigation 2026-05-09.
 trace-correlation = []
+serde = ["dep:serde", "ed25519-dalek/serde"]
 
 [dependencies]
 crossbeam-queue = "0.3"
@@ -21,12 +22,12 @@ bytes = "1.0"
 libc = "0.2"
 scc = "3.8.4"
 lru = "0.18.2"  # LRU cache for known-peers
-ed25519-dalek = { version = "3.0", features = ["serde", "rand_core"] }
+ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 futures = "0.3"
 hex = "0.4"
 rand = "0.9.1"
 rkyv = { version = "0.8", features = ["bytecheck"] }
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"], optional = true }
 socket2 = { version = "0.5", features = ["all"] }
 thiserror = "2.0.12"
 tokio = { version = "1.52.1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

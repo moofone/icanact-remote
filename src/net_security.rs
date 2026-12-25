@@ -10,6 +10,9 @@ pub(crate) fn is_safe_to_dial(
     allow_loopback: bool,
     allow_link_local: bool,
 ) -> bool {
+    if addr.port() == 0 {
+        return false;
+    }
     match addr.ip() {
         IpAddr::V4(ipv4) => is_safe_ipv4(&ipv4, allow_private, allow_loopback, allow_link_local),
         IpAddr::V6(ipv6) => is_safe_ipv6(&ipv6, allow_private, allow_loopback, allow_link_local),
@@ -45,6 +48,11 @@ fn is_safe_ipv4(
     // Private (RFC 1918) and Shared / CGNAT (100.64.0.0/10, RFC 6598)
     let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
     if (ipv4.is_private() || is_cgnat) && !allow_private {
+        return false;
+    }
+
+    // IETF Protocol Assignments (192.0.0.0/24, RFC 6890)
+    if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
         return false;
     }
 
@@ -85,7 +93,27 @@ fn is_safe_ipv6(
         return is_safe_ipv4(&mapped, allow_private, allow_loopback, allow_link_local);
     }
 
+    // Loopback (::1) must be checked before the deprecated IPv4-compatible
+    // ::/96 range so allow_loopback continues to govern ::1.
+    if ipv6.is_loopback() {
+        return allow_loopback;
+    }
+
+    if ipv6.is_unspecified() {
+        return false;
+    }
+
     let segments = ipv6.segments();
+
+    // Deprecated IPv4-compatible IPv6 (::/96, RFC 4291). :: and ::1 are handled above.
+    if segments[0..6] == [0, 0, 0, 0, 0, 0] {
+        return false;
+    }
+
+    // SIIT IPv4-translated IPv6 (::ffff:0:0:0/96, RFC 2765).
+    if segments[0..4] == [0, 0, 0, 0] && segments[4] == 0xffff && segments[5] == 0 {
+        return false;
+    }
 
     // NAT64 well-known prefix (64:ff9b::/96, RFC 6052): check embedded IPv4.
     if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0, 0, 0, 0] {
@@ -120,16 +148,28 @@ fn is_safe_ipv6(
         return false;
     }
 
-    if ipv6.is_loopback() && !allow_loopback {
-        return false;
-    }
-
-    if ipv6.is_unspecified() {
-        return false;
-    }
-
     // Multicast (ff00::/8) is never a valid unicast peer target.
     if ipv6.is_multicast() {
+        return false;
+    }
+
+    // Deprecated site-local unicast (fec0::/10, RFC 3879).
+    if (segments[0] & 0xffc0) == 0xfec0 {
+        return false;
+    }
+
+    // Teredo tunneling (2001::/32, RFC 4380).
+    if segments[0] == 0x2001 && segments[1] == 0x0000 {
+        return false;
+    }
+
+    // Benchmarking (2001:2::/48, RFC 5180).
+    if segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0x0000 {
+        return false;
+    }
+
+    // ORCHIDv1 (2001:10::/28, RFC 4843) and ORCHIDv2 (2001:20::/28, RFC 7343).
+    if segments[0] == 0x2001 && matches!(segments[1] & 0xfff0, 0x0010 | 0x0020) {
         return false;
     }
 
@@ -344,5 +384,33 @@ mod tests {
         let six_to_four_link_local = addr(IpAddr::V6("2002:a9fe:0101::1".parse().unwrap()));
         assert!(!is_safe_to_dial(&six_to_four_link_local, true, true, false));
         assert!(is_safe_to_dial(&six_to_four_link_local, false, false, true));
+
+        // Port 0 and additional reserved/deprecated IPv4/IPv6 ranges are always rejected.
+        assert!(!is_safe_to_dial(
+            &SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 0),
+            true,
+            true,
+            true,
+        ));
+        for extra_bogon in [
+            addr(IpAddr::V4(Ipv4Addr::new(192, 0, 0, 1))),
+            addr(IpAddr::V6("::8.8.8.8".parse().unwrap())),
+            addr(IpAddr::V6("::127.0.0.1".parse().unwrap())),
+            addr(IpAddr::V6("::ffff:0:8.8.8.8".parse().unwrap())),
+            addr(IpAddr::V6("fec0::1".parse().unwrap())),
+            addr(IpAddr::V6("2001:0000:4136:e378::1".parse().unwrap())),
+            addr(IpAddr::V6("2001:2::1".parse().unwrap())),
+            addr(IpAddr::V6("2001:10::1".parse().unwrap())),
+            addr(IpAddr::V6("2001:20::1".parse().unwrap())),
+        ] {
+            assert!(
+                !is_safe_to_dial(&extra_bogon, true, true, true),
+                "additional bogon {extra_bogon} must remain blocked"
+            );
+        }
+        // ::1 still respects allow_loopback.
+        let v6_loopback = addr(IpAddr::V6(Ipv6Addr::LOCALHOST));
+        assert!(!is_safe_to_dial(&v6_loopback, true, false, true));
+        assert!(is_safe_to_dial(&v6_loopback, false, true, false));
     }
 }
