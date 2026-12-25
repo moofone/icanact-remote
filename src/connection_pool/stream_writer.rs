@@ -2414,6 +2414,164 @@ fn is_streaming_admission_backpressure(error: &crate::GossipError) -> bool {
     )
 }
 
+/// Lifecycle cleanup guard constructed synchronously inside
+/// `LockFreeStreamHandle::new_with_instance_id` *before* `tokio::spawn` and
+/// moved into the spawned IO task's closure capture (`REMOTE-P0-4`).
+///
+/// Because closure captures are dropped even when `AbortHandle::abort()`
+/// cancels a task prior to its first poll, `Verified` address-ownership claims,
+/// writer queues, and `ReplySlots` are always reclaimed deterministically.
+struct StreamIoExitGuard {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    write_queue: Arc<WriteQueue>,
+    immediate_write_queue: Arc<WriteQueue>,
+    streaming_queue: Arc<StreamingQueue>,
+    aborted_streams: Arc<AbortedStreams>,
+    reply_slots: Arc<crate::connection_pool::reply_slots::ReplySlots>,
+    response_correlation: Option<Arc<CorrelationTracker>>,
+    registry_weak: Option<std::sync::Weak<GossipRegistry>>,
+    peer_addr: Option<SocketAddr>,
+    peer_id: Option<crate::PeerId>,
+    session_source: Option<SocketAddr>,
+    instance_id: u64,
+    known_superseded: Arc<AtomicBool>,
+    orderly_exit: Arc<AtomicBool>,
+    failure_lifecycle: Arc<crate::registry::FailureLifecycleOwner>,
+}
+
+impl Drop for StreamIoExitGuard {
+    fn drop(&mut self) {
+        self.flag.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+        // Wake parked `push()` callers so they observe `closed` and
+        // return `ConnectionClosed` rather than hanging on a full queue.
+        self.reply_slots.close_and_reclaim();
+        self.write_queue.close_and_reclaim();
+        self.immediate_write_queue.close_and_reclaim();
+        self.streaming_queue.close_and_reclaim();
+        self.aborted_streams.clear();
+        let mut superseded = self.known_superseded.load(Ordering::Acquire);
+        let mut should_cancel_pending = !superseded;
+        if let (Some(registry_weak), Some(peer_addr)) =
+            (self.registry_weak.as_ref(), self.peer_addr)
+            && let Some(registry) = registry_weak.upgrade()
+        {
+            let expected_instance = self.instance_id;
+            let peer_id_hint = self.peer_id.clone();
+            let pool = &registry.connection_pool;
+            let peer_id = peer_id_hint.or_else(|| pool.get_peer_id_by_addr(&peer_addr));
+
+            if let (Some(peer_id), Some(session_source)) = (peer_id.as_ref(), self.session_source)
+                && let Ok(rt) = tokio::runtime::Handle::try_current()
+            {
+                let registry = registry.clone();
+                let peer_id = peer_id.clone();
+                rt.spawn(async move {
+                    registry
+                        .release_connection_scoped_claims_with_instance(
+                            &peer_id,
+                            session_source,
+                            Some(expected_instance),
+                        )
+                        .await;
+                });
+            }
+
+            if !superseded
+                && let Some(peer_id) = peer_id.as_ref()
+                && let Some(current) = pool.get_connection_by_peer_id_for_failure_handling(peer_id)
+                && let Some(handle) = current.stream_handle.as_ref()
+                && handle.instance_id() != expected_instance
+            {
+                superseded = true;
+                debug!(
+                    peer = %peer_addr,
+                    peer_id = %peer_id,
+                    exiting_instance = expected_instance,
+                    current_instance = handle.instance_id(),
+                    "IO task exited for stale connection; skipping pending cancel/failure handling"
+                );
+            } else if !superseded
+                && peer_id.is_none()
+                && let Some(current) = pool.get_lock_free_connection(peer_addr)
+                && let Some(handle) = current.stream_handle.as_ref()
+                && handle.instance_id() != expected_instance
+            {
+                superseded = true;
+                debug!(
+                    peer = %peer_addr,
+                    exiting_instance = expected_instance,
+                    current_instance = handle.instance_id(),
+                    "IO task exited for stale addr-mapped connection; skipping pending cancel/failure handling"
+                );
+            }
+
+            if superseded {
+                should_cancel_pending = false;
+                let retired = pool.remove_connection_instance_by_id(peer_addr, expected_instance);
+                if retired.is_none() {
+                    pool.release_displaced_connection_count(expected_instance);
+                }
+            }
+
+            if should_cancel_pending {
+                if self.orderly_exit.load(Ordering::Acquire) {
+                    info!(
+                        peer = %peer_addr,
+                        peer_id = ?peer_id,
+                        stream_instance_id = expected_instance,
+                        "transport_io_task_exit_orderly_close"
+                    );
+                } else {
+                    warn!(
+                        peer = %peer_addr,
+                        peer_id = ?peer_id,
+                        stream_instance_id = expected_instance,
+                        "transport_io_task_exit_current_connection"
+                    );
+                }
+                if let Some(correlation) = self.response_correlation.as_ref() {
+                    correlation.cancel_all();
+                }
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let failure_lifecycle = self.failure_lifecycle.clone();
+                    rt.spawn(async move {
+                        if let Err(e) = registry
+                            .handle_peer_connection_failure_with_owner(
+                                peer_addr,
+                                expected_instance,
+                                failure_lifecycle,
+                            )
+                            .await
+                        {
+                            warn!(
+                                peer = %peer_addr,
+                                error = %e,
+                                "IO task failure handling failed"
+                            );
+                        }
+                    });
+                }
+            }
+            return;
+        }
+
+        if superseded {
+            return;
+        }
+        warn!(
+            peer = ?self.peer_addr,
+            peer_id = ?self.peer_id,
+            stream_instance_id = self.instance_id,
+            "transport_io_task_exit_without_registry"
+        );
+        if let Some(correlation) = self.response_correlation.as_ref() {
+            correlation.cancel_all();
+        }
+    }
+}
+
 /// Truly lock-free streaming handle with dedicated background writer
 #[derive(Clone)]
 pub struct LockFreeStreamHandle {
@@ -2429,6 +2587,11 @@ pub struct LockFreeStreamHandle {
     /// Direction-local stream IDs. IDs never wrap on a live connection.
     next_stream_id: Arc<AtomicU32>,
     bytes_written: Arc<AtomicUsize>, // This tracks actual TCP bytes written
+    /// Dedicated progress notifier for `wait_until_bytes_written`, gated by
+    /// `bytes_written_waiters` so steady-state write batches do not lock
+    /// `exit_notify` or wake parked `wait_for_exit()` tasks (`REM-POOL-P1-05`).
+    bytes_written_notify: Arc<Notify>,
+    bytes_written_waiters: Arc<AtomicUsize>,
     shutdown_signal: Arc<AtomicBool>,
     exit_flag: Arc<AtomicBool>,
     exit_notify: Arc<Notify>,
@@ -2608,18 +2771,48 @@ impl LockFreeStreamHandle {
     }
 
     /// Confirm that the IO owner advanced through an enqueued identifying
-    /// frame, or fail if the physical stream exits first. The same notification
-    /// is subscribed before each atomic check, preventing a missed wake.
+    /// frame, or fail if the physical stream exits first. Uses a dedicated
+    /// `bytes_written_notify` gated by `bytes_written_waiters` (Dekker `SeqCst`
+    /// pairing) so steady-state write turns never wake `exit_notify` waiters.
     pub(crate) async fn wait_until_bytes_written(&self, minimum: usize) -> Result<()> {
+        if self.bytes_written.load(Ordering::Acquire) >= minimum {
+            return Ok(());
+        }
+        if self.exit_flag.load(Ordering::Acquire) {
+            return Err(GossipError::ConnectionClosed(self.addr));
+        }
+
+        struct WaiterGuard(Arc<AtomicUsize>);
+        impl Drop for WaiterGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        self.bytes_written_waiters.fetch_add(1, Ordering::SeqCst);
+        let _guard = WaiterGuard(Arc::clone(&self.bytes_written_waiters));
+
         loop {
-            let notified = self.exit_notify.notified();
+            let written_notified = self.bytes_written_notify.notified();
+            tokio::pin!(written_notified);
+            written_notified.as_mut().enable();
+
+            let exit_notified = self.exit_notify.notified();
+            tokio::pin!(exit_notified);
+            exit_notified.as_mut().enable();
+
+            std::sync::atomic::fence(Ordering::SeqCst);
             if self.bytes_written.load(Ordering::Acquire) >= minimum {
                 return Ok(());
             }
             if self.exit_flag.load(Ordering::Acquire) {
                 return Err(GossipError::ConnectionClosed(self.addr));
             }
-            notified.await;
+
+            tokio::select! {
+                _ = written_notified => {}
+                _ = exit_notified => {}
+            }
         }
     }
 
@@ -2760,6 +2953,8 @@ impl LockFreeStreamHandle {
 
         // Create shared counter for actual TCP bytes written
         let bytes_written = Arc::new(AtomicUsize::new(0));
+        let bytes_written_notify = Arc::new(Notify::new());
+        let bytes_written_waiters = Arc::new(AtomicUsize::new(0));
 
         // Keep immediate control replies in a separate bounded queue. Normal
         // traffic can saturate its own queue without rejecting a critical reply.
@@ -2779,20 +2974,46 @@ impl LockFreeStreamHandle {
             .as_ref()
             .map(|ctx| ctx.max_message_size)
             .unwrap_or(MASTER_BUFFER_SIZE);
+
+        // REMOTE-P0-4: construct `ExitGuard` synchronously BEFORE `tokio::spawn`
+        // and move it into the spawned future's closure capture so aborting the
+        // task before its first poll (e.g. during simultaneous-dial tie-break)
+        // still runs `ExitGuard::drop` to release Verified address claims and
+        // close/reclaim queues and reply slots.
+        let exit_guard = StreamIoExitGuard {
+            flag: exit_flag.clone(),
+            notify: exit_notify.clone(),
+            write_queue: write_queue.clone(),
+            immediate_write_queue: immediate_write_queue.clone(),
+            streaming_queue: streaming_queue.clone(),
+            aborted_streams: aborted_streams.clone(),
+            reply_slots: reply_slots.clone(),
+            response_correlation: read_context
+                .as_ref()
+                .and_then(|ctx| ctx.response_correlation.clone()),
+            registry_weak: read_context.as_ref().map(|ctx| ctx.registry_weak.clone()),
+            peer_addr: read_context.as_ref().map(|ctx| ctx.peer_addr),
+            peer_id: read_context.as_ref().and_then(|ctx| ctx.peer_id.clone()),
+            session_source: read_context.as_ref().map(|ctx| ctx.session_source),
+            instance_id,
+            known_superseded: known_superseded.clone(),
+            orderly_exit: orderly_exit.clone(),
+            failure_lifecycle: failure_lifecycle.clone(),
+        };
+
         // Spawn background writer task with exclusive TCP access - NO MUTEX!
         let writer_handle = {
             let shutdown_signal = shutdown_signal.clone();
             let bytes_written_for_task = bytes_written.clone();
+            let bytes_written_notify_for_task = bytes_written_notify.clone();
+            let bytes_written_waiters_for_task = bytes_written_waiters.clone();
             let streaming_active_for_task = streaming_active.clone();
             let flush_pending_for_task = flush_pending.clone();
-            let exit_flag_for_task = exit_flag.clone();
             let exit_notify_for_task = exit_notify.clone();
             let inbound_activity_counter_for_task = inbound_activity_counter.clone();
             let inbound_activity_notify_for_task = inbound_activity_notify.clone();
             let liveness_probe_waiters_for_task = liveness_probe_waiters.clone();
-            let known_superseded_for_task = known_superseded.clone();
             let orderly_exit_for_task = orderly_exit.clone();
-            let failure_lifecycle_for_task = failure_lifecycle.clone();
             let identify_ready_for_task = identify_ready.clone();
             let writer_addr = addr;
             let writer_channel_id = channel_id;
@@ -2805,6 +3026,7 @@ impl LockFreeStreamHandle {
             let streaming_threshold = buffer_config.streaming_threshold();
 
             tokio::spawn(async move {
+                let exit_guard = exit_guard;
                 info!(
                     addr = %writer_addr,
                     channel_id = ?writer_channel_id,
@@ -2814,6 +3036,8 @@ impl LockFreeStreamHandle {
                     stream,
                     shutdown_signal,
                     bytes_written_for_task,
+                    bytes_written_notify_for_task,
+                    bytes_written_waiters_for_task,
                     flush_pending_for_task,
                     streaming_active_for_task,
                     write_queue,
@@ -2825,17 +3049,16 @@ impl LockFreeStreamHandle {
                     next_stream_id,
                     read_context,
                     instance_id,
-                    exit_flag_for_task,
+                    exit_guard.flag.clone(),
                     exit_notify_for_task,
                     inbound_activity_counter_for_task,
                     inbound_activity_notify_for_task,
                     liveness_probe_waiters_for_task,
-                    known_superseded_for_task,
                     identify_ready_for_task,
                     orderly_exit_for_task.clone(),
-                    failure_lifecycle_for_task,
                 )
                 .await;
+                drop(exit_guard);
                 if orderly_exit_for_task.load(Ordering::Acquire) {
                     debug!(
                         addr = %writer_addr,
@@ -2862,6 +3085,8 @@ impl LockFreeStreamHandle {
                 sequence_counter: Arc::new(AtomicUsize::new(0)),
                 next_stream_id,
                 bytes_written, // This now tracks actual TCP bytes written
+                bytes_written_notify,
+                bytes_written_waiters,
                 shutdown_signal,
                 flush_pending,
                 exit_flag,
@@ -2900,6 +3125,8 @@ impl LockFreeStreamHandle {
         stream: S,
         shutdown_signal: Arc<AtomicBool>,
         bytes_written_counter: Arc<AtomicUsize>, // Track ALL bytes written to TCP
+        bytes_written_notify: Arc<Notify>,
+        bytes_written_waiters: Arc<AtomicUsize>,
         flush_pending: Arc<AtomicBool>,
         streaming_active: Arc<AtomicBool>,
         write_queue: Arc<WriteQueue>,
@@ -2916,10 +3143,8 @@ impl LockFreeStreamHandle {
         inbound_activity_counter: Arc<std::sync::atomic::AtomicU64>,
         inbound_activity_notify: Arc<Notify>,
         liveness_probe_waiters: Arc<AtomicUsize>,
-        known_superseded: Arc<AtomicBool>,
         identify_ready: Arc<AtomicBool>,
         orderly_exit: Arc<AtomicBool>,
-        failure_lifecycle: Arc<crate::registry::FailureLifecycleOwner>,
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -2990,247 +3215,6 @@ impl LockFreeStreamHandle {
             }
             slot.pop_front()
         }
-
-        struct ExitGuard {
-            flag: Arc<AtomicBool>,
-            notify: Arc<Notify>,
-            // Writer-owned queues. On teardown we must wake any sender parked in
-            // `push()` on a full queue, otherwise it hangs forever (the queue's
-            // space notifier is only fired by `pop()`, which has stopped).
-            write_queue: Arc<WriteQueue>,
-            immediate_write_queue: Arc<WriteQueue>,
-            streaming_queue: Arc<StreamingQueue>,
-            aborted_streams: Arc<AbortedStreams>,
-            reply_slots: Arc<crate::connection_pool::reply_slots::ReplySlots>,
-            response_correlation: Option<Arc<CorrelationTracker>>,
-            registry_weak: Option<std::sync::Weak<GossipRegistry>>,
-            peer_addr: Option<SocketAddr>,
-            peer_id: Option<crate::PeerId>,
-            session_source: Option<SocketAddr>,
-            instance_id: u64,
-            known_superseded: Arc<AtomicBool>,
-            /// Shared with the spawn wrapper; true for an expected exit.
-            orderly_exit: Arc<AtomicBool>,
-            failure_lifecycle: Arc<crate::registry::FailureLifecycleOwner>,
-        }
-
-        impl Drop for ExitGuard {
-            fn drop(&mut self) {
-                self.flag.store(true, Ordering::Release);
-                self.notify.notify_waiters();
-                // Wake parked `push()` callers so they observe `closed` and
-                // return `ConnectionClosed` rather than hanging on a full queue.
-                self.reply_slots.close_and_reclaim();
-                self.write_queue.close_and_reclaim();
-                self.immediate_write_queue.close_and_reclaim();
-                self.streaming_queue.close_and_reclaim();
-                self.aborted_streams.clear();
-                // Authoritative signal from a caller that is deliberately
-                // retiring this exact instance while its correlation tracker
-                // is still shared with a live sibling (e.g.
-                // `retire_displaced_expected`/`unpublish_rejected_outbound_candidate`
-                // via `abort_tasks_keep_correlation`). Trust it ahead of the
-                // peer/addr-based inference below, which reads pool state
-                // this same caller may have already mutated (or not yet
-                // re-published) by the time this Drop runs.
-                let mut superseded = self.known_superseded.load(Ordering::Acquire);
-                let mut should_cancel_pending = !superseded;
-                if let (Some(registry_weak), Some(peer_addr)) =
-                    (self.registry_weak.as_ref(), self.peer_addr)
-                    && let Some(registry) = registry_weak.upgrade()
-                {
-                    // Guard against mis-attributing disconnects from stale/duplicate
-                    // connections. Tie-breaker drops and replacements are expected and
-                    // must not mark the peer failed or cancel pending asks on the current link.
-                    let expected_instance = self.instance_id;
-                    let peer_id_hint = self.peer_id.clone();
-                    let pool = &registry.connection_pool;
-                    let peer_id = peer_id_hint.or_else(|| pool.get_peer_id_by_addr(&peer_addr));
-
-                    if let (Some(peer_id), Some(session_source)) =
-                        (peer_id.as_ref(), self.session_source)
-                    {
-                        let registry = registry.clone();
-                        let peer_id = peer_id.clone();
-                        tokio::spawn(async move {
-                            registry
-                                .release_connection_scoped_claims_with_instance(
-                                    &peer_id,
-                                    session_source,
-                                    Some(expected_instance),
-                                )
-                                .await;
-                        });
-                    }
-
-                    // Skip re-deriving supersession when `known_superseded`
-                    // already settled it above: this inference reads pool
-                    // state the SAME caller that set that flag may have
-                    // already mutated (its own address-alias sweep) or not
-                    // yet re-published (a sibling's own indexing step can
-                    // still be pending), so it must never downgrade an
-                    // authoritative "yes" back to "no".
-                    if !superseded
-                        && let Some(peer_id) = peer_id.as_ref()
-                        && let Some(current) =
-                            pool.get_connection_by_peer_id_for_failure_handling(peer_id)
-                        && let Some(handle) = current.stream_handle.as_ref()
-                        && handle.instance_id() != expected_instance
-                    {
-                        superseded = true;
-                        debug!(
-                            peer = %peer_addr,
-                            peer_id = %peer_id,
-                            exiting_instance = expected_instance,
-                            current_instance = handle.instance_id(),
-                            "IO task exited for stale connection; skipping pending cancel/failure handling"
-                        );
-                    } else if !superseded
-                        && peer_id.is_none()
-                        && let Some(current) = pool.get_lock_free_connection(peer_addr)
-                        && let Some(handle) = current.stream_handle.as_ref()
-                        && handle.instance_id() != expected_instance
-                    {
-                        superseded = true;
-                        debug!(
-                            peer = %peer_addr,
-                            exiting_instance = expected_instance,
-                            current_instance = handle.instance_id(),
-                            "IO task exited for stale addr-mapped connection; skipping pending cancel/failure handling"
-                        );
-                    }
-
-                    if superseded {
-                        should_cancel_pending = false;
-                        // The exiting IO task's OWN instance is superseded —
-                        // the peer's current session (or, address-only, the
-                        // addr-indexed session) is a DIFFERENT stream
-                        // instance. `should_cancel_pending = false` above
-                        // suppresses pending-request cancellation and
-                        // peer-wide failure accounting/consensus/gossip
-                        // signalling, which must never fire for a superseded
-                        // exit. It must NOT, however, suppress retiring the
-                        // exiting instance's own bookkeeping: this call is
-                        // the sole production caller that can retire it, and
-                        // skipping it here leaves a zombie
-                        // `connections_by_addr` alias plus a leaked
-                        // `connection_counter` contribution forever (nothing
-                        // else will ever find this instance again once it is
-                        // no longer indexed by address). This goes straight
-                        // to the pool's instance-scoped cleanup rather than
-                        // through `GossipRegistry::handle_peer_connection_failure`:
-                        // that function's own superseded-instance branch is
-                        // reached only when `peer_id` is resolvable; for the
-                        // address-only branch above (`peer_id` unknown) it
-                        // instead falls through to its unconditional
-                        // peer-wide tail (marks the peer failed, may trigger
-                        // consensus) — exactly the accounting this path must
-                        // never fire. Calling the pool method directly is
-                        // correct and synchronous for both branches, and
-                        // never touches the current (winning) session: the
-                        // compare-and-remove inside is keyed on
-                        // `expected_instance`'s own identity.
-                        let retired =
-                            pool.remove_connection_instance_by_id(peer_addr, expected_instance);
-                        if retired.is_none() {
-                            // Not found at `peer_addr` — either a fresh
-                            // reconnect already reindexed that address, or a
-                            // different teardown path (e.g. a concurrent
-                            // `ReplaceExisting` tie-break's
-                            // `disconnect_connection_instance`) already
-                            // retired this exact instance. Route through the
-                            // shared ownership table rather than
-                            // decrementing unconditionally: it releases the
-                            // compensating count exactly once if it is still
-                            // outstanding, and is a safe no-op both when
-                            // another path already released it and when this
-                            // instance (a rejected outbound candidate that
-                            // `unpublish_rejected_outbound_candidate` aborted
-                            // without ever counting it) was never counted at
-                            // all — which is exactly what prevents this
-                            // fallback from underflowing `connection_counter`
-                            // for a candidate that never bumped it.
-                            pool.release_displaced_connection_count(expected_instance);
-                        }
-                    }
-
-                    if should_cancel_pending {
-                        // Teardown below is identical either way; only the
-                        // severity differs for an expected close.
-                        if self.orderly_exit.load(Ordering::Acquire) {
-                            info!(
-                                peer = %peer_addr,
-                                peer_id = ?peer_id,
-                                stream_instance_id = expected_instance,
-                                "transport_io_task_exit_orderly_close"
-                            );
-                        } else {
-                            warn!(
-                                peer = %peer_addr,
-                                peer_id = ?peer_id,
-                                stream_instance_id = expected_instance,
-                                "transport_io_task_exit_current_connection"
-                            );
-                        }
-                        if let Some(correlation) = self.response_correlation.as_ref() {
-                            correlation.cancel_all();
-                        }
-                        let failure_lifecycle = self.failure_lifecycle.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = registry
-                                .handle_peer_connection_failure_with_owner(
-                                    peer_addr,
-                                    expected_instance,
-                                    failure_lifecycle,
-                                )
-                                .await
-                            {
-                                warn!(
-                                    peer = %peer_addr,
-                                    error = %e,
-                                    "IO task failure handling failed"
-                                );
-                            }
-                        });
-                    }
-                    return;
-                }
-
-                if superseded {
-                    return;
-                }
-                warn!(
-                    peer = ?self.peer_addr,
-                    peer_id = ?self.peer_id,
-                    stream_instance_id = self.instance_id,
-                    "transport_io_task_exit_without_registry"
-                );
-                if let Some(correlation) = self.response_correlation.as_ref() {
-                    correlation.cancel_all();
-                }
-            }
-        }
-
-        let _exit_guard = ExitGuard {
-            flag: exit_flag.clone(),
-            notify: exit_notify.clone(),
-            write_queue: write_queue.clone(),
-            immediate_write_queue: immediate_write_queue.clone(),
-            streaming_queue: streaming_queue.clone(),
-            aborted_streams: aborted_streams.clone(),
-            reply_slots: reply_slots.clone(),
-            response_correlation: read_context
-                .as_ref()
-                .and_then(|ctx| ctx.response_correlation.clone()),
-            registry_weak: read_context.as_ref().map(|ctx| ctx.registry_weak.clone()),
-            peer_addr: read_context.as_ref().map(|ctx| ctx.peer_addr),
-            peer_id: read_context.as_ref().and_then(|ctx| ctx.peer_id.clone()),
-            session_source: read_context.as_ref().map(|ctx| ctx.session_source),
-            instance_id,
-            known_superseded,
-            orderly_exit: orderly_exit.clone(),
-            failure_lifecycle,
-        };
 
         let perf = if IoPerfCounters::enabled() {
             Some(IoPerfCounters::global())
@@ -3402,14 +3386,19 @@ impl LockFreeStreamHandle {
             if let Some(pending) = pending_stream_cmd.as_ref()
                 && pending.offset == 0
             {
-                match outbound_stream_tracker
-                    .should_skip_queued_command(&aborted_streams, &pending.command)
-                {
+                let pending_id = pending_command_stream_id(Some(pending));
+                match outbound_stream_tracker.should_skip_queued_command_with_queue(
+                    &aborted_streams,
+                    &pending.command,
+                    Some(&streaming_queue),
+                    pending_id,
+                ) {
                     Ok(true) => {
                         let skipped = pending_stream_cmd.take().expect("checked above");
                         if skipped.from_shared_queue {
                             streaming_queue.notify_space();
                         }
+                        outbound_stream_tracker.prune_retired(Some(&streaming_queue), None);
                     }
                     Ok(false) => {}
                     Err(SuppressionTableOverflow) => {
@@ -3425,18 +3414,18 @@ impl LockFreeStreamHandle {
                 None
             } else if let Some(pending) = pending_stream_cmd.take() {
                 Some(pending)
-            } else if let Some((stream_id, reason)) =
-                match outbound_stream_tracker.take_ready_wire_abort(&aborted_streams) {
-                    Ok(ready) => ready,
-                    Err(SuppressionTableOverflow) => {
-                        warn!(
-                            peer = ?read_context.as_ref().map(|c| c.peer_addr),
-                            "outbound stream suppression table overflow; retiring connection"
-                        );
-                        return;
-                    }
-                }
+            } else if let Some((stream_id, reason)) = match outbound_stream_tracker
+                .take_ready_wire_abort_with_queue(&aborted_streams, Some(&streaming_queue), None)
             {
+                Ok(ready) => ready,
+                Err(SuppressionTableOverflow) => {
+                    warn!(
+                        peer = ?read_context.as_ref().map(|c| c.peer_addr),
+                        "outbound stream suppression table overflow; retiring connection"
+                    );
+                    return;
+                }
+            } {
                 Some(PendingStreamingCommand::local(StreamingCommand::Abort {
                     stream_id,
                     reason,
@@ -3447,8 +3436,11 @@ impl LockFreeStreamHandle {
                 // no wakeup or command is lost.
                 loop {
                     let has_ready_abort = match outbound_stream_tracker
-                        .has_ready_wire_abort(&aborted_streams)
-                    {
+                        .has_ready_wire_abort_with_queue(
+                            &aborted_streams,
+                            Some(&streaming_queue),
+                            None,
+                        ) {
                         Ok(ready) => ready,
                         Err(SuppressionTableOverflow) => {
                             warn!(
@@ -3481,7 +3473,11 @@ impl LockFreeStreamHandle {
                             .pop_front()
                             .map(PendingStreamingCommand::local_response),
                         StreamingLane::Shared => loop {
-                            match outbound_stream_tracker.take_ready_wire_abort(&aborted_streams) {
+                            match outbound_stream_tracker.take_ready_wire_abort_with_queue(
+                                &aborted_streams,
+                                Some(&streaming_queue),
+                                None,
+                            ) {
                                 Ok(Some((stream_id, reason))) => {
                                     break Some(PendingStreamingCommand::local(
                                         StreamingCommand::Abort { stream_id, reason },
@@ -3497,11 +3493,15 @@ impl LockFreeStreamHandle {
                                 }
                             }
                             let Some(cmd) = streaming_queue.pop() else {
+                                outbound_stream_tracker.prune_retired(Some(&streaming_queue), None);
                                 break None;
                             };
-                            match outbound_stream_tracker
-                                .should_skip_queued_command(&aborted_streams, &cmd)
-                            {
+                            match outbound_stream_tracker.should_skip_queued_command_with_queue(
+                                &aborted_streams,
+                                &cmd,
+                                Some(&streaming_queue),
+                                None,
+                            ) {
                                 Ok(true) => {
                                     streaming_queue.notify_space();
                                     continue;
@@ -3657,13 +3657,14 @@ impl LockFreeStreamHandle {
                 // active streaming so control traffic is not starved.
                 {
                     let mut pause_ordinary_writes = false;
+                    let mut yield_ordinary_data_for_priority = false;
                     if let Some(pending) = pending_ordinary_write.as_mut() {
                         let progress = poll_pending_ordinary_nowait(&mut stream, pending).await;
                         match progress {
                             OrdinaryWriteProgress::Complete(n) => {
                                 did_work = true;
                                 ordinary_write_stalled = false;
-                                bytes_written_counter.fetch_add(n, Ordering::Relaxed);
+                                bytes_written_counter.fetch_add(n, Ordering::Release);
                                 total_bytes_written += n;
                                 pending_ordinary_write = None;
                                 record_slice_attempt(
@@ -3697,11 +3698,27 @@ impl LockFreeStreamHandle {
                                         return;
                                     }
                                 }
+                                // SWIM-P0-1: after finishing a parked partial
+                                // ordinary frame, let pending `response_batch`
+                                // and `ReplyLease` / local streaming responses
+                                // preempt remaining `leftover_commands` at this
+                                // frame boundary (while still letting
+                                // `immediate_write_queue` run first below).
+                                if pending_ordinary_write.is_none()
+                                    && (!response_batch.is_empty()
+                                        || !reply_slots.ready.is_empty()
+                                        || !yielded_stream_cmd.is_empty()
+                                        || local_streaming_queue.has_pending())
+                                {
+                                    yield_ordinary_data_for_priority = true;
+                                } else if pending_ordinary_write.is_some() {
+                                    pause_ordinary_writes = true;
+                                }
                             }
                             OrdinaryWriteProgress::Partial(n) if n > 0 => {
                                 did_work = true;
                                 ordinary_write_stalled = false;
-                                bytes_written_counter.fetch_add(n, Ordering::Relaxed);
+                                bytes_written_counter.fetch_add(n, Ordering::Release);
                                 total_bytes_written += n;
                                 pause_ordinary_writes = true;
                                 record_slice_attempt(
@@ -3750,12 +3767,12 @@ impl LockFreeStreamHandle {
                     if pause_ordinary_writes {
                         // A partially written ordinary frame owns the wire. Return
                         // to the read side before starting another write.
-                    } else if !leftover_commands.is_empty() {
-                        owner_batch.append(&mut leftover_commands);
                     } else {
-                        // A priority command that raced the idle select still leads
-                        // the next batch. Drain only a bounded burst so the normal
-                        // queue cannot be starved by a sustained control flood.
+                        // SWIM-P0-1: always drain `immediate_write_queue` FIRST
+                        // at every frame boundary -- even when `leftover_commands`
+                        // holds ordinary data frames from an earlier partial
+                        // write -- so SWIM control frames and immediate replies
+                        // / NACKs preempt multi-frame ordinary data batches.
                         if let Some(cmd) = pending_immediate_cmd.take() {
                             owner_batch.push(cmd);
                         }
@@ -3767,15 +3784,21 @@ impl LockFreeStreamHandle {
                             }
                         }
 
-                        if let Some(cmd) = pending_cmd.take() {
-                            owner_batch.push(cmd);
-                        }
+                        if !yield_ordinary_data_for_priority {
+                            if !leftover_commands.is_empty() {
+                                owner_batch.append(&mut leftover_commands);
+                            } else {
+                                if let Some(cmd) = pending_cmd.take() {
+                                    owner_batch.push(cmd);
+                                }
 
-                        let regular_batch_end = owner_batch.len() + normal_batch_limit;
-                        while owner_batch.len() < regular_batch_end {
-                            match write_queue.pop() {
-                                Some(command) => owner_batch.push(command),
-                                None => break,
+                                let regular_batch_end = owner_batch.len() + normal_batch_limit;
+                                while owner_batch.len() < regular_batch_end {
+                                    match write_queue.pop() {
+                                        Some(command) => owner_batch.push(command),
+                                        None => break,
+                                    }
+                                }
                             }
                         }
                     }
@@ -3784,6 +3807,7 @@ impl LockFreeStreamHandle {
                         did_work = true;
                         let mut commands = std::mem::take(&mut owner_batch);
                         let mut command_iter = commands.drain(..);
+                        let mut write_chunks_bytes = 0usize;
                         while let Some(command) = command_iter.next() {
                             let is_ask_payload = matches!(&command, WriteCommand::AskPayload(_));
                             let is_immediate_payload =
@@ -3831,11 +3855,11 @@ impl LockFreeStreamHandle {
                                 .await
                                 {
                                     OrdinaryWriteProgress::Complete(n) => {
-                                        bytes_written_counter.fetch_add(n, Ordering::Relaxed);
+                                        bytes_written_counter.fetch_add(n, Ordering::Release);
                                         total_bytes_written += n;
                                     }
                                     OrdinaryWriteProgress::Partial(n) => {
-                                        bytes_written_counter.fetch_add(n, Ordering::Relaxed);
+                                        bytes_written_counter.fetch_add(n, Ordering::Release);
                                         total_bytes_written += n;
                                         pending_ordinary_write =
                                             Some(PendingOrdinaryWrite::Chunks {
@@ -3855,11 +3879,97 @@ impl LockFreeStreamHandle {
                             }
                             match payload {
                                 WritePayload::Single(data) | WritePayload::TrustedFrame(data) => {
-                                    write_chunks.push(data)
+                                    if write_chunks.is_empty() {
+                                        write_chunks_bytes = 0;
+                                    }
+                                    write_chunks_bytes =
+                                        write_chunks_bytes.saturating_add(data.len());
+                                    write_chunks.push(data);
+                                    // Bound coalesced `PendingOrdinaryWrite::Chunks`
+                                    // to `STREAM_WRITE_SLICE_BYTES` (64 KiB) so
+                                    // large ordinary batches yield at frame
+                                    // boundaries for immediate control frames
+                                    // and `ReplyLease`s (`SWIM-P0-1`).
+                                    if is_immediate_payload
+                                        || write_chunks_bytes >= STREAM_WRITE_SLICE_BYTES
+                                    {
+                                        let flush = std::mem::take(&mut write_chunks);
+                                        write_chunks_bytes = 0;
+                                        let mut offset = 0usize;
+                                        match write_chunks_once(
+                                            &mut stream,
+                                            &flush,
+                                            &mut offset,
+                                            &mut stream_write_wedged_since,
+                                            &mut stream_flush_wedged_since,
+                                        )
+                                        .await
+                                        {
+                                            OrdinaryWriteProgress::Complete(n) => {
+                                                bytes_written_counter
+                                                    .fetch_add(n, Ordering::Release);
+                                                total_bytes_written += n;
+                                            }
+                                            OrdinaryWriteProgress::Partial(n) => {
+                                                bytes_written_counter
+                                                    .fetch_add(n, Ordering::Release);
+                                                total_bytes_written += n;
+                                                pending_ordinary_write =
+                                                    Some(PendingOrdinaryWrite::Chunks {
+                                                        chunks: flush,
+                                                        offset,
+                                                    });
+                                                leftover_commands.extend(command_iter);
+                                                break;
+                                            }
+                                            OrdinaryWriteProgress::Failed => return,
+                                        }
+                                    }
                                 }
                                 WritePayload::HeaderPayload { header, payload } => {
+                                    if write_chunks.is_empty() {
+                                        write_chunks_bytes = 0;
+                                    }
+                                    write_chunks_bytes = write_chunks_bytes
+                                        .saturating_add(header.len())
+                                        .saturating_add(payload.len());
                                     write_chunks.push(header);
                                     write_chunks.push(payload);
+                                    if is_immediate_payload
+                                        || write_chunks_bytes >= STREAM_WRITE_SLICE_BYTES
+                                    {
+                                        let flush = std::mem::take(&mut write_chunks);
+                                        write_chunks_bytes = 0;
+                                        let mut offset = 0usize;
+                                        match write_chunks_once(
+                                            &mut stream,
+                                            &flush,
+                                            &mut offset,
+                                            &mut stream_write_wedged_since,
+                                            &mut stream_flush_wedged_since,
+                                        )
+                                        .await
+                                        {
+                                            OrdinaryWriteProgress::Complete(n) => {
+                                                bytes_written_counter
+                                                    .fetch_add(n, Ordering::Release);
+                                                total_bytes_written += n;
+                                            }
+                                            OrdinaryWriteProgress::Partial(n) => {
+                                                bytes_written_counter
+                                                    .fetch_add(n, Ordering::Release);
+                                                total_bytes_written += n;
+                                                pending_ordinary_write =
+                                                    Some(PendingOrdinaryWrite::Chunks {
+                                                        chunks: flush,
+                                                        offset,
+                                                    });
+                                                leftover_commands.extend(command_iter);
+                                                break;
+                                            }
+                                            OrdinaryWriteProgress::Failed => return,
+                                        }
+                                    }
                                 }
                                 WritePayload::HeaderInline {
                                     header,
@@ -4496,7 +4606,10 @@ impl LockFreeStreamHandle {
                                 );
                             }
                             if is_immediate_payload && total_bytes_written > 0 {
-                                exit_notify.notify_waiters();
+                                std::sync::atomic::fence(Ordering::SeqCst);
+                                if bytes_written_waiters.load(Ordering::Acquire) > 0 {
+                                    bytes_written_notify.notify_waiters();
+                                }
                                 match bounded_stream_flush(
                                     &mut stream,
                                     &mut stream_write_wedged_since,
@@ -4515,6 +4628,17 @@ impl LockFreeStreamHandle {
                                     AutoFlushOutcome::StillPending => {}
                                     AutoFlushOutcome::TearDown => return,
                                 }
+                            } else if !is_immediate_payload
+                                && write_chunks.is_empty()
+                                && inline32_headers.is_empty()
+                                && direct_ask_headers.is_empty()
+                                && immediate_write_queue.has_pending()
+                            {
+                                // SWIM-P0-1: preempt the remainder of this
+                                // ordinary batch at a clean frame boundary as
+                                // soon as a control frame arrives.
+                                leftover_commands.extend(command_iter);
+                                break;
                             }
                         }
                     }
@@ -4541,11 +4665,11 @@ impl LockFreeStreamHandle {
                         .await
                         {
                             OrdinaryWriteProgress::Complete(n) => {
-                                bytes_written_counter.fetch_add(n, Ordering::Relaxed);
+                                bytes_written_counter.fetch_add(n, Ordering::Release);
                                 total_bytes_written += n;
                             }
                             OrdinaryWriteProgress::Partial(n) => {
-                                bytes_written_counter.fetch_add(n, Ordering::Relaxed);
+                                bytes_written_counter.fetch_add(n, Ordering::Release);
                                 total_bytes_written += n;
                                 pending_ordinary_write = Some(PendingOrdinaryWrite::Chunks {
                                     chunks: flush,
@@ -4560,9 +4684,14 @@ impl LockFreeStreamHandle {
 
             bytes_since_flush += total_bytes_written;
             if total_bytes_written > 0 {
-                // Also wakes the outbound finalizer waiting for proof that its
-                // identifying frame reached the physical stream owner.
-                exit_notify.notify_waiters();
+                // REM-POOL-P1-05: wake only `wait_until_bytes_written` waiters
+                // (count == 0 in steady state) instead of broadcasting on
+                // `exit_notify` and waking every inbound connection's parked
+                // `wait_for_exit()` task on every write batch.
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if bytes_written_waiters.load(Ordering::Acquire) > 0 {
+                    bytes_written_notify.notify_waiters();
+                }
             }
             if should_flush_stream_output_owned(
                 bytes_since_flush,
@@ -5010,8 +5139,14 @@ impl LockFreeStreamHandle {
                             match event {
                                 StalledOrdinaryIo::Write(progress) => match progress {
                                     OrdinaryWriteProgress::Complete(n) => {
-                                        bytes_written_counter.fetch_add(n, Ordering::Relaxed);
+                                        bytes_written_counter.fetch_add(n, Ordering::Release);
                                         bytes_since_flush += n;
+                                        if n > 0 {
+                                            std::sync::atomic::fence(Ordering::SeqCst);
+                                            if bytes_written_waiters.load(Ordering::Acquire) > 0 {
+                                                bytes_written_notify.notify_waiters();
+                                            }
+                                        }
                                         completed_pending = true;
                                         ordinary_write_stalled = false;
                                         record_slice_attempt(
@@ -5023,9 +5158,13 @@ impl LockFreeStreamHandle {
                                         );
                                     }
                                     OrdinaryWriteProgress::Partial(n) => {
-                                        bytes_written_counter.fetch_add(n, Ordering::Relaxed);
+                                        bytes_written_counter.fetch_add(n, Ordering::Release);
                                         bytes_since_flush += n;
                                         if n > 0 {
+                                            std::sync::atomic::fence(Ordering::SeqCst);
+                                            if bytes_written_waiters.load(Ordering::Acquire) > 0 {
+                                                bytes_written_notify.notify_waiters();
+                                            }
                                             ordinary_write_stalled = false;
                                             record_slice_attempt(
                                                 false,
@@ -5157,6 +5296,7 @@ impl LockFreeStreamHandle {
 
             if !did_work
                 && pending_ordinary_write.is_none()
+                && leftover_commands.is_empty()
                 && deferred_asks.is_empty()
                 && stalled_incoming.is_none()
                 && !local_streaming_queue.has_pending_ask_nacks()
@@ -5170,7 +5310,11 @@ impl LockFreeStreamHandle {
                     // re-check for a command that raced the last drain. A push
                     // landing after the clear stores a wakeup permit, so the
                     // select below cannot park forever with frames queued.
-                    match outbound_stream_tracker.take_ready_wire_abort(&aborted_streams) {
+                    match outbound_stream_tracker.take_ready_wire_abort_with_queue(
+                        &aborted_streams,
+                        Some(&streaming_queue),
+                        pending_command_stream_id(pending_stream_cmd.as_ref()),
+                    ) {
                         Ok(Some((stream_id, reason))) => {
                             pending_stream_cmd =
                                 Some(PendingStreamingCommand::local(StreamingCommand::Abort {
@@ -5203,9 +5347,12 @@ impl LockFreeStreamHandle {
                     if pending_stream_cmd.is_none()
                         && let Some(cmd) = streaming_queue.prepare_park()
                     {
-                        match outbound_stream_tracker
-                            .should_skip_queued_command(&aborted_streams, &cmd)
-                        {
+                        match outbound_stream_tracker.should_skip_queued_command_with_queue(
+                            &aborted_streams,
+                            &cmd,
+                            Some(&streaming_queue),
+                            None,
+                        ) {
                             Ok(true) => {
                                 streaming_queue.notify_space();
                                 continue;
@@ -5237,6 +5384,13 @@ impl LockFreeStreamHandle {
                         continue;
                     }
                     let reply_ready_notify = reply_slots.notify();
+                    // REMOTE-P0-1: arm an idle V5 stream reaper deadline ONLY
+                    // when at least one stream is active (zero timer wheel
+                    // registration or clock syscall when idle with no partial
+                    // streams).
+                    let stream_reap_deadline = streaming_state
+                        .next_reap_delay()
+                        .map(|delay| tokio::time::Instant::now() + delay);
                     tokio::select! {
                         biased;
                         // Prefer a readable socket over a leftover write-queue
@@ -5682,10 +5836,29 @@ impl LockFreeStreamHandle {
                         _ = streaming_queue.data_notify.notified() => {
                             // Wake on streaming commands; drained at the top of the loop.
                         }
+                        _ = async {
+                            if let Some(deadline) = stream_reap_deadline {
+                                tokio::time::sleep_until(deadline).await;
+                            }
+                        }, if stream_reap_deadline.is_some() => {
+                            if !streaming_state.cleanup_stale() {
+                                warn!(
+                                    peer = %ctx.peer_addr,
+                                    "Rejected-stream tombstone budget exhausted while reaping stale \
+                                     streams on idle link; closing connection"
+                                );
+                                return;
+                            }
+                            last_cleanup = std::time::Instant::now();
+                        }
                     }
                 } else {
                     // Pre-park drain; see the read-armed variant above.
-                    match outbound_stream_tracker.take_ready_wire_abort(&aborted_streams) {
+                    match outbound_stream_tracker.take_ready_wire_abort_with_queue(
+                        &aborted_streams,
+                        Some(&streaming_queue),
+                        pending_command_stream_id(pending_stream_cmd.as_ref()),
+                    ) {
                         Ok(Some((stream_id, reason))) => {
                             pending_stream_cmd =
                                 Some(PendingStreamingCommand::local(StreamingCommand::Abort {
@@ -5731,9 +5904,12 @@ impl LockFreeStreamHandle {
                     if pending_stream_cmd.is_none()
                         && let Some(cmd) = streaming_queue.prepare_park()
                     {
-                        match outbound_stream_tracker
-                            .should_skip_queued_command(&aborted_streams, &cmd)
-                        {
+                        match outbound_stream_tracker.should_skip_queued_command_with_queue(
+                            &aborted_streams,
+                            &cmd,
+                            Some(&streaming_queue),
+                            None,
+                        ) {
                             Ok(true) => {
                                 streaming_queue.notify_space();
                                 continue;
@@ -6821,6 +6997,20 @@ impl LockFreeStreamHandle {
         })
     }
 
+    pub async fn write_header_and_payload_control_inline_immediate(
+        &self,
+        header: [u8; 16],
+        header_len: u8,
+        payload: bytes::Bytes,
+    ) -> Result<()> {
+        self.enqueue_immediate_write(WritePayload::HeaderInline {
+            header,
+            header_len,
+            payload,
+        })
+        .await
+    }
+
     pub fn write_header_and_payload_control_inline_immediate_nonblocking(
         &self,
         header: [u8; 16],
@@ -7241,6 +7431,15 @@ impl LockFreeStreamHandle {
         self.streaming_queue.wake_consumer();
     }
 
+    /// Eagerly close and reclaim all producer queues and reply slots on forced
+    /// abort (`REMOTE-P0-4`). Idempotent with `StreamIoExitGuard::drop`.
+    pub(crate) fn close_queues_and_reply_slots(&self) {
+        self.reply_slots.close_and_reclaim();
+        self.write_queue.close_and_reclaim();
+        self.immediate_write_queue.close_and_reclaim();
+        self.streaming_queue.close_and_reclaim();
+    }
+
     /// Shutdown the background writer task
     pub fn shutdown(&self) {
         self.signal_shutdown();
@@ -7619,7 +7818,7 @@ impl LockFreeStreamHandle {
     /// losing the abort so the peer immediately releases all partial
     /// reassemblies on disconnect.
     fn try_abort_stream(&self, stream_id: u32, reason: u32) {
-        if self.aborted_streams.record(stream_id, reason) {
+        if self.aborted_streams.record_producer_done(stream_id, reason) {
             self.streaming_queue.wake_consumer();
         } else {
             warn!(
@@ -7633,12 +7832,20 @@ impl LockFreeStreamHandle {
     }
 
     /// Zero-copy vectored write for header + payload in single operation
-    /// This eliminates copying payload data into frame buffer - optimal for streaming
-    pub async fn write_bytes_vectored<const N: usize>(
+    /// This eliminates copying payload data into frame buffer - optimal for streaming.
+    /// `pub(crate)` (`REMOTE-P0-4`): external callers must go through V5-validated
+    /// public framing APIs rather than raw unvalidated streaming writes.
+    pub(crate) async fn write_bytes_vectored<const N: usize>(
         &self,
         header: [u8; N],
         payload: bytes::Bytes,
     ) -> Result<()> {
+        if self.exit_flag.load(Ordering::Acquire) {
+            return Err(GossipError::ConnectionClosed(self.addr));
+        }
+        if self.shutdown_signal.load(Ordering::Acquire) {
+            return Err(GossipError::Shutdown);
+        }
         // Create vectored command that preserves both header and payload as separate Bytes
         let command = VectoredSendItem {
             header: InlineFrameHeader::from_array(header),
@@ -7652,8 +7859,17 @@ impl LockFreeStreamHandle {
             .await
     }
 
-    /// Send owned chunks without copying - optimal for streaming large messages
-    pub fn write_owned_chunks(&self, chunks: Vec<bytes::Bytes>) -> Result<()> {
+    /// Send owned chunks without copying - internal streaming/test helper.
+    /// `pub(crate)` (`REMOTE-P0-4`): external callers cannot bypass V5 frame
+    /// closure or `max_message_size` checks.
+    #[cfg(test)]
+    pub(crate) fn write_owned_chunks(&self, chunks: Vec<bytes::Bytes>) -> Result<()> {
+        if self.exit_flag.load(Ordering::Acquire) {
+            return Err(GossipError::ConnectionClosed(self.addr));
+        }
+        if self.shutdown_signal.load(Ordering::Acquire) {
+            return Err(GossipError::Shutdown);
+        }
         if chunks.is_empty() {
             return Ok(());
         }
@@ -11893,6 +12109,337 @@ mod qa_r3_writer_duplex_control_tests {
 
         writer.shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// REMOTE-P0-4: Aborting `io_task` synchronously BEFORE its first poll
+    /// (e.g. during simultaneous-dial tie-break rejection on a `current_thread`
+    /// runtime) must STILL run `StreamIoExitGuard::drop`, releasing the
+    /// `Verified` address-ownership claim and closing/reclaiming queues and
+    /// `ReplySlots` without deadlocking waiters.
+    #[tokio::test(flavor = "current_thread")]
+    async fn qa_r1_pre_first_poll_abort_tasks_runs_exit_guard_and_reclaims_resources() {
+        let local_addr: SocketAddr = "127.0.0.1:49401".parse().unwrap();
+        let peer_addr: SocketAddr = "127.0.0.1:49402".parse().unwrap();
+        let session_source: SocketAddr = "127.0.0.1:59402".parse().unwrap();
+        let config = crate::GossipConfig {
+            key_pair: Some(crate::KeyPair::new_for_testing("qa-r1-pre-poll-local")),
+            ..Default::default()
+        };
+        let registry = Arc::new(crate::registry::GossipRegistry::<()>::new(
+            local_addr, config,
+        ));
+        let peer_kp = crate::KeyPair::new_for_testing("qa-r1-pre-poll-peer");
+        let peer_id = peer_kp.peer_id();
+        let peer_node_id = crate::GossipNodeId::from_bytes(&peer_kp.public_key_bytes()).unwrap();
+        let instance_id = LockFreeStreamHandle::allocate_instance_id();
+
+        let (_outcome, receipt) = registry
+            .add_connection_scoped_peer_claim_with_instance(
+                peer_addr,
+                peer_node_id,
+                crate::addr_ownership::ClaimKind::Verified,
+                session_source,
+                Some(instance_id),
+            )
+            .await;
+        assert!(receipt.is_some(), "Verified claim must be registered");
+        assert_eq!(
+            registry.registry_owner.routes_to(&peer_addr),
+            Some(peer_id.clone())
+        );
+
+        let (io, _peer_io) = tokio::io::duplex(4096);
+        let read_ctx = ReadContext {
+            authenticated_peer_id: Some(Arc::new(peer_id.clone())),
+            streaming_state_handoff: None,
+            registry_weak: Arc::downgrade(&registry),
+            peer_addr,
+            session_source,
+            peer_id: Some(peer_id),
+            max_message_size: MASTER_BUFFER_SIZE,
+            expected_schema_hash: None,
+            aligned_pool: registry.connection_pool.aligned_bytes_pool(),
+            inbound_routes: Arc::new(crate::route_interning::RouteTable::new()),
+            response_correlation: None,
+            response_writer: None,
+            tell_handler_sync: None,
+            tell_handler_sync_context: None,
+            ask_immediate_handler_sync: None,
+            ask_handler_sync: None,
+            sync_actor_handler: None,
+        };
+        let (stream_handle, writer_task, _) = LockFreeStreamHandle::new_with_instance_id(
+            io,
+            peer_addr,
+            ChannelId::TellAsk,
+            BufferConfig::default().with_write_queue_capacity(128),
+            None,
+            Some(read_ctx),
+            instance_id,
+            false,
+        );
+        let stream_handle = Arc::new(stream_handle);
+
+        // Reserve a ReplySlot BEFORE `io_task` has ever been polled.
+        let jobs = Arc::new(tokio::sync::Semaphore::new(1));
+        let bytes = Arc::new(tokio::sync::Semaphore::new(1024));
+        let record = stream_handle
+            .reply_slots()
+            .try_reserve(
+                77,
+                128,
+                Arc::new(crate::ReplyPayload::from_static(b"closed")),
+                jobs.clone().try_acquire_owned().unwrap(),
+                bytes.clone().try_acquire_many_owned(128).unwrap(),
+            )
+            .expect("reserve reply slot");
+
+        let mut conn = LockFreeConnection::new(peer_addr, ConnectionDirection::Outbound);
+        conn.stream_handle = Some(stream_handle.clone());
+        conn.task_tracker.set_writer(writer_task.abort_handle());
+
+        // Abort synchronously BEFORE yielding: `io_task` has NEVER been polled.
+        conn.abort_tasks();
+        assert!(stream_handle.exit_flag.load(Ordering::Acquire));
+        assert!(stream_handle.write_queue.is_closed());
+        assert!(stream_handle.immediate_write_queue.is_closed());
+        assert!(stream_handle.streaming_queue.is_closed());
+
+        // Dropping the unpolled task runs `StreamIoExitGuard::drop`.
+        let _ = writer_task.await;
+
+        // ReplySlot waiter must resolve promptly and release permits (no deadlock).
+        let wait_res = tokio::time::timeout(Duration::from_secs(2), record.wait_complete())
+            .await
+            .expect("ReplyRecord::wait_complete must not hang after pre-first-poll abort");
+        assert!(wait_res.is_err());
+        assert_eq!(jobs.available_permits(), 1);
+        assert_eq!(bytes.available_permits(), 1024);
+
+        // Verified address-ownership claim must be released by `StreamIoExitGuard::drop`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while registry.registry_owner.routes_to(&peer_addr).is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Verified address-ownership claim leaked after pre-first-poll abort_tasks()"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// SWIM-P0-1: Cumulative stream cancellations > `MAX_ABORTED_STREAMS_CAP`
+    /// (256) over the life of a persistent connection must retire completed
+    /// suppression entries instead of triggering `SuppressionTableOverflow`.
+    #[tokio::test]
+    async fn qa_r1_more_than_256_cumulative_stream_cancellations_do_not_kill_connection() {
+        let (io, mut peer) = tokio::io::duplex(64 * 1024);
+        let (writer, task, _) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:49403".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+
+        // Drain the peer side concurrently so any StreamStart/StreamAbort
+        // frames that reach the wire before cancellation never stall the
+        // 64 KiB duplex buffer, then wait for the final "live" ActorTell.
+        let peer_reader = tokio::spawn(async move {
+            loop {
+                let mut ctrl = [0u8; 4];
+                peer.read_exact(&mut ctrl).await.unwrap();
+                let decoded = crate::framing::decode_control(ctrl).unwrap();
+                let mut body = vec![0u8; decoded.body_len];
+                peer.read_exact(&mut body).await.unwrap();
+                if decoded.kind == crate::framing::WireKind::ActorTell {
+                    assert_eq!(&body[12..], b"live");
+                    return;
+                }
+            }
+        });
+
+        let total_cancellations = (MAX_ABORTED_STREAMS_CAP as u32) + 64; // 320 > 256
+        for i in 0..total_cancellations {
+            let stream_id = i * 2 + 1;
+            let start_hdr = crate::framing::try_write_stream_request_start_header(
+                stream_id, 1, 32_768, 2, 3, 16_384,
+            )
+            .unwrap();
+            writer
+                .streaming_queue
+                .push(StreamingCommand::VectoredWrite(VectoredSendItem {
+                    header: InlineFrameHeader::from_array(start_hdr),
+                    payload: bytes::Bytes::from(vec![0x11u8; 16_384]),
+                }))
+                .await
+                .expect("connection must stay open across >256 cumulative stream cancellations");
+            // Simulate StreamAbortGuard::drop (producer cancelled mid-stream).
+            drop(StreamAbortGuard::new(&writer, stream_id));
+
+            if i % 32 == 31 {
+                // Allow IO task to drain and retire the batch.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while writer.streaming_queue.has_pending() {
+                    assert!(tokio::time::Instant::now() < deadline);
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+
+        let follow_hdr = crate::framing::try_write_actor_tell_header(999, 7, 4).unwrap();
+        writer
+            .write_header_and_payload_control_inline(
+                follow_hdr,
+                16,
+                bytes::Bytes::from_static(b"live"),
+            )
+            .await
+            .expect("connection must remain writable after >256 stream cancellations");
+
+        tokio::time::timeout(Duration::from_secs(5), peer_reader)
+            .await
+            .expect("follow-up ActorTell must arrive after >256 cumulative stream cancellations")
+            .expect("peer reader task must not panic");
+
+        writer.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// SWIM-P0-1: `try_tell_control_actor_frame` must succeed when ordinary
+    /// `write_queue` is completely saturated, reject frames > 64 KiB, and
+    /// preempt queued `leftover_commands` at frame boundaries under TCP
+    /// backpressure.
+    #[tokio::test(flavor = "current_thread")]
+    async fn qa_r1_control_frame_bypasses_full_write_queue_and_preempts_leftover_commands() {
+        let addr: SocketAddr = "127.0.0.1:49404".parse().unwrap();
+        let (io, mut peer) = tokio::io::duplex(256);
+        let (stream_handle, task, _) = LockFreeStreamHandle::new(
+            io,
+            addr,
+            ChannelId::TellAsk,
+            BufferConfig::default().with_write_queue_capacity(128),
+            None,
+            None,
+        );
+        let conn: ConnectionHandle<()> = ConnectionHandle::new_stream(
+            addr,
+            ConnectionDirection::Outbound,
+            Arc::new(stream_handle),
+            CorrelationTracker::new(),
+        );
+
+        // 1) Oversize control frame (> 64 KiB) is rejected locally.
+        let oversize_err = conn
+            .try_tell_control_actor_frame(
+                1,
+                1,
+                bytes::Bytes::from(vec![0u8; MAX_CONTROL_ACTOR_FRAME_BYTES + 1]),
+            )
+            .expect_err("control frame > 64 KiB must be rejected");
+        assert!(matches!(oversize_err, GossipError::MessageTooLarge { .. }));
+
+        // 2) Saturate ordinary `write_queue` completely before `io_task` runs.
+        let big_payload = bytes::Bytes::from(vec![0x55u8; 2048]);
+        let mut ordinary_count = 0usize;
+        while conn
+            .try_tell_actor_frame(100 + ordinary_count as u64, 1, big_payload.clone())
+            .is_ok()
+        {
+            ordinary_count += 1;
+        }
+        assert!(ordinary_count >= 128, "ordinary write_queue must be full");
+        assert!(matches!(
+            conn.try_tell_actor_frame(9999, 1, big_payload.clone()),
+            Err(GossipError::WriteQueueFull)
+        ));
+
+        // 3) Let `io_task` pop its first batch of ordinary frames, hit partial
+        // write on frame #0 (2048B on a 256B duplex), and park the remaining
+        // frames of the batch into `leftover_commands`.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 4) Enqueue a SWIM control frame while ordinary `write_queue` is
+        // saturated AND `leftover_commands` holds the rest of the batch.
+        conn.try_tell_control_actor_frame(777, 42, bytes::Bytes::from_static(b"swim-ping"))
+            .expect("control lane must succeed even when ordinary write_queue is full");
+
+        // 5) Drain frames on the peer: frame #0 (already partially on the wire)
+        // finishes first, and the control frame (actor 777) MUST preempt the
+        // remaining frames in `leftover_commands` and arrive second!
+        let mut seen_actors = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for _ in 0..2 {
+                let mut ctrl = [0u8; 4];
+                peer.read_exact(&mut ctrl).await.unwrap();
+                let decoded = crate::framing::decode_control(ctrl).unwrap();
+                assert_eq!(decoded.kind, crate::framing::WireKind::ActorTell);
+                let mut body = vec![0u8; decoded.body_len];
+                peer.read_exact(&mut body).await.unwrap();
+                let actor_id = u64::from_be_bytes(body[..8].try_into().unwrap());
+                seen_actors.push(actor_id);
+            }
+        })
+        .await
+        .expect("first two frames must arrive promptly");
+
+        assert_eq!(
+            seen_actors[0], 100,
+            "frame #0 was already partially written on the wire"
+        );
+        assert_eq!(
+            seen_actors[1], 777,
+            "control frame must preempt leftover_commands and arrive immediately after frame #0, got {seen_actors:?}"
+        );
+
+        conn.stream_handle().unwrap().shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// REM-POOL-P1-05: Steady-state outbound write batches must NOT broadcast
+    /// on `exit_notify` (so parked `wait_for_exit()` tasks are not woken per
+    /// write batch), while `wait_until_bytes_written` still wakes promptly.
+    #[tokio::test(flavor = "current_thread")]
+    async fn qa_r1_steady_state_writes_do_not_wake_exit_notify() {
+        let (io, mut peer) = tokio::io::duplex(4096);
+        let (writer, task, _) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:49405".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+
+        let exit_wait = writer.exit_notify.notified();
+        tokio::pin!(exit_wait);
+        exit_wait.as_mut().enable();
+
+        let hdr = crate::framing::try_write_actor_tell_header(1, 2, 5).unwrap();
+        writer
+            .write_header_and_payload_control_inline(hdr, 16, bytes::Bytes::from_static(b"hello"))
+            .await
+            .unwrap();
+        writer
+            .wait_until_bytes_written(21)
+            .await
+            .expect("wait_until_bytes_written must wake promptly via bytes_written_notify");
+
+        let mut buf = [0u8; 21];
+        peer.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf[16..], b"hello");
+
+        assert!(
+            futures::poll!(exit_wait.as_mut()).is_pending(),
+            "steady-state write batch must not wake exit_notify waiters"
+        );
+
+        writer.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        assert!(
+            futures::poll!(exit_wait.as_mut()).is_ready(),
+            "true lifecycle exit must still wake exit_notify waiters"
+        );
     }
 }
 

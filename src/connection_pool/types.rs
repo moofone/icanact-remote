@@ -199,6 +199,7 @@ impl LockFreeConnection {
             handle.exit_flag.store(true, Ordering::Release);
             handle.shutdown_signal.store(true, Ordering::Release);
             handle.exit_notify.notify_waiters();
+            handle.close_queues_and_reply_slots();
         }
         if cancel_correlation && let Some(correlation) = self.correlation.as_ref() {
             correlation.cancel_all();

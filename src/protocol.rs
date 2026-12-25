@@ -1,4 +1,11 @@
-use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use bytes::{Buf, Bytes};
 use tracing::{info, warn};
@@ -11,6 +18,72 @@ use crate::{
     },
     registry::{ActorResponse, GossipRegistry, RegistryMessage},
 };
+
+/// Minimum first-chunk stride enforced for multi-chunk V5 streams
+/// (`total_size > first_chunk_len`). Single-chunk streams where
+/// `first_chunk_len == total_size` remain allowed at any size >= 1.
+/// Rejecting tiny multi-chunk strides defeats `REMOTE-P0-1` small-chunk
+/// amplification while staying well below the 64 KiB production chunk size.
+pub const MIN_V5_MULTI_CHUNK_STRIDE: usize = 16 * 1024;
+
+/// Process-wide byte budget across all concurrently active inbound stream
+/// reassemblies (`REMOTE-P0-1`). Exceeding this cap returns `ResourceBusy`
+/// so `begin_v5_stream_or_discard` cleanly stream-discards instead of OOMing.
+pub const MAX_GLOBAL_ACTIVE_STREAM_BYTES: usize = 512 * 1024 * 1024;
+
+static GLOBAL_ACTIVE_STREAM_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Current process-wide reserved bytes across all active inbound streams.
+pub fn global_active_stream_bytes() -> usize {
+    GLOBAL_ACTIVE_STREAM_BYTES.load(Ordering::Acquire)
+}
+
+/// RAII reservation against `GLOBAL_ACTIVE_STREAM_BYTES`. Released
+/// automatically on stream completion, abort, reap, or connection teardown.
+#[derive(Debug)]
+struct GlobalStreamBytesGuard {
+    reserved_bytes: usize,
+}
+
+impl GlobalStreamBytesGuard {
+    fn try_acquire(bytes: usize) -> Option<Self> {
+        Self::try_acquire_with_cap(bytes, MAX_GLOBAL_ACTIVE_STREAM_BYTES)
+    }
+
+    fn try_acquire_with_cap(bytes: usize, cap: usize) -> Option<Self> {
+        if bytes == 0 {
+            return Some(Self { reserved_bytes: 0 });
+        }
+        let mut current = GLOBAL_ACTIVE_STREAM_BYTES.load(Ordering::Acquire);
+        loop {
+            let next = current.checked_add(bytes)?;
+            if next > cap {
+                return None;
+            }
+            match GLOBAL_ACTIVE_STREAM_BYTES.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        reserved_bytes: bytes,
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for GlobalStreamBytesGuard {
+    fn drop(&mut self) {
+        if self.reserved_bytes > 0 {
+            GLOBAL_ACTIVE_STREAM_BYTES.fetch_sub(self.reserved_bytes, Ordering::AcqRel);
+        }
+    }
+}
 
 /// Initial allocation cap for large inbound streams (`C-06c`). Streams up to
 /// 64 KiB allocate their exact length up front; larger streams start at 64 KiB
@@ -74,79 +147,21 @@ pub struct StreamingState {
     /// Rejected/reaped stream ids are quarantined so their trailing frames
     /// can be discarded without allocating or tearing down unrelated
     /// traffic. See `RejectedStreamTombstone` for the invariant governing
-    /// how long an entry survives, and `REJECTED_STREAMS_BITMAP_WORD_BUDGET`
-    /// for the aggregate bound on how much of this table can exist at once.
+    /// how long an entry survives, and `REJECTED_STREAMS_ENTRY_BUDGET`
+    /// for the aggregate bound on how many tombstones can exist at once.
     rejected_streams: HashMap<u64, RejectedStreamTombstone>,
-    /// Running total of `received_chunks.len()` (bitmap words) across every
-    /// entry in `rejected_streams`, kept in sync by `try_insert_tombstone`/
-    /// `remove_tombstone` so the aggregate budget can be checked in O(1)
-    /// rather than re-summing the whole table on every insertion.
-    rejected_streams_bitmap_words: usize,
     max_concurrent_streams: usize,
 }
 
-/// Aggregate cap, in bitmap words (8 bytes each; see
-/// `RejectedStreamTombstone::received_chunks`), on how much
-/// chunk-completion-tracking memory `rejected_streams` may hold across *all*
-/// its tombstones combined. `131_072` words is 1 MiB -- generous for
-/// ordinary operation (a realistically-sized stride needs only a handful of
-/// words per tombstone regardless of declared size) but a hard ceiling on
-/// the worst case (a peer pairing a huge declared size with a
-/// one-byte-stride first chunk on every rejected/reaped generation).
-///
-/// This is a *budget*, not a capacity-eviction policy: exceeding it never
-/// evicts an existing tombstone to make room (see `RejectedStreamTombstone`'s
-/// invariant -- that is exactly the bug this table's redesign removed, since
-/// any existing entry might still have a frame in flight). Instead,
-/// `try_insert_tombstone` refuses the *new* entry that would cross the
-/// budget, and its caller turns that refusal into a hard, connection-fatal
-/// error (see `begin_v5_stream_or_discard` and `cleanup_stale_with`'s
-/// return values). The peer whose traffic caused the pressure bears the
-/// cost -- its connection closes -- rather than an unrelated stream losing
-/// the tombstone it still needs.
-const REJECTED_STREAMS_BITMAP_WORD_BUDGET: usize = 131_072;
-
-/// Hard ceiling on the number of *entries* `rejected_streams` may hold,
-/// independent of `REJECTED_STREAMS_BITMAP_WORD_BUDGET`. The byte budget
-/// alone cannot bound an entry whose bitmap costs zero words -- two such
-/// paths have been found in this table's history (an unvalidated empty
-/// first V5 chunk, and a legacy stream reaped before its stride was ever
-/// established; see `begin_v5_stream`'s `first_chunk_len == 0` check and
-/// `tombstone_reaped_stream`'s `chunk_stride.is_none()` check) -- so every
-/// tombstone, regardless of its own bitmap size, also costs exactly one
-/// unit against this budget. `4096` is far beyond any legitimate backlog
-/// (`max_concurrent_streams` bounds how many streams can be active at once,
-/// and a rejected/reaped generation's tombstone is removed as soon as its
-/// own completion is observed) while still capping the table's fixed
-/// per-entry overhead -- the `RejectedStreamTombstone` struct plus
-/// `HashMap` bookkeeping, independent of `received_chunks`'s length -- at a
-/// small, constant worst case, exactly the property a *count* budget adds
-/// that a *byte* budget cannot: it does not depend on every entry
-/// continuing to cost a nonzero number of words, which is a property of
-/// today's two insertion paths, not a guarantee this table can enforce
-/// against a third one.
+/// Hard ceiling on the number of *entries* `rejected_streams` may hold.
+/// Because each `RejectedStreamTombstone` stores only sequential `u32`
+/// counters (zero heap bitmap allocation), bounding the entry count at
+/// `4096` bounds the entire tombstone table to a small constant memory footprint.
 const REJECTED_STREAMS_ENTRY_BUDGET: usize = 4096;
 
-#[cfg(test)]
-thread_local! {
-    /// Test-only instrumentation: the word count of the last bitmap
-    /// `RejectedStreamTombstone::establish_stride` actually allocated on
-    /// this thread, or `None` if it has not allocated one on this thread
-    /// since the test last reset it. Thread-local (not a shared counter) so
-    /// this stays reliable under `cargo test`'s default parallelism -- each
-    /// `#[test]` runs to completion on one thread, so a shared counter
-    /// would otherwise be contaminated by unrelated tests allocating
-    /// bitmaps concurrently on other threads. Lets a test assert that a
-    /// budget-exhausted rejection prevented the allocation itself, not
-    /// merely that the tombstone was not inserted afterward -- see
-    /// `reject_stream`.
-    static LAST_ESTABLISHED_BITMAP_WORDS: std::cell::Cell<Option<usize>> =
-        const { std::cell::Cell::new(None) };
-}
-
 /// Chunk-completion state for a rejected or reaped stream generation,
-/// tracked precisely enough to know the instant no protocol-compliant
-/// sender can have any more bytes left to send for it.
+/// tracked with sequential `u32` counters (0 B heap bitmap allocation) over
+/// the ordered TCP/TLS transport.
 ///
 /// **Invariant:** a tombstone is removed only when it is *proven* done --
 /// either every chunk index its declared size implies has been observed
@@ -154,53 +169,17 @@ thread_local! {
 /// (an unambiguous generation boundary on an ordered transport; handled by
 /// `begin_v5_stream_or_discard`'s unconditional `remove_tombstone` before it
 /// decides whether to admit or re-reject the retry). No existing tombstone
-/// is ever evicted to make room for another -- that is the one property
-/// every earlier attempt got wrong (see below) -- but a *new* tombstone can
-/// be refused outright by `REJECTED_STREAMS_BITMAP_WORD_BUDGET`, which is a
-/// bound on the table's aggregate size, not on any individual entry's
-/// lifetime.
-///
-/// This is fundamentally a *lifetime* property, which is why it replaces
-/// three earlier attempts that were all fighting the wrong dimension:
-/// - A wall-clock TTL pruned tombstones on a timer that could fire moments
-///   before the very chunk that would have refreshed it was read.
-/// - Removing that TTL with no replacement left `reject_stream` needing to
-///   fail once the table filled, turning ordinary sustained overload into a
-///   connection-fatal error.
-/// - Evicting the least-recently-touched entry at a fixed 32-entry capacity
-///   (the previous fix) always has a safe-looking answer, but "which
-///   tombstone to sacrifice" has no correct answer at all: streaming frames
-///   interleave, so nothing bounds how many *other* streams can be
-///   rejected while one specific rejected generation still has trailing
-///   chunks in flight. Any fixed count can be exceeded, and evicting
-///   *anything* to make room risks evicting a tombstone still needed.
-///
-/// Tracking exact per-generation completion sidesteps that question for
-/// every *existing* entry: an entry's own lifetime is driven entirely by
-/// its own generation's completion, never by how many other rejections
-/// happen around it. The aggregate word budget above is a separate,
-/// orthogonal bound -- on how much the table may grow *at all* -- with an
-/// explicit, non-silent failure mode (connection teardown) rather than a
-/// silent eviction, so the two concerns (an entry's lifetime vs. the
-/// table's aggregate size) are never conflated the way the LRU attempt
-/// conflated them.
-#[derive(Debug, Clone)]
+/// is ever evicted to make room for another; exceeding
+/// `REJECTED_STREAMS_ENTRY_BUDGET` fails closed on the connection.
+#[derive(Debug, Clone, Copy)]
 struct RejectedStreamTombstone {
     /// Total size declared by this generation's `StreamStart`, in bytes.
     total_size: u64,
-    /// Chunk length established from the first chunk this tombstone ever
-    /// saw (the inline payload on `StreamStart` for a fresh rejection, or
-    /// whatever the stream had already determined before being reaped).
-    /// `None` only for a degenerate generation whose stride could never be
-    /// established (an empty first chunk) -- such a tombstone is cleared
-    /// only by a retry, never by completion tracking; see `is_complete`.
+    /// Chunk length established from the first chunk this tombstone ever saw.
     chunk_stride: Option<usize>,
-    expected_chunks: Option<usize>,
-    /// One bit per chunk index, exactly mirroring
-    /// `InProgressStream::received_chunks`. A byte total alone cannot
-    /// safely detect completion -- a duplicated chunk could stand in for
-    /// one that never arrived -- so distinct indices are tracked instead.
-    received_chunks: Vec<u64>,
+    expected_chunks: Option<u32>,
+    /// Next sequential chunk index expected for this generation.
+    next_chunk_index: u32,
 }
 
 impl RejectedStreamTombstone {
@@ -208,14 +187,13 @@ impl RejectedStreamTombstone {
     /// the `StreamStart` frame's own inline payload -- already fully
     /// consumed off the wire as part of that one frame, and chunk index 0 in
     /// the same numbering `reserve_v5_chunk` uses -- so this establishes the
-    /// stride from it immediately and marks chunk 0 received; the sender
-    /// will not send it again.
+    /// stride from it immediately and advances `next_chunk_index` to 1.
     fn rejected(total_size: u64, first_chunk_len: usize) -> Self {
         let mut tombstone = Self {
             total_size,
             chunk_stride: None,
             expected_chunks: None,
-            received_chunks: Vec::new(),
+            next_chunk_index: 0,
         };
         tombstone.establish_stride(first_chunk_len);
         tombstone.mark_chunk_received(0);
@@ -223,96 +201,54 @@ impl RejectedStreamTombstone {
     }
 
     /// A stream reaped out of `active_streams` mid-transfer: carries over
-    /// exactly the chunk-completion state it had already validated while
-    /// active (see `commit_v5_chunk`), so nothing already confirmed
-    /// received has to be re-derived, and nothing merely *reserved* but not
-    /// yet committed is ever counted as received before it actually is.
+    /// exactly the sequential chunk progress it had already committed while
+    /// active (see `commit_v5_chunk`).
     fn reaped(
         total_size: u64,
         chunk_stride: Option<usize>,
-        expected_chunks: Option<usize>,
-        received_chunks: Vec<u64>,
+        expected_chunks: Option<u32>,
+        next_chunk_index: u32,
     ) -> Self {
         Self {
             total_size,
             chunk_stride,
             expected_chunks,
-            received_chunks,
+            next_chunk_index,
         }
     }
 
-    /// Establishes the stride once, from the first chunk length observed.
-    /// A zero length leaves the stride unknown -- there is no valid stride
-    /// to derive from an empty chunk (mirrors `reserve_v5_chunk`, which
-    /// rejects a zero-length chunk before ever reaching stride derivation).
     fn establish_stride(&mut self, chunk_len: usize) {
         if self.chunk_stride.is_some() || chunk_len == 0 {
             return;
         }
         self.chunk_stride = Some(chunk_len);
-        let expected = Self::expected_chunk_count(self.total_size, chunk_len);
-        self.expected_chunks = Some(expected);
-        let words = Self::bitmap_words_for(expected);
-        #[cfg(test)]
-        LAST_ESTABLISHED_BITMAP_WORDS.with(|cell| cell.set(Some(words)));
-        self.received_chunks = vec![0u64; words];
+        self.expected_chunks = Some(Self::expected_chunk_count(self.total_size, chunk_len));
     }
 
-    /// The chunk count `establish_stride` would derive for a stride of
-    /// `chunk_len` against a declared `total_size` -- pure arithmetic, no
-    /// allocation. `chunk_len` must be nonzero (see `establish_stride`).
-    /// Shared with `StreamingState::reject_stream` so it can size (and
-    /// budget-check) the bitmap `establish_stride` would allocate *before*
-    /// ever constructing the tombstone that allocates it, using the exact
-    /// same formula rather than a hand-derived copy that could drift.
-    fn expected_chunk_count(total_size: u64, chunk_len: usize) -> usize {
-        (total_size as usize).div_ceil(chunk_len)
+    fn expected_chunk_count(total_size: u64, chunk_len: usize) -> u32 {
+        u32::try_from((total_size as usize).div_ceil(chunk_len)).unwrap_or(u32::MAX)
     }
 
-    /// The chunk-completion bitmap word count for `expected_chunks` chunks
-    /// (one bit per chunk, packed into `u64` words) -- pure arithmetic, no
-    /// allocation. See `expected_chunk_count`.
-    fn bitmap_words_for(expected_chunks: usize) -> usize {
-        expected_chunks.div_ceil(64)
-    }
-
-    /// Records `chunk_index` as received. Silently ignores an index outside
-    /// the established range (e.g. a malformed/out-of-range chunk on a
-    /// stream we are discarding anyway, or the stride was never
-    /// established) rather than panicking -- this is best-effort completion
-    /// bookkeeping for a stream we are not otherwise validating, not a
-    /// source of truth that must reject bad input.
+    /// Records `chunk_index` as received on an ordered TCP/TLS stream.
+    /// Advances `next_chunk_index` only when the next sequential chunk lands;
+    /// ignores out-of-range or duplicate indices without panicking.
     fn mark_chunk_received(&mut self, chunk_index: usize) {
-        let word = chunk_index / 64;
-        let bit = 1u64 << (chunk_index % 64);
-        if let Some(slot) = self.received_chunks.get_mut(word) {
-            *slot |= bit;
+        if self.expected_chunks.is_none() {
+            return;
+        }
+        if let Ok(idx) = u32::try_from(chunk_index)
+            && idx == self.next_chunk_index
+        {
+            self.next_chunk_index = self.next_chunk_index.saturating_add(1);
         }
     }
 
-    /// True once every expected chunk index has been observed -- the exact
-    /// point at which a protocol-compliant sender has no more bytes left to
-    /// send for this generation. Mirrors `InProgressStream::all_chunks_received`.
+    /// True once every expected chunk index has been observed in sequence.
     fn is_complete(&self) -> bool {
         let Some(expected) = self.expected_chunks else {
             return self.total_size == 0;
         };
-        if expected == 0 {
-            return true;
-        }
-        let full_words = expected / 64;
-        if self.received_chunks[..full_words]
-            .iter()
-            .any(|w| *w != u64::MAX)
-        {
-            return false;
-        }
-        let remainder = expected % 64;
-        if remainder == 0 {
-            return true;
-        }
-        let mask = (1u64 << remainder) - 1;
-        self.received_chunks[full_words] & mask == mask
+        self.next_chunk_index >= expected
     }
 }
 
@@ -460,17 +396,14 @@ struct InProgressStream {
     received_size: usize,
     /// Incrementally grown aligned buffer for final message assembly.
     buffer: GrowableStreamBuffer,
+    /// RAII reservation against `GLOBAL_ACTIVE_STREAM_BYTES`.
+    _global_budget: GlobalStreamBytesGuard,
     /// Chunk stride used to calculate offsets.
     chunk_stride: Option<usize>,
-    /// Bitmap of chunk indices already written, one bit per chunk.
-    ///
-    /// Sized once the stride is known (from the first chunk). Without it,
-    /// completion was decided purely on the sum of received bytes, so a
-    /// duplicated chunk could stand in for one that never arrived and the
-    /// stream would assemble with an unwritten (zero-filled) hole.
-    received_chunks: Vec<u64>,
+    /// Next sequential chunk index expected on this ordered TCP/TLS stream.
+    next_chunk_index: u32,
     /// Number of chunks this stream expects, known once the stride is.
-    expected_chunks: Option<usize>,
+    expected_chunks: Option<u32>,
     /// Count of chunk indices seen more than once, for diagnostics.
     duplicate_chunks: u32,
     /// Timestamp when stream started. Kept for diagnostics only -- neither
@@ -482,17 +415,6 @@ struct InProgressStream {
     last_activity: std::time::Instant,
     /// Total bytes physically read for this stream so far, including bytes
     /// already read into a chunk reservation that has not committed yet.
-    ///
-    /// Deliberately separate from `received_size`, which only advances on a
-    /// full chunk commit: crediting the rate window off `received_size`
-    /// alone means a single large chunk that is genuinely, steadily
-    /// progressing looks like zero progress until it fully commits, and
-    /// gets reaped mid-transfer for insufficient rate -- reintroducing,
-    /// through the rate bound, the exact failure this whole change exists
-    /// to fix. This field is bumped by the exact number of new bytes a real
-    /// socket read returns, so it can only advance at the cost of the peer
-    /// actually sending that many bytes; there is no path that credits it
-    /// without a matching read.
     total_bytes_progressed: usize,
     /// Start of the current minimum-sustained-rate tumbling window.
     rate_window_started_at: std::time::Instant,
@@ -503,24 +425,7 @@ struct InProgressStream {
 }
 
 impl InProgressStream {
-    /// Records `chunk_index` as received. Returns `false` if it was already
-    /// recorded (a duplicate), in which case the caller must not write the
-    /// payload or advance `received_size` again.
-    fn mark_chunk_received(&mut self, chunk_index: usize) -> bool {
-        let word = chunk_index / 64;
-        let bit = 1u64 << (chunk_index % 64);
-        if word >= self.received_chunks.len() {
-            return false;
-        }
-        if self.received_chunks[word] & bit != 0 {
-            self.duplicate_chunks = self.duplicate_chunks.saturating_add(1);
-            return false;
-        }
-        self.received_chunks[word] |= bit;
-        true
-    }
-
-    /// True once every expected chunk index has been written.
+    /// True once every expected chunk index has been written in sequence.
     ///
     /// A stream whose stride is not yet known has received no chunks, so it is
     /// complete only if it declared no payload at all.
@@ -528,22 +433,7 @@ impl InProgressStream {
         let Some(expected) = self.expected_chunks else {
             return self.total_size == 0;
         };
-        if expected == 0 {
-            return true;
-        }
-        let full_words = expected / 64;
-        if self.received_chunks[..full_words]
-            .iter()
-            .any(|w| *w != u64::MAX)
-        {
-            return false;
-        }
-        let remainder = expected % 64;
-        if remainder == 0 {
-            return true;
-        }
-        let mask = (1u64 << remainder) - 1;
-        self.received_chunks[full_words] & mask == mask
+        self.next_chunk_index >= expected
     }
 }
 
@@ -552,7 +442,6 @@ impl StreamingState {
         Self {
             active_streams: HashMap::new(),
             rejected_streams: HashMap::new(),
-            rejected_streams_bitmap_words: 0,
             max_concurrent_streams: 16, // Reasonable limit
         }
     }
@@ -648,6 +537,15 @@ impl StreamingState {
                 ),
             )));
         }
+        let global_budget = GlobalStreamBytesGuard::try_acquire(total_size).ok_or_else(|| {
+            GossipError::Network(std::io::Error::new(
+                std::io::ErrorKind::ResourceBusy,
+                format!(
+                    "global active stream byte budget exceeded: {} requested > cap {}",
+                    total_size, MAX_GLOBAL_ACTIVE_STREAM_BYTES
+                ),
+            ))
+        })?;
         let buffer = GrowableStreamBuffer::new(total_size, pool);
         let stream = InProgressStream {
             stream_id: header.stream_id,
@@ -659,8 +557,9 @@ impl StreamingState {
             schema_hash,
             received_size: 0,
             buffer,
+            _global_budget: global_budget,
             chunk_stride: None,
-            received_chunks: Vec::new(),
+            next_chunk_index: 0,
             expected_chunks: None,
             duplicate_chunks: 0,
             started_at: std::time::Instant::now(),
@@ -674,6 +573,7 @@ impl StreamingState {
     }
 
     /// Starts a V5 stream and reserves its first data-bearing Start frame.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn begin_v5_stream(
         &mut self,
         header: crate::StreamHeader,
@@ -682,36 +582,56 @@ impl StreamingState {
         is_response: bool,
         first_chunk_len: usize,
     ) -> Result<StreamChunkReservation> {
+        self.begin_v5_stream_with_min_stride(
+            header,
+            correlation_id,
+            pool,
+            is_response,
+            first_chunk_len,
+            MIN_V5_MULTI_CHUNK_STRIDE,
+        )
+    }
+
+    fn begin_v5_stream_with_min_stride(
+        &mut self,
+        header: crate::StreamHeader,
+        correlation_id: u32,
+        pool: Arc<crate::AlignedBytesPool>,
+        is_response: bool,
+        first_chunk_len: usize,
+        min_multi_chunk_stride: usize,
+    ) -> Result<StreamChunkReservation> {
         // Validated *before* `start_stream_with_correlation_and_kind`'s
-        // capacity check, for the same reason `total_size` is (see that
-        // call's comment below): `begin_v5_stream_or_discard` reclassifies
-        // a `ResourceBusy` from that check into a stream-local discard and
-        // builds a `RejectedStreamTombstone` from this same
-        // `first_chunk_len`. `reserve_v5_chunk` (the only other place a
-        // zero-length chunk is normally rejected, with "V5 stream chunk is
-        // empty") is never reached in that path -- capacity fails first --
-        // so an empty first chunk previously reached tombstone
-        // construction unvalidated. `RejectedStreamTombstone::establish_stride`
-        // treats a zero length as "stride unknown" and leaves
-        // `received_chunks` empty, so that tombstone charges *zero* words
-        // against the aggregate budget: a peer at capacity could send
-        // unlimited distinct header-only `StreamStart`s and grow
-        // `rejected_streams` without bound, straight past the budget that
-        // exists to prevent exactly that. A legitimate V5 stream never has
-        // a zero-length first chunk regardless of `total_size` (a
-        // genuinely empty message uses `start_stream_with_correlation`,
-        // not this path), so this is unconditionally fatal, matching
-        // `reserve_v5_chunk`'s existing rejection for the same shape.
+        // capacity check so malformed declarations are always fatal
+        // `InvalidData` and never downgraded to `ResourceBusy` discards.
         if first_chunk_len == 0 {
             return Err(GossipError::Network(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "V5 stream chunk is empty",
             )));
         }
-        if first_chunk_len > header.total_size as usize {
+        let total_size = usize::try_from(header.total_size).map_err(|_| {
+            GossipError::Network(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream size overflows usize",
+            ))
+        })?;
+        if first_chunk_len > total_size {
             return Err(GossipError::Network(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "V5 StreamStartData has invalid first chunk length",
+            )));
+        }
+        // Multi-chunk V5 streams (`total_size > first_chunk_len`) must use a
+        // first-chunk stride >= `min_multi_chunk_stride` (16 KiB on production
+        // links). Single-chunk streams (`first_chunk_len == total_size`) remain
+        // allowed at any size >= 1.
+        if total_size > first_chunk_len && first_chunk_len < min_multi_chunk_stride {
+            return Err(GossipError::Network(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "V5 multi-chunk stream first chunk length {first_chunk_len} below minimum stride {min_multi_chunk_stride}"
+                ),
             )));
         }
         self.start_stream_with_correlation_and_kind(
@@ -727,11 +647,8 @@ impl StreamingState {
     /// Convert only bounded resource-pressure rejections into a stream-local
     /// discard. Malformed frames stay fatal protocol errors -- and so does a
     /// rejection that cannot be tombstoned because
-    /// `REJECTED_STREAMS_BITMAP_WORD_BUDGET` is already exhausted: closing
-    /// this connection is the explicit, non-silent failure mode for that
-    /// case (see `reject_stream`), not silently admitting a stream this
-    /// connection has no room for, and not evicting some other, unrelated
-    /// tombstone to make room.
+    /// `REJECTED_STREAMS_ENTRY_BUDGET` is already exhausted.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn begin_v5_stream_or_discard(
         &mut self,
         header: crate::StreamHeader,
@@ -740,13 +657,66 @@ impl StreamingState {
         is_response: bool,
         first_chunk_len: usize,
     ) -> Result<Option<StreamChunkReservation>> {
+        self.begin_v5_stream_or_discard_with_min_stride(
+            header,
+            correlation_id,
+            pool,
+            is_response,
+            first_chunk_len,
+            MIN_V5_MULTI_CHUNK_STRIDE,
+        )
+    }
+
+    /// Like `begin_v5_stream_or_discard`, deriving the effective minimum
+    /// multi-chunk stride from the connection's `max_message_size` so tiny
+    /// `max_message_size` configurations remain compatible while standard
+    /// connections enforce the full `MIN_V5_MULTI_CHUNK_STRIDE` (16 KiB).
+    pub(crate) fn begin_v5_stream_or_discard_with_max_message_size(
+        &mut self,
+        header: crate::StreamHeader,
+        correlation_id: u32,
+        pool: Arc<crate::AlignedBytesPool>,
+        is_response: bool,
+        first_chunk_len: usize,
+        max_message_size: usize,
+    ) -> Result<Option<StreamChunkReservation>> {
+        let max_frame_chunk = max_message_size
+            .saturating_sub(crate::framing::STREAM_REQUEST_START_HEADER_LEN)
+            .max(1);
+        let min_stride = MIN_V5_MULTI_CHUNK_STRIDE.min(max_frame_chunk);
+        self.begin_v5_stream_or_discard_with_min_stride(
+            header,
+            correlation_id,
+            pool,
+            is_response,
+            first_chunk_len,
+            min_stride,
+        )
+    }
+
+    fn begin_v5_stream_or_discard_with_min_stride(
+        &mut self,
+        header: crate::StreamHeader,
+        correlation_id: u32,
+        pool: Arc<crate::AlignedBytesPool>,
+        is_response: bool,
+        first_chunk_len: usize,
+        min_multi_chunk_stride: usize,
+    ) -> Result<Option<StreamChunkReservation>> {
         // TCP preserves frame order: every trailing frame for the rejected
         // generation arrives before a later StreamStart. A new start is
         // therefore an unambiguous generation boundary, not a reason to
         // suppress a legitimate retry until the tombstone expires.
         self.remove_tombstone(header.stream_id);
         let total_size = header.total_size;
-        match self.begin_v5_stream(header, correlation_id, pool, is_response, first_chunk_len) {
+        match self.begin_v5_stream_with_min_stride(
+            header,
+            correlation_id,
+            pool,
+            is_response,
+            first_chunk_len,
+            min_multi_chunk_stride,
+        ) {
             Ok(reservation) => Ok(Some(reservation)),
             Err(error) if is_resource_busy(&error) => {
                 if self.reject_stream(header.stream_id, total_size, first_chunk_len) {
@@ -762,8 +732,10 @@ impl StreamingState {
         }
     }
 
-    /// Validates a V5 chunk before the reader receives it. This does not mark
-    /// the bitmap; callers must call `commit_v5_chunk` after a complete read.
+    /// Validates a V5 chunk before the reader receives it. Enforces strictly
+    /// sequential chunk arrival (`chunk_index == stream.next_chunk_index`) over
+    /// ordered TCP/TLS so out-of-order jumps cannot amplify buffer growth.
+    /// Callers must call `commit_v5_chunk` after a complete read.
     pub(crate) fn reserve_v5_chunk(
         &mut self,
         stream_id: u64,
@@ -782,24 +754,45 @@ impl StreamingState {
                 "V5 stream chunk is empty",
             )));
         }
-        let chunk_index = chunk_index as usize;
         let stride = match stream.chunk_stride {
             Some(stride) => stride,
             None => {
                 stream.chunk_stride = Some(chunk_len);
-                let expected = (stream.total_size as usize).div_ceil(chunk_len);
+                let expected = u32::try_from((stream.total_size as usize).div_ceil(chunk_len))
+                    .map_err(|_| {
+                        GossipError::Network(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "V5 stream chunk count overflows u32",
+                        ))
+                    })?;
                 stream.expected_chunks = Some(expected);
-                stream.received_chunks = vec![0u64; expected.div_ceil(64)];
                 chunk_len
             }
         };
         let expected = stream.expected_chunks.expect("stride sets expected chunks");
+        if chunk_index < stream.next_chunk_index {
+            stream.duplicate_chunks = stream.duplicate_chunks.saturating_add(1);
+            return Err(GossipError::Network(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "duplicate V5 stream chunk",
+            )));
+        }
         if chunk_index >= expected {
             return Err(GossipError::Network(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "V5 stream chunk index out of range",
             )));
         }
+        if chunk_index != stream.next_chunk_index {
+            return Err(GossipError::Network(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "out-of-order V5 stream chunk: got {}, expected {}",
+                    chunk_index, stream.next_chunk_index
+                ),
+            )));
+        }
+        let chunk_index = chunk_index as usize;
         let offset = chunk_index.checked_mul(stride).ok_or_else(|| {
             GossipError::Network(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -812,15 +805,6 @@ impl StreamingState {
             return Err(GossipError::Network(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "V5 stream chunk length does not match its index",
-            )));
-        }
-        let word = chunk_index / 64;
-        let bit = 1u64 << (chunk_index % 64);
-        if stream.received_chunks[word] & bit != 0 {
-            stream.duplicate_chunks = stream.duplicate_chunks.saturating_add(1);
-            return Err(GossipError::Network(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "duplicate V5 stream chunk",
             )));
         }
         Ok(StreamChunkReservation {
@@ -882,56 +866,15 @@ impl StreamingState {
         }
     }
 
-    /// Tombstones a resource-pressure-rejected `StreamStart`. Never evicts
-    /// an existing tombstone to make room -- that is exactly the bug this
-    /// table's redesign removed, since any existing entry might still have
-    /// a frame in flight -- so it can fail outright when
-    /// `REJECTED_STREAMS_BITMAP_WORD_BUDGET` or `REJECTED_STREAMS_ENTRY_BUDGET`
-    /// is already exhausted. Returns `true` if the tombstone was recorded
-    /// (or none was needed -- see below), `false` if either budget refused it; the caller
-    /// (`begin_v5_stream_or_discard`) turns `false` into a hard,
-    /// connection-fatal error rather than silently discarding the stream
-    /// with no way to recognize its own trailing chunks later.
-    ///
-    /// When the `StreamStart`'s own inline first chunk already covers the
-    /// entire declared size, `RejectedStreamTombstone::rejected` produces
-    /// an already-complete tombstone: nothing more will ever arrive for
-    /// this generation, so there is nothing left to quarantine. Skipping
-    /// insertion in that case (mirroring `tombstone_reaped_stream`'s
-    /// identical check) matters because a complete tombstone can *only*
-    /// ever be removed by completion (already true, so it will never
-    /// trigger again) or by a retry of this exact `stream_id` -- which,
-    /// with a peer that never reuses ids, may never happen. Inserting it
-    /// anyway would leak one map entry per single-frame rejection forever.
-    ///
-    /// A single expected chunk (`first_chunk_len >= total_size`) is exactly
-    /// the condition under which the tombstone `RejectedStreamTombstone::
-    /// rejected` would build is already complete (see
-    /// `RejectedStreamTombstone::expected_chunk_count`/`is_complete`): chunk
-    /// 0 is marked received at construction, and one chunk is all there is.
-    /// Checked here, before either the budget or the tombstone itself, using
-    /// the same allocation-free arithmetic `establish_stride` uses, so this
-    /// never-inserted case is also never charged bitmap-word accounting it
-    /// would not actually need.
-    ///
-    /// Otherwise, the projected bitmap word count is checked against
-    /// `REJECTED_STREAMS_BITMAP_WORD_BUDGET` *before* constructing the
-    /// tombstone that would allocate it. A valid `MAX_STREAM_SIZE`
-    /// declaration paired with a one-byte first chunk needs ~1,048,576 words
-    /// (8 MiB) against a 131,072-word (1 MiB) budget; building the tombstone
-    /// first and only then consulting the budget (the previous shape of this
-    /// function) pays for that allocation on every such rejection regardless
-    /// of whether the budget would have refused it.
+    /// Tombstones a resource-pressure-rejected `StreamStart` with zero heap
+    /// bitmap allocation. Never evicts an existing tombstone; returns `false`
+    /// only when `REJECTED_STREAMS_ENTRY_BUDGET` would be exceeded.
     fn reject_stream(&mut self, stream_id: u64, total_size: u64, first_chunk_len: usize) -> bool {
         let expected_chunks =
             RejectedStreamTombstone::expected_chunk_count(total_size, first_chunk_len);
         if expected_chunks <= 1 {
             self.remove_tombstone(stream_id);
             return true;
-        }
-        let new_words = RejectedStreamTombstone::bitmap_words_for(expected_chunks);
-        if self.projected_bitmap_words(stream_id, new_words).is_none() {
-            return false;
         }
         let tombstone = RejectedStreamTombstone::rejected(total_size, first_chunk_len);
         debug_assert!(
@@ -941,58 +884,21 @@ impl StreamingState {
         self.try_insert_tombstone(stream_id, tombstone)
     }
 
-    /// The aggregate bitmap word count `rejected_streams` would hold if
-    /// `stream_id`'s tombstone were (re)inserted needing `new_words` words,
-    /// or `None` if that would exceed `REJECTED_STREAMS_BITMAP_WORD_BUDGET`
-    /// *or* `REJECTED_STREAMS_ENTRY_BUDGET`. An existing tombstone already
-    /// charged against both budgets for the same `stream_id` is replaced,
-    /// not added to, for either dimension -- replacing it can never grow
-    /// the entry count, so only a genuinely new `stream_id` is subject to
-    /// the entry-count check. Split out from `try_insert_tombstone` so
-    /// `reject_stream` can run the same check *before* the (potentially
-    /// large) bitmap `new_words` describes is ever allocated.
-    fn projected_bitmap_words(&self, stream_id: u64, new_words: usize) -> Option<usize> {
+    /// Attempts to insert (or replace) a tombstone, respecting
+    /// `REJECTED_STREAMS_ENTRY_BUDGET`. Returns `false` without mutating
+    /// `rejected_streams` if inserting a new entry would exceed the cap.
+    fn try_insert_tombstone(&mut self, stream_id: u64, tombstone: RejectedStreamTombstone) -> bool {
         let is_new_entry = !self.rejected_streams.contains_key(&stream_id);
         if is_new_entry && self.rejected_streams.len() >= REJECTED_STREAMS_ENTRY_BUDGET {
-            return None;
-        }
-        let previous_words = self
-            .rejected_streams
-            .get(&stream_id)
-            .map_or(0, |existing| existing.received_chunks.len());
-        let projected_words = self
-            .rejected_streams_bitmap_words
-            .saturating_sub(previous_words)
-            .saturating_add(new_words);
-        (projected_words <= REJECTED_STREAMS_BITMAP_WORD_BUDGET).then_some(projected_words)
-    }
-
-    /// Attempts to insert (or replace) a tombstone, respecting
-    /// `REJECTED_STREAMS_BITMAP_WORD_BUDGET` and
-    /// `REJECTED_STREAMS_ENTRY_BUDGET`. Returns `false` -- without touching
-    /// `rejected_streams` at all -- if doing so would exceed either budget;
-    /// every existing entry is left exactly as it was. Keeps
-    /// `rejected_streams_bitmap_words` in sync so the byte-budget check
-    /// stays O(1) rather than re-summing the whole table on every call (the
-    /// entry-count check is already O(1) via `HashMap::len`).
-    fn try_insert_tombstone(&mut self, stream_id: u64, tombstone: RejectedStreamTombstone) -> bool {
-        let new_words = tombstone.received_chunks.len();
-        let Some(projected_words) = self.projected_bitmap_words(stream_id, new_words) else {
             return false;
-        };
-        self.rejected_streams_bitmap_words = projected_words;
+        }
         self.rejected_streams.insert(stream_id, tombstone);
         true
     }
 
-    /// Removes a tombstone, if present, keeping
-    /// `rejected_streams_bitmap_words` in sync.
+    /// Removes a tombstone, if present.
     fn remove_tombstone(&mut self, stream_id: u64) {
-        if let Some(removed) = self.rejected_streams.remove(&stream_id) {
-            self.rejected_streams_bitmap_words = self
-                .rejected_streams_bitmap_words
-                .saturating_sub(removed.received_chunks.len());
-        }
+        self.rejected_streams.remove(&stream_id);
     }
 
     /// Returns the writable target range for the next read into
@@ -1071,15 +977,18 @@ impl StreamingState {
                         "stream vanished",
                     ))
                 })?;
-            let word = reservation.chunk_index / 64;
-            let bit = 1u64 << (reservation.chunk_index % 64);
-            if stream.received_chunks[word] & bit != 0 {
+            if reservation.chunk_index != stream.next_chunk_index as usize {
                 return Err(GossipError::Network(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "duplicate V5 stream chunk commit",
                 )));
             }
-            stream.received_chunks[word] |= bit;
+            stream.next_chunk_index = stream.next_chunk_index.checked_add(1).ok_or_else(|| {
+                GossipError::Network(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "V5 stream chunk index overflow",
+                ))
+            })?;
             stream.received_size += reservation.len;
             stream.last_activity = std::time::Instant::now();
             stream.all_chunks_received()
@@ -1148,11 +1057,14 @@ impl StreamingState {
         if stream.chunk_stride.is_none() && header.chunk_size > 0 {
             let stride = header.chunk_size as usize;
             stream.chunk_stride = Some(stride);
-            // The stride fixes how many chunks this stream consists of, which
-            // in turn sizes the received-chunk bitmap.
-            let expected = (stream.total_size as usize).div_ceil(stride);
+            let expected =
+                u32::try_from((stream.total_size as usize).div_ceil(stride)).map_err(|_| {
+                    GossipError::Network(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "stream chunk count overflows u32",
+                    ))
+                })?;
             stream.expected_chunks = Some(expected);
-            stream.received_chunks = vec![0u64; expected.div_ceil(64)];
         }
 
         let stride = stream.chunk_stride.unwrap_or(header.chunk_size as usize);
@@ -1179,7 +1091,7 @@ impl StreamingState {
         }
 
         if let Some(expected) = stream.expected_chunks {
-            if chunk_index >= expected {
+            if header.chunk_index >= expected {
                 return Err(GossipError::Network(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
@@ -1193,7 +1105,7 @@ impl StreamingState {
             // exactly one stride and the last is the remainder. Pinning this
             // keeps the stride (and therefore the chunk count the completion
             // check relies on) consistent with what actually arrives.
-            let want = if chunk_index + 1 == expected {
+            let want = if header.chunk_index + 1 == expected {
                 stream.total_size as usize - offset
             } else {
                 stride
@@ -1213,9 +1125,10 @@ impl StreamingState {
         }
 
         // A repeated chunk index must not advance `received_size`: completion is
-        // decided per chunk, and double-counting bytes is exactly what let a
-        // retransmit stand in for a chunk that never arrived.
-        if !stream.mark_chunk_received(chunk_index) {
+        // decided sequentially per chunk, and out-of-order jumps are invalid on
+        // the ordered TCP/TLS transport.
+        if header.chunk_index < stream.next_chunk_index {
+            stream.duplicate_chunks = stream.duplicate_chunks.saturating_add(1);
             warn!(
                 stream_id = header.stream_id,
                 chunk_index = chunk_index,
@@ -1224,10 +1137,25 @@ impl StreamingState {
             );
             return Ok(None);
         }
+        if header.chunk_index != stream.next_chunk_index {
+            return Err(GossipError::Network(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "out-of-order stream chunk for stream_id={}: got {}, expected {}",
+                    header.stream_id, header.chunk_index, stream.next_chunk_index
+                ),
+            )));
+        }
 
         // CRITICAL_PATH: write chunk directly into final buffer.
         stream.buffer.ensure_len(end);
         stream.buffer.as_mut_slice()[offset..end].copy_from_slice(&chunk_data);
+        stream.next_chunk_index = stream.next_chunk_index.checked_add(1).ok_or_else(|| {
+            GossipError::Network(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream chunk index overflow",
+            ))
+        })?;
         stream.received_size += chunk_data.len();
         // Progress, so the idle reaper must not treat this stream as stalled,
         // and so the minimum-sustained-rate window credits it (this path
@@ -1340,6 +1268,31 @@ impl StreamingState {
         self.active_streams.len()
     }
 
+    /// Returns `None` with zero syscalls when no stream is active. Otherwise
+    /// returns the duration until the earliest active stream becomes eligible
+    /// for idle or minimum-rate reaping, used to arm `io_task`'s conditional
+    /// idle-select reaper timer (`REMOTE-P0-1`).
+    pub(crate) fn next_reap_delay(&self) -> Option<std::time::Duration> {
+        if self.active_streams.is_empty() {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let earliest = self
+            .active_streams
+            .values()
+            .map(|stream| {
+                let idle_at = stream.last_activity
+                    + STREAM_IDLE_TIMEOUT
+                    + std::time::Duration::from_millis(1);
+                let rate_at = stream.rate_window_started_at
+                    + MIN_SUSTAINED_RATE_WINDOW
+                    + std::time::Duration::from_millis(1);
+                idle_at.min(rate_at)
+            })
+            .min()?;
+        Some(earliest.saturating_duration_since(now))
+    }
+
     /// Number of tombstoned (rejected or reaped) stream ids currently
     /// quarantined. Exposed for tests (including `connection_pool`'s, which
     /// drive the production read pipeline directly) that verify the table stays
@@ -1426,7 +1379,7 @@ impl StreamingState {
                     stream.total_size,
                     stream.chunk_stride,
                     stream.expected_chunks,
-                    stream.received_chunks.clone(),
+                    stream.next_chunk_index,
                 ));
                 return false;
             }
@@ -1462,7 +1415,7 @@ impl StreamingState {
                         stream.total_size,
                         stream.chunk_stride,
                         stream.expected_chunks,
-                        stream.received_chunks.clone(),
+                        stream.next_chunk_index,
                     ));
                     return false;
                 }
@@ -1479,13 +1432,13 @@ impl StreamingState {
         });
 
         let mut budget_exhausted = false;
-        for (stream_id, total_size, chunk_stride, expected_chunks, received_chunks) in reaped {
+        for (stream_id, total_size, chunk_stride, expected_chunks, next_chunk_index) in reaped {
             if !self.tombstone_reaped_stream(
                 stream_id,
                 total_size,
                 chunk_stride,
                 expected_chunks,
-                received_chunks,
+                next_chunk_index,
             ) {
                 budget_exhausted = true;
             }
@@ -1503,70 +1456,18 @@ impl StreamingState {
         !budget_exhausted
     }
 
-    /// Quarantines a reaped stream id the same way `reject_stream`
-    /// quarantines a resource-pressure rejection, carrying over the exact
-    /// chunk-completion state `stream` had already validated while active
-    /// (see `RejectedStreamTombstone::reaped`) instead of starting blind.
-    /// If that state already shows the generation complete -- every chunk
-    /// it declared was already committed before it was reaped -- there is
-    /// nothing left a compliant sender could still send, so no tombstone is
-    /// needed at all. Returns `false` if either `REJECTED_STREAMS_BITMAP_WORD_BUDGET`
-    /// or `REJECTED_STREAMS_ENTRY_BUDGET` refused the (incomplete) tombstone;
-    /// see `try_insert_tombstone`.
-    ///
-    /// **`chunk_stride.is_none()` means this stream was reaped before its
-    /// stride was ever established, and is never tombstoned at all** -- see
-    /// the reasoning inline below. This is the only shape that reaches this
-    /// function with an empty `received_chunks` (a V5 stream always
-    /// establishes its stride at creation, from the mandatory inline first
-    /// chunk on its `StreamStart` -- see `begin_v5_stream`/`reserve_v5_chunk`
-    /// -- so only a *legacy* stream, whose `StreamStart` can legitimately
-    /// arrive with no inline chunk at all, can still have `chunk_stride ==
-    /// None` by the time it is reaped).
+    /// Quarantines a reaped stream id with zero heap bitmap allocation,
+    /// carrying over the sequential `next_chunk_index` progress `stream` had
+    /// already committed while active.
     fn tombstone_reaped_stream(
         &mut self,
         stream_id: u64,
         total_size: u64,
         chunk_stride: Option<usize>,
-        expected_chunks: Option<usize>,
-        received_chunks: Vec<u64>,
+        expected_chunks: Option<u32>,
+        next_chunk_index: u32,
     ) -> bool {
         if chunk_stride.is_none() {
-            // A tombstone for this generation cannot serve the purpose
-            // tombstones exist for: with no stride, `is_complete` can never
-            // observe completion (there is no known chunk count to check
-            // against), and -- more fundamentally -- nothing removes it.
-            // Legacy chunk delivery gates on `active_streams` alone
-            // (`metadata_for`, checked by the dispatcher before
-            // `add_chunk_with_correlation` is ever called), never on
-            // `rejected_streams`; and legacy's own `StreamStart` entry point
-            // (`start_stream_with_correlation_and_kind`) never calls
-            // `remove_tombstone` the way `begin_v5_stream_or_discard` does
-            // for V5. Inserting one anyway would create an entry that costs
-            // *zero* bitmap words -- invisible to
-            // `REJECTED_STREAMS_BITMAP_WORD_BUDGET` -- and that nothing in
-            // this table can ever reclaim: exactly the zero-cost,
-            // never-removed hole this function exists to close, not one to
-            // reopen with a budget check.
-            //
-            // Consequence for a late chunk of the reaped generation: a
-            // legacy `StreamData` frame for an id no longer in
-            // `active_streams` is already dropped as a harmless, warned
-            // no-op by the dispatcher's `metadata_for` check, independent of
-            // whether a tombstone exists -- so nothing changes for the case
-            // tombstones actually protect. What does change: a chunk
-            // referencing this exact id through the *V5* path
-            // (`reserve_v5_chunk_or_discard`) after this point is no longer
-            // silently absorbed by an inert tombstone and instead hits the
-            // ordinary "unknown stream_id" fatal error -- the same fallback
-            // a truly unrecognized id already gets, and the correct one for
-            // an id collision across protocol variants rather than a
-            // legitimate late chunk of an already-reaped generation.
-            //
-            // `remove_tombstone` clears any stale tombstone a *different*
-            // earlier generation of this same id might have left behind
-            // (legacy's `StreamStart` not clearing on start, per above, cuts
-            // both ways); it is a no-op when there is nothing to remove.
             self.remove_tombstone(stream_id);
             return true;
         }
@@ -1574,7 +1475,7 @@ impl StreamingState {
             total_size,
             chunk_stride,
             expected_chunks,
-            received_chunks,
+            next_chunk_index,
         );
         if tombstone.is_complete() {
             self.remove_tombstone(stream_id);
@@ -2855,31 +2756,22 @@ mod tests {
         );
     }
 
-    /// Chunks may legitimately arrive out of order; completion must still be
-    /// exact and the payload correctly placed.
+    /// Over ordered TCP/TLS, out-of-order chunk arrival is invalid and must be
+    /// rejected rather than allocating a sparse bitmap or jumping ahead in the
+    /// receive buffer (`REMOTE-P0-1`).
     #[test]
-    fn out_of_order_chunks_still_assemble_byte_exactly() {
+    fn out_of_order_chunks_are_rejected_on_ordered_transport() {
         use chunk_integrity::{STRIDE, chunk, start};
 
         let mut state = StreamingState::new();
         let total = (STRIDE * 3) as u64;
         start(&mut state, 3, total);
 
-        let c0 = [0x11u8; STRIDE];
-        let c1 = [0x22u8; STRIDE];
         let c2 = [0x33u8; STRIDE];
-
-        assert!(chunk(&mut state, 3, total, 2, &c2).unwrap().is_none());
-        assert!(chunk(&mut state, 3, total, 0, &c0).unwrap().is_none());
-        let completed = chunk(&mut state, 3, total, 1, &c1)
-            .expect("final chunk is accepted")
-            .expect("stream completes once every chunk has arrived");
-
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&c0);
-        expected.extend_from_slice(&c1);
-        expected.extend_from_slice(&c2);
-        assert_eq!(completed.0.as_ref(), expected.as_slice());
+        assert!(
+            chunk(&mut state, 3, total, 2, &c2).is_err(),
+            "out-of-order chunk index 2 before chunk 0 must be rejected"
+        );
     }
 
     /// A chunk index past the declared end of the stream must be rejected
@@ -3111,25 +3003,30 @@ mod tests {
     fn v5_direct_read_commits_the_final_allocation_without_a_chunk_copy() {
         let mut state = StreamingState::new();
         let pool = Arc::new(crate::AlignedBytesPool::new(1));
+        let stride = MIN_V5_MULTI_CHUNK_STRIDE;
+        let tail_len = 2;
+        let total_size = stride + tail_len;
         let start = crate::StreamHeader {
             stream_id: 77,
-            total_size: 5,
-            chunk_size: 3,
+            total_size: total_size as u64,
+            chunk_size: stride as u32,
             chunk_index: 0,
             type_hash: 9,
             actor_id: 11,
         };
         let first = state
-            .begin_v5_stream(start, 13, pool, false, 3)
+            .begin_v5_stream(start, 13, pool, false, stride)
             .expect("reserve start chunk");
         let first_ptr = {
             let target = state.v5_chunk_target(first, 0).expect("first target");
-            target.copy_from_slice(b"abc");
+            target.fill(b'a');
             target.as_ptr()
         };
         assert!(state.commit_v5_chunk(first).unwrap().is_none());
 
-        let second = state.reserve_v5_chunk(77, 1, 2).expect("reserve tail");
+        let second = state
+            .reserve_v5_chunk(77, 1, tail_len)
+            .expect("reserve tail");
         {
             let target = state.v5_chunk_target(second, 0).expect("tail target");
             target.copy_from_slice(b"de");
@@ -3138,7 +3035,13 @@ mod tests {
             .commit_v5_chunk(second)
             .unwrap()
             .expect("complete stream");
-        assert_eq!(complete.payload.as_ref(), b"abcde");
+        assert_eq!(complete.payload.len(), total_size);
+        assert!(
+            complete.payload.as_ref()[..stride]
+                .iter()
+                .all(|&b| b == b'a')
+        );
+        assert_eq!(&complete.payload.as_ref()[stride..], b"de");
         assert_eq!(complete.payload.as_ref().as_ptr(), first_ptr);
         assert_eq!(
             (complete.payload.as_ref().as_ptr() as usize) % crate::PAYLOAD_ALIGNMENT,
@@ -3150,12 +3053,13 @@ mod tests {
     fn v5_abort_discards_partial_assembly_without_delivery() {
         let mut state = StreamingState::new();
         let pool = Arc::new(crate::AlignedBytesPool::new(1));
+        let stride = MIN_V5_MULTI_CHUNK_STRIDE;
         let reservation = state
             .begin_v5_stream(
                 crate::StreamHeader {
                     stream_id: 88,
-                    total_size: 4,
-                    chunk_size: 2,
+                    total_size: (stride + 2) as u64,
+                    chunk_size: stride as u32,
                     chunk_index: 0,
                     type_hash: 1,
                     actor_id: 2,
@@ -3163,13 +3067,10 @@ mod tests {
                 3,
                 pool,
                 false,
-                2,
+                stride,
             )
             .unwrap();
-        state
-            .v5_chunk_target(reservation, 0)
-            .unwrap()
-            .copy_from_slice(b"ab");
+        state.v5_chunk_target(reservation, 0).unwrap().fill(b'a');
         assert!(state.abort_stream(88));
         assert!(!state.abort_stream(88));
         assert!(state.commit_v5_chunk(reservation).is_err());
@@ -3179,6 +3080,7 @@ mod tests {
     fn qa_r8_resource_rejection_tombstones_trailing_chunks() {
         let mut state = StreamingState::new();
         let pool = Arc::new(crate::AlignedBytesPool::new(1));
+        let stride = MIN_V5_MULTI_CHUNK_STRIDE;
 
         for stream_id in 1..=16 {
             let reservation = state
@@ -3205,8 +3107,8 @@ mod tests {
             .begin_v5_stream_or_discard(
                 crate::StreamHeader {
                     stream_id: 17,
-                    total_size: 2,
-                    chunk_size: 1,
+                    total_size: (stride + 1) as u64,
+                    chunk_size: stride as u32,
                     chunk_index: 0,
                     type_hash: 0,
                     actor_id: 0,
@@ -3214,7 +3116,7 @@ mod tests {
                 0,
                 pool,
                 false,
-                1,
+                stride,
             )
             .expect("resource pressure is a stream-local rejection");
         assert!(rejected.is_none());
@@ -3251,25 +3153,16 @@ mod tests {
         );
     }
 
-    /// The reap-tombstone table has no capacity bound: an incomplete
-    /// tombstone is never evicted merely to make room for another. Reaping
-    /// many more streams than the old fixed 32-entry cap allowed must not
-    /// remove any earlier, still-incomplete tombstone -- each is cleared
-    /// only by its own completion or a retry.
-    ///
-    /// Drives `tombstone_reaped_stream` directly (the exact function
-    /// `cleanup_stale_with` calls for every id it reaps) rather than forcing
-    /// real streams through real idle timeouts, so this is exercised
-    /// deterministically.
     #[test]
     fn rejected_stream_table_never_evicts_incomplete_tombstones_no_matter_how_many_are_reaped() {
         let mut state = StreamingState::new();
         const REAPED_COUNT: u64 = 96; // several multiples of the old 32-entry cap
+        let stride = MIN_V5_MULTI_CHUNK_STRIDE;
 
         for stream_id in 0..REAPED_COUNT {
-            // total_size=16, stride=8: chunk 0 already committed, chunk 1
+            // chunk 0 already committed (`next_chunk_index = 1`), chunk 1
             // still outstanding -- genuinely incomplete, so it must survive.
-            state.tombstone_reaped_stream(stream_id, 16, Some(8), Some(2), vec![0b1]);
+            state.tombstone_reaped_stream(stream_id, (stride * 2) as u64, Some(stride), Some(2), 1);
         }
 
         assert_eq!(
@@ -3278,13 +3171,9 @@ mod tests {
             "no incomplete tombstone may be evicted merely because more streams were reaped afterward"
         );
 
-        // The *first* reaped id -- the one an eviction-by-age/order policy
-        // would sacrifice first -- must still be tombstoned: its own
-        // trailing chunk (index 1) must be a clean discard, not a fatal
-        // unknown-stream error.
         assert!(
             state
-                .reserve_v5_chunk_or_discard(0, 1, 8)
+                .reserve_v5_chunk_or_discard(0, 1, stride)
                 .expect("the first reaped id's trailing chunk must still be discarded cleanly")
                 .is_none(),
             "the first reaped id must not have been evicted by the reaps that followed it"
@@ -3293,20 +3182,11 @@ mod tests {
         assert_eq!(state.rejected_stream_count(), REAPED_COUNT as usize - 1);
     }
 
-    /// Review finding (`protocol.rs:963`): evicting the oldest tombstone at
-    /// a fixed capacity is not a correct answer to "which tombstone can be
-    /// sacrificed" -- streaming frames interleave, so nothing bounds how
-    /// many *other* streams can be rejected while one specific rejected
-    /// generation still has trailing chunks in flight. Reproduces exactly:
-    /// 16 active streams, then a multi-frame rejection, then 33 further
-    /// distinct multi-frame rejections with no reaps or retries in between
-    /// (more than the old 32-entry cap) -- the first rejection's own
-    /// trailing chunk must still be a clean discard, not the fatal
-    /// "unknown stream_id" a since-evicted tombstone would produce.
     #[test]
     fn reject_stream_never_fails_and_never_evicts_an_earlier_incomplete_tombstone() {
         let mut state = StreamingState::new();
         let pool = Arc::new(crate::AlignedBytesPool::default());
+        let stride = MIN_V5_MULTI_CHUNK_STRIDE;
 
         // Fill max_concurrent_streams (16) with real, tiny active streams so
         // every further begin_v5_stream_or_discard call hits the
@@ -3326,38 +3206,31 @@ mod tests {
                 .expect("must be admitted, not discarded");
         }
 
-        // The 17th stream is a multi-frame rejection (total_size=16,
-        // first_chunk_len=8 leaves one more chunk outstanding) -- the first
-        // rejection, and the one an LRU-by-touch policy would evict first.
         let first_rejected = crate::StreamHeader {
             stream_id: 17,
-            total_size: 16,
-            chunk_size: 8,
+            total_size: (stride * 2) as u64,
+            chunk_size: stride as u32,
             chunk_index: 0,
             type_hash: 0,
             actor_id: 0,
         };
         assert!(
             state
-                .begin_v5_stream_or_discard(first_rejected, 1, pool.clone(), false, 8)
+                .begin_v5_stream_or_discard(first_rejected, 1, pool.clone(), false, stride)
                 .expect("resource pressure is a stream-local rejection")
                 .is_none()
         );
 
-        // 33 further, distinct, multi-frame rejections follow -- more than
-        // the old 32-entry cap -- with no reaps or retries in between.
-        // Under the old LRU-at-capacity policy this is exactly what evicted
-        // the first tombstone.
         for stream_id in 1000..1033u64 {
             let header = crate::StreamHeader {
                 stream_id,
-                total_size: 16,
-                chunk_size: 8,
+                total_size: (stride * 2) as u64,
+                chunk_size: stride as u32,
                 chunk_index: 0,
                 type_hash: 0,
                 actor_id: 0,
             };
-            let result = state.begin_v5_stream_or_discard(header, 1, pool.clone(), false, 8);
+            let result = state.begin_v5_stream_or_discard(header, 1, pool.clone(), false, stride);
             assert!(
                 result.is_ok(),
                 "resource-pressure rejection #{stream_id} must be a clean discard, not a fatal error: {result:?}"
@@ -3368,10 +3241,7 @@ mod tests {
             );
         }
 
-        // The first rejected stream's own trailing chunk (index 1) must
-        // still be a clean discard -- its tombstone must not have been
-        // evicted by the 33 unrelated rejections that followed it.
-        let trailing = state.reserve_v5_chunk_or_discard(17, 1, 8);
+        let trailing = state.reserve_v5_chunk_or_discard(17, 1, stride);
         assert!(
             trailing.is_ok(),
             "the first rejected stream's trailing chunk must not be a fatal unknown-stream error: {trailing:?}"
@@ -3382,17 +3252,11 @@ mod tests {
         );
     }
 
-    /// Correction to the completion-tracking redesign: removing capacity
-    /// *eviction* (the LRU bug) does not mean the table should have no
-    /// budget at all. `REJECTED_STREAMS_BITMAP_WORD_BUDGET` bounds its
-    /// aggregate size; exhausting it must be a hard, connection-fatal error
-    /// for the specific rejection that crosses it -- never a silent
-    /// eviction of a different, still-needed tombstone, and never silent
-    /// admission of a stream this connection has no room to track.
     #[test]
     fn tombstone_budget_exhaustion_closes_the_connection_without_evicting_an_existing_tombstone() {
         let mut state = StreamingState::new();
         let pool = Arc::new(crate::AlignedBytesPool::default());
+        let stride = MIN_V5_MULTI_CHUNK_STRIDE;
 
         for stream_id in 0..16u64 {
             let header = crate::StreamHeader {
@@ -3409,31 +3273,26 @@ mod tests {
                 .expect("must be admitted, not discarded");
         }
 
-        // A modest, legitimate multi-frame rejection -- this tombstone must
+        // First modest legitimate multi-frame rejection -- this tombstone must
         // survive everything that follows.
         let first_rejected = crate::StreamHeader {
             stream_id: 17,
-            total_size: 16,
-            chunk_size: 8,
+            total_size: (stride * 2) as u64,
+            chunk_size: stride as u32,
             chunk_index: 0,
             type_hash: 0,
             actor_id: 0,
         };
         assert!(
             state
-                .begin_v5_stream_or_discard(first_rejected, 1, pool.clone(), false, 8)
+                .begin_v5_stream_or_discard(first_rejected, 1, pool.clone(), false, stride)
                 .expect("resource pressure is a stream-local rejection")
                 .is_none()
         );
 
-        // A single further rejection at MAX_STREAM_SIZE with an 8-byte
-        // stride -- an ordinary, legitimately-sized large multi-frame
-        // request, not a malformed declaration -- needs a completion
-        // bitmap exactly as large as the entire aggregate budget on its
-        // own (64 MiB / 8-byte stride / 64 chunks-per-word ==
-        // REJECTED_STREAMS_BITMAP_WORD_BUDGET words), so it alone, on top
-        // of the first rejection's 1-word tombstone, crosses it.
-        let budget_buster = crate::StreamHeader {
+        // Sub-stride multi-chunk declaration (8B stride on 64 MiB) is now
+        // rejected immediately as fatal InvalidData without touching tombstones.
+        let sub_stride = crate::StreamHeader {
             stream_id: 18,
             total_size: crate::MAX_STREAM_SIZE as u64,
             chunk_size: 8,
@@ -3441,20 +3300,17 @@ mod tests {
             type_hash: 0,
             actor_id: 0,
         };
-        let result = state.begin_v5_stream_or_discard(budget_buster, 1, pool, false, 8);
+        let result = state.begin_v5_stream_or_discard(sub_stride, 1, pool, false, 8);
         assert!(
             result.is_err(),
-            "exhausting the aggregate tombstone budget must be a hard, connection-fatal error, \
-             not a silent discard with no tombstone to catch its trailing chunks: {result:?}"
+            "sub-stride multi-chunk declaration must be rejected as fatal InvalidData: {result:?}"
         );
 
-        // The *first* rejection's tombstone must still be intact -- budget
-        // exhaustion must never silently evict an existing, unrelated
-        // tombstone to make room for the one that was refused.
-        let trailing = state.reserve_v5_chunk_or_discard(17, 1, 8);
+        // The *first* rejection's tombstone must still be intact.
+        let trailing = state.reserve_v5_chunk_or_discard(17, 1, stride);
         assert!(
             matches!(trailing, Ok(None)),
-            "budget exhaustion must never evict an existing tombstone: {trailing:?}"
+            "rejection must never evict an existing tombstone: {trailing:?}"
         );
     }
 
@@ -3523,17 +3379,11 @@ mod tests {
         );
     }
 
-    /// Review finding: a byte-word budget alone cannot bound an entry that
-    /// costs zero (or, as here, very few) words -- `REJECTED_STREAMS_ENTRY_BUDGET`
-    /// exists as an independent, orthogonal ceiling on the table's entry
-    /// count. Uses genuine, cheap (1-word) multi-frame V5 rejections --
-    /// `REJECTED_STREAMS_ENTRY_BUDGET + 1` of them sums to a fraction of
-    /// `REJECTED_STREAMS_BITMAP_WORD_BUDGET`, so only the entry-count check
-    /// can be the one that eventually refuses.
     #[test]
     fn entry_budget_bounds_the_table_independent_of_bitmap_words() {
         let mut state = StreamingState::new();
         let pool = Arc::new(crate::AlignedBytesPool::default());
+        let stride = MIN_V5_MULTI_CHUNK_STRIDE;
 
         // Fill max_concurrent_streams (16) so every further start hits the
         // resource-pressure path.
@@ -3556,16 +3406,13 @@ mod tests {
         for i in 0..=REJECTED_STREAMS_ENTRY_BUDGET {
             let header = crate::StreamHeader {
                 stream_id: 1000 + i as u64,
-                total_size: 128,
-                chunk_size: 8,
+                total_size: (stride * 2) as u64,
+                chunk_size: stride as u32,
                 chunk_index: 0,
                 type_hash: 0,
                 actor_id: 0,
             };
-            // total_size=128, first_chunk_len=8 -> 16 expected chunks -> a
-            // single (1-word) bitmap: deliberately far under the byte
-            // budget even summed across every iteration.
-            let result = state.begin_v5_stream_or_discard(header, 1, pool.clone(), false, 8);
+            let result = state.begin_v5_stream_or_discard(header, 1, pool.clone(), false, stride);
             if result.is_err() {
                 refused_at = Some(i);
                 break;
@@ -3575,57 +3422,38 @@ mod tests {
         assert_eq!(
             refused_at,
             Some(REJECTED_STREAMS_ENTRY_BUDGET),
-            "the entry-count budget must refuse the (REJECTED_STREAMS_ENTRY_BUDGET + 1)-th \
-             cheap tombstone even though its aggregate bitmap-word cost \
-             ({}) is nowhere near REJECTED_STREAMS_BITMAP_WORD_BUDGET ({})",
-            REJECTED_STREAMS_ENTRY_BUDGET,
-            REJECTED_STREAMS_BITMAP_WORD_BUDGET
+            "the entry-count budget must refuse the (REJECTED_STREAMS_ENTRY_BUDGET + 1)-th tombstone"
         );
     }
 
-    /// Review finding: `reject_stream` used to build the whole
-    /// `RejectedStreamTombstone` -- allocating its completion bitmap --
-    /// before `try_insert_tombstone` ever checked
-    /// `REJECTED_STREAMS_BITMAP_WORD_BUDGET`. A valid `MAX_STREAM_SIZE`
-    /// declaration paired with a one-byte first chunk needs
-    /// `MAX_STREAM_SIZE / 64` == 1,048,576 words (8 MiB) -- eight times the
-    /// entire 131,072-word (1 MiB) budget -- so the old code paid for that
-    /// allocation on *every* such rejection, budget or no budget. A peer
-    /// repeating this against many connections spikes memory well before
-    /// the budget check does anything.
-    ///
-    /// Asserts the allocation itself never happens, not merely that the
-    /// tombstone was not inserted afterward -- see
-    /// `LAST_ESTABLISHED_BITMAP_WORDS`. A fresh `StreamingState` is enough:
-    /// this single request already exceeds the *entire* budget on its own,
-    /// with nothing else competing for it.
+    /// REMOTE-P0-1: `RejectedStreamTombstone` uses sequential `u32` counters
+    /// (zero heap bitmap allocation), and 1-byte stride multi-chunk V5 starts
+    /// are rejected as fatal `InvalidData` without creating any tombstone.
     #[test]
-    fn reject_stream_checks_the_bitmap_budget_before_allocating_it() {
-        LAST_ESTABLISHED_BITMAP_WORDS.with(|cell| cell.set(None));
-
-        let mut state = StreamingState::new();
-        // Not admitted via begin_v5_stream_or_discard (which would need a
-        // full active-stream setup to reach ResourceBusy first): calling
-        // the private rejection path directly isolates exactly the
-        // allocate-before-budget-check ordering this finding is about.
-        let admitted = state.reject_stream(1, crate::MAX_STREAM_SIZE as u64, 1);
-
+    fn reject_stream_has_zero_bitmap_allocation_and_rejects_one_byte_stride() {
         assert!(
-            !admitted,
-            "a bitmap this large (1,048,576 words) must exceed the 131,072-word budget"
+            std::mem::size_of::<RejectedStreamTombstone>() <= 48,
+            "tombstone must be fixed-size without a Vec bitmap"
         );
-        assert_eq!(
-            LAST_ESTABLISHED_BITMAP_WORDS.with(|cell| cell.get()),
-            None,
-            "the budget check must run and refuse this rejection *before* \
-             establish_stride ever allocates the ~8 MiB bitmap it would need -- \
-             not merely discard the tombstone after paying for the allocation"
+        let mut state = StreamingState::new();
+        let pool = Arc::new(crate::AlignedBytesPool::default());
+        let malicious = crate::StreamHeader {
+            stream_id: 1,
+            total_size: crate::MAX_STREAM_SIZE as u64,
+            chunk_size: 1,
+            chunk_index: 0,
+            type_hash: 0,
+            actor_id: 0,
+        };
+        let err = state
+            .begin_v5_stream_or_discard(malicious, 1, pool, false, 1)
+            .expect_err("1-byte stride multi-chunk V5 start must fail with InvalidData");
+        assert!(
+            matches!(err, GossipError::Network(ref io) if io.kind() == std::io::ErrorKind::InvalidData),
+            "expected InvalidData, got {err:?}"
         );
-        assert_eq!(
-            state.rejected_stream_count(),
-            0,
-            "a budget-refused rejection must not be inserted"
-        );
+        assert_eq!(state.active_stream_count(), 0);
+        assert_eq!(state.rejected_stream_count(), 0);
     }
 
     /// Review finding: `begin_v5_stream_or_discard` reclassified
@@ -3960,16 +3788,17 @@ mod tests {
 
         let mut state = StreamingState::new();
         let pool = Arc::new(crate::AlignedBytesPool::default());
+        let stride = MIN_V5_MULTI_CHUNK_STRIDE;
         let header = crate::StreamHeader {
             stream_id: 201,
-            total_size: 16,
-            chunk_size: 8,
+            total_size: (stride * 2) as u64,
+            chunk_size: stride as u32,
             chunk_index: 0,
             type_hash: 0,
             actor_id: 0,
         };
         let _ = state
-            .begin_v5_stream(header, 1, pool, false, 8)
+            .begin_v5_stream(header, 1, pool, false, stride)
             .expect("start stream and reserve its first chunk");
 
         // Idle out with nothing further arriving for this stream, then reap.
@@ -3982,7 +3811,7 @@ mod tests {
         );
 
         // The sender, unaware the stream was reaped, sends its next chunk.
-        let result = state.reserve_v5_chunk_or_discard(201, 1, 8);
+        let result = state.reserve_v5_chunk_or_discard(201, 1, stride);
         assert!(
             result.is_ok(),
             "a late chunk for a reaped stream must not be a fatal protocol error: {result:?}"
@@ -4127,12 +3956,14 @@ mod tests {
     fn v5_direct_read_keeps_alternating_streams_byte_exact() {
         let mut state = StreamingState::new();
         let pool = Arc::new(crate::AlignedBytesPool::new(2));
+        let stride = MIN_V5_MULTI_CHUNK_STRIDE;
+        let total = stride + 2;
         let reserve_start = |state: &mut StreamingState, id, pool: Arc<crate::AlignedBytesPool>| {
             state.begin_v5_stream(
                 crate::StreamHeader {
                     stream_id: id,
-                    total_size: 4,
-                    chunk_size: 2,
+                    total_size: total as u64,
+                    chunk_size: stride as u32,
                     chunk_index: 0,
                     type_hash: id as u32,
                     actor_id: id,
@@ -4140,13 +3971,13 @@ mod tests {
                 id as u32,
                 pool,
                 false,
-                2,
+                stride,
             )
         };
         let a0 = reserve_start(&mut state, 100, pool.clone()).unwrap();
-        state.v5_chunk_target(a0, 0).unwrap().copy_from_slice(b"ab");
+        state.v5_chunk_target(a0, 0).unwrap().fill(b'a');
         let b0 = reserve_start(&mut state, 200, pool).unwrap();
-        state.v5_chunk_target(b0, 0).unwrap().copy_from_slice(b"12");
+        state.v5_chunk_target(b0, 0).unwrap().fill(b'1');
         assert!(state.commit_v5_chunk(b0).unwrap().is_none());
         assert!(state.commit_v5_chunk(a0).unwrap().is_none());
 
@@ -4156,8 +3987,12 @@ mod tests {
         state.v5_chunk_target(b1, 0).unwrap().copy_from_slice(b"34");
         let b = state.commit_v5_chunk(b1).unwrap().unwrap();
         let a = state.commit_v5_chunk(a1).unwrap().unwrap();
-        assert_eq!(a.payload.as_ref(), b"abcd");
-        assert_eq!(b.payload.as_ref(), b"1234");
+        assert_eq!(a.payload.len(), total);
+        assert!(a.payload.as_ref()[..stride].iter().all(|&x| x == b'a'));
+        assert_eq!(&a.payload.as_ref()[stride..], b"cd");
+        assert_eq!(b.payload.len(), total);
+        assert!(b.payload.as_ref()[..stride].iter().all(|&x| x == b'1'));
+        assert_eq!(&b.payload.as_ref()[stride..], b"34");
     }
 
     /// REMOTE-5 / A2: `process_read_result_with_instance` can run on `io_task`
@@ -4638,5 +4473,97 @@ mod tests {
                 assert_eq!(completed.payload.as_ref(), expected.as_slice());
             }
         }
+    }
+
+    /// REMOTE-P0-1: 1-byte stride multi-chunk V5 StartData and out-of-order
+    /// high `chunk_index` must both be rejected immediately with `InvalidData`
+    /// (zero multi-MiB bitmap or buffer jump), single-chunk 1-byte streams
+    /// remain allowed, and the global active stream byte budget releases via
+    /// RAII on completion/abort/drop.
+    #[test]
+    fn qa_r1_v5_one_byte_stride_out_of_order_and_global_budget_raii() {
+        let mut state = StreamingState::new();
+        let pool = Arc::new(crate::AlignedBytesPool::new(2));
+
+        // 1) 1-byte stride with 64 MiB declared size -> rejected before allocation.
+        let tiny_stride = crate::StreamHeader {
+            stream_id: 1,
+            total_size: crate::MAX_STREAM_SIZE as u64,
+            chunk_size: 1,
+            chunk_index: 0,
+            type_hash: 1,
+            actor_id: 1,
+        };
+        let err = state
+            .begin_v5_stream(tiny_stride, 1, pool.clone(), false, 1)
+            .expect_err("1-byte stride multi-chunk V5 stream must fail closed");
+        assert!(
+            matches!(err, GossipError::Network(ref io) if io.kind() == std::io::ErrorKind::InvalidData)
+        );
+        assert_eq!(state.active_stream_count(), 0);
+
+        // 2) Valid 16 KiB stride followed by out-of-order final chunk_index ->
+        // rejected with InvalidData without growing buffer past 64 KiB.
+        let stride = MIN_V5_MULTI_CHUNK_STRIDE;
+        let start_ok = crate::StreamHeader {
+            stream_id: 2,
+            total_size: crate::MAX_STREAM_SIZE as u64,
+            chunk_size: stride as u32,
+            chunk_index: 0,
+            type_hash: 1,
+            actor_id: 1,
+        };
+        let res0 = state
+            .begin_v5_stream(start_ok, 2, pool.clone(), false, stride)
+            .expect("16 KiB stride must be accepted");
+        state.v5_chunk_target(res0, 0).unwrap().fill(0xAA);
+        assert!(state.commit_v5_chunk(res0).unwrap().is_none());
+
+        let high_idx = (crate::MAX_STREAM_SIZE / stride) as u32 - 1;
+        let ooo_err = state
+            .reserve_v5_chunk(2, high_idx, stride)
+            .expect_err("out-of-order high chunk_index must be rejected");
+        assert!(
+            matches!(ooo_err, GossipError::Network(ref io) if io.kind() == std::io::ErrorKind::InvalidData)
+        );
+        let allocated_len = state.active_streams.get(&2).unwrap().buffer.as_ref().len();
+        assert!(
+            allocated_len <= INCREMENTAL_STREAM_INITIAL_CAP,
+            "buffer must not grow past 64 KiB on rejected out-of-order chunk (len={allocated_len})"
+        );
+        assert!(state.abort_stream(2));
+
+        // 3) Single-chunk stream (first_chunk_len == total_size == 1) stays allowed.
+        let single = crate::StreamHeader {
+            stream_id: 3,
+            total_size: 1,
+            chunk_size: 1,
+            chunk_index: 0,
+            type_hash: 1,
+            actor_id: 1,
+        };
+        let single_res = state
+            .begin_v5_stream(single, 3, pool, false, 1)
+            .expect("single-chunk 1-byte stream must remain allowed");
+        state.v5_chunk_target(single_res, 0).unwrap()[0] = 0x42;
+        let done = state
+            .commit_v5_chunk(single_res)
+            .unwrap()
+            .expect("single-chunk stream completes on chunk 0");
+        assert_eq!(done.payload.as_ref(), &[0x42]);
+        assert!(state.next_reap_delay().is_none());
+
+        // 4) Global budget guard RAII accounting.
+        let cap = global_active_stream_bytes().saturating_add(4096);
+        let g1 = GlobalStreamBytesGuard::try_acquire_with_cap(4096, cap)
+            .expect("reservation within cap succeeds");
+        assert!(
+            GlobalStreamBytesGuard::try_acquire_with_cap(1, cap).is_none(),
+            "reservation exceeding cap must fail"
+        );
+        drop(g1);
+        let g2 = GlobalStreamBytesGuard::try_acquire_with_cap(4096, cap)
+            .expect("RAII drop must release global active stream bytes");
+        drop(g2);
     }
 }

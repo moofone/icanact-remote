@@ -79,6 +79,27 @@ impl RemoteConnection {
             .try_tell_actor_frame(actor_id, type_hash, payload)
     }
 
+    pub async fn tell_control_actor_frame(
+        &self,
+        actor_id: u64,
+        type_hash: u32,
+        payload: bytes::Bytes,
+    ) -> crate::Result<()> {
+        self.inner
+            .tell_control_actor_frame(actor_id, type_hash, payload)
+            .await
+    }
+
+    pub fn try_tell_control_actor_frame(
+        &self,
+        actor_id: u64,
+        type_hash: u32,
+        payload: bytes::Bytes,
+    ) -> crate::Result<()> {
+        self.inner
+            .try_tell_control_actor_frame(actor_id, type_hash, payload)
+    }
+
     pub async fn pubsub_frame(&self, payload: bytes::Bytes) -> crate::Result<()> {
         self.inner.send_pubsub_payload(payload).await
     }
