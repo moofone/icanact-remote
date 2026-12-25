@@ -135,7 +135,8 @@ fn verify_inbound_add_claim(
     if stamp.is_removed {
         return false;
     }
-    if stamp.owner_node_id != location.node_id || location.peer_id.to_node_id() != location.node_id
+    if stamp.owner_node_id != location.node_id
+        || location.peer_id.as_bytes() != location.node_id.as_bytes()
     {
         return false;
     }
@@ -295,7 +296,7 @@ fn actor_location_belongs_to_peer(
     peer_info: Option<&PeerInfo>,
 ) -> bool {
     if let Some(node_id) = peer_info.and_then(|info| info.node_id.as_ref()) {
-        return location.node_id == *node_id || location.peer_id.to_node_id() == *node_id;
+        return location.node_id == *node_id || location.peer_id.as_bytes() == node_id.as_bytes();
     }
 
     location
@@ -1189,7 +1190,9 @@ impl GossipExtensionsV1 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[rkyv(derive(Debug))]
 pub struct PeerClockSnapshot {
     pub peer_addr: SocketAddr,
     pub sample_id: u64,
@@ -1996,7 +1999,7 @@ impl PeerInfo {
             peer_address,
             inbound_observed: false,
             outbound_dial_success: false,
-            node_id: gossip.node_id,
+            node_id: gossip.node_id.filter(|id| id.to_verifying_key().is_ok()),
             dns_name: gossip.dns_name.clone(), // DNS names are now gossiped for fault tolerance
             failures: gossip.failures,
             last_attempt: gossip.last_attempt,
@@ -2526,6 +2529,54 @@ impl GossipState {
         self.pending_outbound_gossip.remove(addr);
         self.peer_last_boot_id.remove(addr);
         self.peer_outbound_sync_generation.remove(addr);
+    }
+
+    /// Push a change onto `pending_changes` while capping queue growth at
+    /// `MAX_PENDING_CHANGES` by evicting the oldest entries first.
+    pub(crate) fn push_pending_change_bounded(&mut self, change: RegistryChange) {
+        const MAX_PENDING_CHANGES: usize = 1000;
+        if self.pending_changes.len() >= MAX_PENDING_CHANGES {
+            let overflow = self.pending_changes.len() + 1 - MAX_PENDING_CHANGES;
+            self.pending_changes.drain(..overflow);
+        }
+        self.pending_changes.push(change);
+    }
+
+    /// Re-queue immediate gossip changes onto `pending_changes` without
+    /// duplicating an already-queued `ActorAdded` for the same actor name.
+    pub(crate) fn requeue_urgent_as_pending(&mut self, changes: &[RegistryChange]) {
+        for change in changes {
+            let regular = GossipRegistry::<()>::as_regular_gossip_change(change);
+            if let RegistryChange::ActorAdded {
+                name: new_name,
+                location: new_loc,
+                ..
+            } = &regular
+            {
+                let mut updated = false;
+                for existing in &mut self.pending_changes {
+                    if let RegistryChange::ActorAdded {
+                        name: queued_name,
+                        location: queued_loc,
+                        ..
+                    } = existing
+                        && queued_name == new_name
+                    {
+                        if new_loc.claim_stamp.ordering_key()
+                            >= queued_loc.claim_stamp.ordering_key()
+                        {
+                            *queued_loc = new_loc.clone();
+                        }
+                        updated = true;
+                        break;
+                    }
+                }
+                if updated {
+                    continue;
+                }
+            }
+            self.push_pending_change_bounded(regular);
+        }
     }
 
     pub(crate) fn migrate_peer_entry(&mut self, old_addr: SocketAddr, new_addr: SocketAddr) {
@@ -3965,6 +4016,9 @@ pub struct GossipRegistry<T = ()> {
     /// Hello (REMOTE-3: identity-keyed). Never dialed, supervised, or gossiped
     /// as a dial target.
     pub(crate) client_only_peers: Arc<crate::client_only::ClientOnlyPeers>,
+    /// Atomic reservation count for in-flight unallowlisted inbound admissions
+    /// so concurrent bursts cannot bypass `max_pooled_connections` across `.await`.
+    pub(crate) reserved_unallowlisted_inbound: Arc<AtomicUsize>,
     /// Instance-scoped ownership for the registry half of a socket-failure
     /// lifecycle. Pool retirement and registry cleanup are separate operations:
     /// an ask-cancellation/recovery path may retire the pool entry before the
@@ -4066,6 +4120,7 @@ impl<T> Clone for GossipRegistry<T> {
             callbacks: self.callbacks.clone(),
             peer_liveness_status: self.peer_liveness_status.clone(),
             client_only_peers: self.client_only_peers.clone(),
+            reserved_unallowlisted_inbound: self.reserved_unallowlisted_inbound.clone(),
             completed_failure_instances: self.completed_failure_instances.clone(),
             discovery_task: self.discovery_task.clone(),
             peer_gossip_notify: self.peer_gossip_notify.clone(),
@@ -4455,6 +4510,7 @@ impl<T: 'static> GossipRegistry<T> {
             callbacks: Arc::new(CallbackQueue::new()),
             peer_liveness_status: Arc::new(SccHashMap::default()),
             client_only_peers: Arc::new(crate::client_only::ClientOnlyPeers::default()),
+            reserved_unallowlisted_inbound: Arc::new(AtomicUsize::new(0)),
             completed_failure_instances: Arc::new(CompletedFailureInstances::default()),
             discovery_task: Arc::new(DiscoveryTaskTracker::default()),
             peer_gossip_notify: Arc::new(Notify::new()),
@@ -4501,7 +4557,7 @@ impl<T: 'static> GossipRegistry<T> {
             let same_owner = peer
                 .as_ref()
                 .and_then(|peer| peer.node_id)
-                .is_some_and(|node_id| node_id == candidate.to_node_id());
+                .is_some_and(|node_id| node_id.as_bytes() == candidate.as_bytes());
             let peer_to_actors = if same_owner {
                 None
             } else {
@@ -4612,8 +4668,9 @@ impl<T: 'static> GossipRegistry<T> {
             .collect();
 
         let mut peer_ids = vec![candidate.clone()];
-        if let Some(node_id) = peer.as_ref().and_then(|peer| peer.node_id) {
-            let prior_peer_id = node_id.to_peer_id();
+        if let Some(node_id) = peer.as_ref().and_then(|peer| peer.node_id)
+            && let Some(prior_peer_id) = node_id.try_to_peer_id()
+        {
             if !peer_ids.contains(&prior_peer_id) {
                 peer_ids.push(prior_peer_id);
             }
@@ -4662,20 +4719,65 @@ impl<T: 'static> GossipRegistry<T> {
     /// Restore every projection captured before a rejected inbound claim.
     /// Returns whether the address still projected the speculative candidate;
     /// a newer projection is left untouched rather than clobbered.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn restore_inbound_claim_projection(
         &self,
         addr: SocketAddr,
         candidate: &PeerId,
         snapshot: &InboundClaimProjectionSnapshot,
     ) -> bool {
+        self.restore_inbound_claim_projection_for_instance(addr, candidate, snapshot, None)
+            .await
+    }
+
+    /// Instance-fenced rollback of a rejected inbound claim projection.
+    /// Never overwrites or removes `connections_by_peer`, `connections_by_addr`,
+    /// `peer_id_to_addr`, `addr_to_peer_id`, `peer_capabilities*`, or clock
+    /// state belonging to a live session whose `connection_instance_id` is not
+    /// `rejected_instance_id` (e.g. a concurrent winning outbound connection).
+    pub(crate) async fn restore_inbound_claim_projection_for_instance(
+        &self,
+        addr: SocketAddr,
+        candidate: &PeerId,
+        snapshot: &InboundClaimProjectionSnapshot,
+        rejected_instance_id: Option<u64>,
+    ) -> bool {
+        let is_rejected_conn = |conn: &Arc<crate::connection_pool::LockFreeConnection>| -> bool {
+            rejected_instance_id.is_some_and(|rejected_id| {
+                conn.stream_handle
+                    .as_ref()
+                    .is_some_and(|handle| handle.instance_id() == rejected_id)
+            })
+        };
+        let peer_has_other_live_conn = |peer_id: &PeerId| -> bool {
+            self.connection_pool
+                .peer_current_connection_snapshot(peer_id)
+                .is_some_and(|conn| !is_rejected_conn(&conn))
+        };
+        let addr_has_other_live_conn = |target_addr: &SocketAddr| -> bool {
+            self.connection_pool
+                .connections_by_addr
+                .read_sync(target_addr, |_, conn| !is_rejected_conn(conn))
+                .unwrap_or(false)
+        };
+
         let still_candidate = {
             let mut state = self.gossip_state.lock().await;
-            let still_candidate = state
-                .peers
-                .get(&addr)
-                .and_then(|peer| peer.node_id)
-                .is_some_and(|node_id| node_id == candidate.to_node_id());
+            let Some(current_peer) = state.peers.get(&addr) else {
+                return false;
+            };
+            let still_candidate = current_peer
+                .node_id
+                .is_some_and(|node_id| node_id.as_bytes() == candidate.as_bytes());
             if !still_candidate {
+                return false;
+            }
+            let session_belongs_to_other_live_conn = current_peer
+                .current_session_connection
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|conn| !is_rejected_conn(&conn));
+            if session_belongs_to_other_live_conn || peer_has_other_live_conn(candidate) {
                 return false;
             }
 
@@ -4775,7 +4877,25 @@ impl<T: 'static> GossipRegistry<T> {
             true
         };
 
+        let addr_is_fenced = |address: &SocketAddr| -> bool {
+            if addr_has_other_live_conn(address) {
+                return true;
+            }
+            if let Some(mapped_node) = self
+                .peer_capability_addr_to_node
+                .read_sync(address, |_, node_id| *node_id)
+                && let Some(mapped_peer) = mapped_node.try_to_peer_id()
+                && peer_has_other_live_conn(&mapped_peer)
+            {
+                return true;
+            }
+            false
+        };
+
         for (address, caps) in &snapshot.peer_capabilities {
+            if addr_is_fenced(address) {
+                continue;
+            }
             match caps {
                 Some(caps) => {
                     let _ = self.peer_capabilities.upsert_sync(*address, *caps);
@@ -4786,6 +4906,9 @@ impl<T: 'static> GossipRegistry<T> {
             }
         }
         for (address, node_id) in &snapshot.capability_addr_to_node {
+            if addr_is_fenced(address) {
+                continue;
+            }
             match node_id {
                 Some(node_id) => {
                     let _ = self
@@ -4798,6 +4921,12 @@ impl<T: 'static> GossipRegistry<T> {
             }
         }
         for (node_id, caps) in &snapshot.capabilities_by_node {
+            if node_id
+                .try_to_peer_id()
+                .is_some_and(|peer_id| peer_has_other_live_conn(&peer_id))
+            {
+                continue;
+            }
             match caps {
                 Some(caps) => {
                     let _ = self.peer_capabilities_by_node.upsert_sync(*node_id, *caps);
@@ -4808,6 +4937,9 @@ impl<T: 'static> GossipRegistry<T> {
             }
         }
         for (address, probe) in &snapshot.clock_probe_state {
+            if addr_is_fenced(address) {
+                continue;
+            }
             match probe {
                 Some(probe) => {
                     let _ = self.clock_probe_state.upsert_sync(*address, *probe);
@@ -4818,6 +4950,9 @@ impl<T: 'static> GossipRegistry<T> {
             }
         }
         for (address, echo) in &snapshot.pending_clock_echoes {
+            if addr_is_fenced(address) {
+                continue;
+            }
             match echo {
                 Some(echo) => {
                     let _ = self.pending_clock_echoes.upsert_sync(*address, *echo);
@@ -4828,6 +4963,9 @@ impl<T: 'static> GossipRegistry<T> {
             }
         }
         for (address, clock_snapshot) in &snapshot.peer_clock_snapshots {
+            if addr_is_fenced(address) {
+                continue;
+            }
             match clock_snapshot {
                 Some(clock_snapshot) => {
                     let _ = self
@@ -4841,61 +4979,74 @@ impl<T: 'static> GossipRegistry<T> {
         }
 
         // Clear speculative candidate aliases first, then restore each prior
-        // peer/address projection using compare-by-identity removal where a
-        // prior value did not exist.
+        // peer/address projection using instance-fenced checks so a winning
+        // concurrent session (e.g. outbound simultaneous-open) is never clobbered.
         for projection in &snapshot.pool {
-            self.connection_pool
-                .clear_displaced_peer_addr(&projection.peer_id, projection.addr);
-            match &projection.peer_route {
-                Some(route) => self
-                    .connection_pool
-                    .set_discovered_peer_addr(&projection.peer_id, *route),
-                None => {
+            let peer_is_other = peer_has_other_live_conn(&projection.peer_id);
+            let addr_is_other = addr_has_other_live_conn(&projection.addr);
+            if !peer_is_other {
+                self.connection_pool
+                    .clear_displaced_peer_addr(&projection.peer_id, projection.addr);
+                match &projection.peer_route {
+                    Some(route) => self
+                        .connection_pool
+                        .set_discovered_peer_addr(&projection.peer_id, *route),
+                    None => {
+                        let _ = self
+                            .connection_pool
+                            .peer_id_to_addr
+                            .remove_if_sync(&projection.peer_id, |current| {
+                                *current == projection.addr
+                            });
+                    }
+                }
+                if let Some(connection) = &projection.peer_connection {
                     let _ = self
                         .connection_pool
-                        .peer_id_to_addr
-                        .remove_if_sync(&projection.peer_id, |current| *current == projection.addr);
+                        .connections_by_peer
+                        .upsert_sync(projection.peer_id.clone(), connection.clone());
                 }
             }
-            if let Some(connection) = &projection.peer_connection {
-                let _ = self
-                    .connection_pool
-                    .connections_by_peer
-                    .upsert_sync(projection.peer_id.clone(), connection.clone());
+            let addr_route_belongs_to_other_live_peer = self
+                .connection_pool
+                .addr_to_peer_id
+                .read_sync(&projection.addr, |_, owner| peer_has_other_live_conn(owner))
+                .unwrap_or(false);
+            if !addr_is_other && !addr_route_belongs_to_other_live_peer {
+                match &projection.addr_route {
+                    Some(owner) => {
+                        let _ = self
+                            .connection_pool
+                            .addr_to_peer_id
+                            .upsert_sync(projection.addr, owner.clone());
+                    }
+                    None => {
+                        let _ = self
+                            .connection_pool
+                            .addr_to_peer_id
+                            .remove_if_sync(&projection.addr, |owner| owner == &projection.peer_id);
+                    }
+                }
             }
-            match &projection.addr_route {
-                Some(owner) => {
-                    let _ = self
-                        .connection_pool
-                        .addr_to_peer_id
-                        .upsert_sync(projection.addr, owner.clone());
-                }
-                None => {
-                    let _ = self
-                        .connection_pool
-                        .addr_to_peer_id
-                        .remove_if_sync(&projection.addr, |owner| owner == &projection.peer_id);
-                }
-            }
-            match &projection.addr_connection {
-                Some(connection) => {
-                    // Restore the address projection through the same
-                    // publication gate as ordinary pool indexing. A
-                    // detached address-only failure callback must not enter
-                    // between its final lookup and this restoration.
-                    self.connection_pool.publish_address_index(
-                        projection.addr,
-                        connection.clone(),
-                        None,
-                    );
-                }
-                None => {
-                    let _ = self.connection_pool.connections_by_addr.remove_if_sync(
-                        &projection.addr,
-                        |connection| {
-                            connection.embedded_peer_id.as_ref() == Some(&projection.peer_id)
-                        },
-                    );
+            if !addr_is_other {
+                match &projection.addr_connection {
+                    Some(connection) => {
+                        // Restore the address projection through the same
+                        // publication gate as ordinary pool indexing. A
+                        // detached address-only failure callback must not enter
+                        // between its final lookup and this restoration.
+                        self.connection_pool.publish_address_index(
+                            projection.addr,
+                            connection.clone(),
+                            None,
+                        );
+                    }
+                    None => {
+                        let _ = self
+                            .connection_pool
+                            .connections_by_addr
+                            .remove_if_sync(&projection.addr, |conn| is_rejected_conn(conn));
+                    }
                 }
             }
         }
@@ -4964,7 +5115,9 @@ impl<T: 'static> GossipRegistry<T> {
         addr: &SocketAddr,
         displaced: &crate::PeerId,
     ) {
-        let displaced_node_id = displaced.to_node_id();
+        let Some(displaced_node_id) = displaced.try_to_node_id() else {
+            return;
+        };
         let _ = self
             .peer_capability_addr_to_node
             .remove_if_sync(addr, |mapped| *mapped == displaced_node_id);
@@ -5829,12 +5982,11 @@ impl<T: 'static> GossipRegistry<T> {
             // tombstone-recovery exemption may fire for this session.
             peer_info.session_restart_confirmed = false;
             if let Some(new_boot_id) = connection_instance.remote_boot_id {
-                let prev_addr_boot = state.peer_last_boot_id.insert(peer_addr, new_boot_id);
+                let _ = state.peer_last_boot_id.insert(peer_addr, new_boot_id);
                 let prev_peer_boot = state
                     .peer_last_boot_id_by_peer
                     .put(peer_id.clone(), new_boot_id);
-                let boot_changed = prev_addr_boot.is_some_and(|prev| prev != new_boot_id)
-                    || prev_peer_boot.is_some_and(|prev| prev != new_boot_id);
+                let boot_changed = prev_peer_boot.is_some_and(|prev| prev != new_boot_id);
                 if boot_changed {
                     peer_info.session_restart_confirmed = true;
                     peer_info.last_sent_sequence = 0;
@@ -6232,7 +6384,10 @@ impl<T: 'static> GossipRegistry<T> {
         // Identity self-filter (authoritative — address alone is not
         // sufficient when advertise_address != bind_addr; see
         // `on_peer_list_gossip`'s matching filter for the full rationale).
-        if node_id == Some(self.peer_id.to_node_id()) {
+        if node_id
+            .as_ref()
+            .is_some_and(|node_id| node_id.as_bytes() == self.peer_id.as_bytes())
+        {
             debug!(
                 peer = %peer_addr,
                 "refusing to add self as peer (node_id identifies this node)"
@@ -6536,14 +6691,14 @@ impl<T: 'static> GossipRegistry<T> {
                 let mut displaced_removed_any = false;
                 let mut displaced_pubsub_changed = false;
                 if let Some(actor_names) = &old_actors {
-                    let old_peer_id = old_node_id.map(|id| id.to_peer_id());
+                    let old_peer_id = old_node_id.and_then(|id| id.try_to_peer_id());
                     for actor_name in actor_names {
                         let removed = if let Some(old_node_id) = old_node_id {
                             self.actor_state
                                 .known_actors
                                 .remove_if_sync(actor_name.as_str(), |location| {
                                     (location.node_id == old_node_id
-                                        || location.peer_id.to_node_id() == old_node_id)
+                                        || location.peer_id.as_bytes() == old_node_id.as_bytes())
                                         && location.address.parse::<SocketAddr>().ok().is_some_and(
                                             |location_addr| {
                                                 location_addr == peer_addr
@@ -8506,7 +8661,7 @@ impl<T: 'static> GossipRegistry<T> {
             .as_ref()
             .map(|t| t.claim_stamp.wall_time_ns)
             .unwrap_or(0);
-        if tombstone_wall > 0 && tombstone_wall <= wall_cap {
+        if location.node_id == self_node_id && tombstone_wall > 0 && tombstone_wall <= wall_cap {
             self.observe_remote_self_clock(tombstone_wall);
         }
         let min_wall =
@@ -8522,13 +8677,17 @@ impl<T: 'static> GossipRegistry<T> {
         let parsed_addr = canonical_wire_addr(&name, &location.address);
         if location.node_id == self_node_id {
             location.claim_stamp = self.sign_local_actor_add(&name, parsed_addr, min_wall);
-        } else {
-            let wall_time_ns = self.next_local_clock(min_wall);
-            let seq = self.next_claim_seq();
-            location.claim_stamp.wall_time_ns = wall_time_ns;
-            location.claim_stamp.seq = seq;
-            location.claim_stamp.boot_id = *self.boot_id.as_bytes();
-            location.claim_stamp.is_removed = false;
+        } else if location.claim_stamp.is_signed() {
+            // Preserve a non-local owner's signed claim stamp verbatim; never
+            // mutate its wall_time_ns/seq/boot_id/is_removed without re-signing.
+            if location.claim_stamp.is_removed
+                || location.claim_stamp.owner_node_id != location.node_id
+                || !location.claim_stamp.verify_signature(&name)
+            {
+                return Err(GossipError::InvalidSignature(format!(
+                    "Invalid signed ActorClaimStamp for non-local actor {name}"
+                )));
+            }
         }
 
         // A single record must fit one gossip frame.
@@ -8923,6 +9082,15 @@ impl<T: 'static> GossipRegistry<T> {
     ) -> Result<Vec<String>> {
         let total_changes = delta.changes.len();
         let sender_peer_id = delta.sender_peer_id.clone();
+        // Validate sender Ed25519 curve membership once at untrusted ingress.
+        let Some(sender_node_id) = sender_peer_id.try_to_node_id() else {
+            debug!(
+                sender = %sender_peer_id,
+                "dropping RegistryDelta with non-curve Ed25519 sender_peer_id"
+            );
+            return Ok(Vec::new());
+        };
+        let self_node_id = self.peer_id.to_node_id();
 
         // Pre-compute priority flags to avoid redundant checks
         let has_immediate = delta.changes.iter().any(|change| match change {
@@ -9037,27 +9205,19 @@ impl<T: 'static> GossipRegistry<T> {
                         priority,
                     } => {
                         let wall_cap = Self::self_clock_wall_cap();
-                        // Cheap O(1) ingress pre-check BEFORE any crypto or state lookup (~1 ns):
-                        // reject future-clock DoS, wrong domain (`is_removed`), or mismatched identity.
+                        // Cheap O(1) ingress pre-check BEFORE any crypto or state lookup:
+                        // reject future-clock DoS, wrong domain (`is_removed`), mismatched
+                        // identity, or invalid Ed25519 curve points (avoiding panics on
+                        // untrusted wire bytes).
                         if location.claim_stamp.wall_time_ns > wall_cap
                             || location.claim_stamp.is_removed
                             || location.claim_stamp.owner_node_id != location.node_id
-                            || location.peer_id.to_node_id() != location.node_id
+                            || location.peer_id.as_bytes() != location.node_id.as_bytes()
+                            || location.peer_id.try_to_node_id().is_none()
                         {
                             continue;
                         }
 
-                        if location.peer_id == self.peer_id {
-                            if self.reassert_local_actor_against_stamp(
-                                &mut gossip_state,
-                                name.as_str(),
-                                &location.claim_stamp,
-                                SelfHealKind::ReflectedActor,
-                            ) {
-                                should_trigger_immediate_self_heal = true;
-                            }
-                            continue;
-                        }
                         // This is the wire path used by
                         // `RegistrationPriority::Immediate` (e.g. routed-pubsub
                         // interest registration, `pubsub.rs::note_interest`).
@@ -9093,6 +9253,28 @@ impl<T: 'static> GossipRegistry<T> {
                         };
                         let orig_addr_len = location.address.len();
                         location.address = resolved.to_string();
+
+                        if location.peer_id == self.peer_id {
+                            // Verify the reflected self-claim signature BEFORE
+                            // calling `reassert_local_actor_against_stamp` so
+                            // forged unsigned self-claims are dropped without
+                            // advancing local stamps or `local_clock_floor`.
+                            if verify_inbound_add_claim(
+                                name.as_str(),
+                                &location,
+                                wire_addr,
+                                resolved,
+                                owner_is_sender,
+                            ) && self.reassert_local_actor_against_stamp(
+                                &mut gossip_state,
+                                name.as_str(),
+                                &location.claim_stamp,
+                                SelfHealKind::ReflectedActor,
+                            ) {
+                                should_trigger_immediate_self_heal = true;
+                            }
+                            continue;
+                        }
                         if location.address.len() > orig_addr_len
                             && self
                                 .ensure_solo_change_fits(name.as_str(), &location)
@@ -9217,25 +9399,42 @@ impl<T: 'static> GossipRegistry<T> {
                         priority,
                     } => {
                         let wall_cap = Self::self_clock_wall_cap();
-                        // Cheap O(1) ingress pre-check (~1 ns): reject future-clock DoS
-                        // and wrong domain (`!is_removed`).
-                        if claim_stamp.wall_time_ns > wall_cap || !claim_stamp.is_removed {
+                        // Cheap O(1) ingress pre-check: reject future-clock DoS,
+                        // wrong domain (`!is_removed`), or invalid Ed25519 curve points.
+                        if claim_stamp.wall_time_ns > wall_cap
+                            || !claim_stamp.is_removed
+                            || claim_stamp.owner_node_id.to_verifying_key().is_err()
+                            || removing_node_id.to_verifying_key().is_err()
+                        {
                             continue;
                         }
 
                         // If a remote peer gossips an ActorRemoved for an actor
-                        // we STILL host locally (e.g. a stale pre-restart
-                        // tombstone after a backward wall-clock step, or an
-                        // observer's false PeerDeath reap), heal our local
-                        // stamp above the removal stamp and re-assert the live
-                        // actor so every hop converges on it.
+                        // we STILL host locally, authenticate the removal BEFORE
+                        // calling `reassert_local_actor_against_stamp` so
+                        // unauthenticated/forged peers cannot advance our local
+                        // clock toward `wall_cap` or trigger urgent gossip storms.
                         if self.actor_state.local_actors.contains_sync(name.as_str()) {
-                            if self.reassert_local_actor_against_stamp(
-                                &mut gossip_state,
-                                name.as_str(),
-                                &claim_stamp,
-                                SelfHealKind::Removal,
-                            ) {
+                            let removal_authenticated = if claim_stamp.is_signed() {
+                                claim_stamp.owner_node_id == self_node_id
+                                    && claim_stamp.owner_node_id == removing_node_id
+                                    && claim_stamp.verify_signature(name.as_str())
+                            } else {
+                                // Unsigned PeerDeath reap must identify the sender
+                                // itself as the reaper (never forging `self_node_id`)
+                                // and must reference our actor's owner_node_id.
+                                claim_stamp.owner_node_id == self_node_id
+                                    && removing_node_id == sender_node_id
+                                    && removing_node_id != self_node_id
+                            };
+                            if removal_authenticated
+                                && self.reassert_local_actor_against_stamp(
+                                    &mut gossip_state,
+                                    name.as_str(),
+                                    &claim_stamp,
+                                    SelfHealKind::Removal,
+                                )
+                            {
                                 should_trigger_immediate_self_heal = true;
                             }
                             continue;
@@ -9260,7 +9459,6 @@ impl<T: 'static> GossipRegistry<T> {
 
                         // Reject unsigned third-party forgery claiming `removing_node_id == owner`
                         // before touching state (`REMOTE-P0-2`).
-                        let sender_node_id = sender_peer_id.to_node_id();
                         if !claim_stamp.is_signed()
                             && sender_node_id != removing_node_id
                             && (owner_node_id == Some(removing_node_id)
@@ -9404,6 +9602,17 @@ impl<T: 'static> GossipRegistry<T> {
                             priority,
                         };
                         if tombstone_only {
+                            let max_tombstones =
+                                self.config.max_known_actors.saturating_mul(2).max(1);
+                            // Enforce `max_tombstones` at ingest for unknown-actor
+                            // tombstones so floods cannot grow `removed_actors`
+                            // unboundedly or evict legitimate ExplicitUnregister
+                            // tombstones.
+                            if !self.actor_state.removed_actors.contains_sync(name.as_str())
+                                && self.actor_state.removed_actors.len() >= max_tombstones
+                            {
+                                continue;
+                            }
                             gossip_state.known_actor_owner_session_epoch.remove(&name);
                             let _ = self.actor_state.removed_actors.upsert_sync(
                                 name.clone(),
@@ -9414,9 +9623,9 @@ impl<T: 'static> GossipRegistry<T> {
                                     recorded_owner_session_epoch,
                                 ),
                             );
-                            gossip_state
-                                .pending_changes
-                                .push(Self::as_regular_gossip_change(&forwarded));
+                            gossip_state.push_pending_change_bounded(
+                                Self::as_regular_gossip_change(&forwarded),
+                            );
                             continue;
                         }
                         if self
@@ -9438,9 +9647,9 @@ impl<T: 'static> GossipRegistry<T> {
                                     recorded_owner_session_epoch,
                                 ),
                             );
-                            gossip_state
-                                .pending_changes
-                                .push(Self::as_regular_gossip_change(&forwarded));
+                            gossip_state.push_pending_change_bounded(
+                                Self::as_regular_gossip_change(&forwarded),
+                            );
                         }
                     }
                 }
@@ -10420,7 +10629,9 @@ impl<T: 'static> GossipRegistry<T> {
             return false;
         }
         let self_node_id = self.peer_id.to_node_id();
-        if incoming_stamp.owner_node_id == self_node_id {
+        // Only advance `local_clock_floor` from cryptographically signed claims
+        // belonging to our own keypair (verified by caller).
+        if incoming_stamp.is_signed() && incoming_stamp.owner_node_id == self_node_id {
             self.observe_remote_self_clock(incoming_stamp.wall_time_ns);
         }
 
@@ -10450,6 +10661,17 @@ impl<T: 'static> GossipRegistry<T> {
                 if cmp == std::cmp::Ordering::Less {
                     return false;
                 }
+                // Guard against unauthenticated unsigned PeerDeath frames jumping
+                // a local actor's timestamp arbitrarily toward `wall_cap`.
+                const MAX_UNSIGNED_PEER_DEATH_SKEW_NS: u64 = 60_000_000_000; // 60s
+                if !incoming_stamp.is_signed()
+                    && incoming_stamp.wall_time_ns
+                        > local_stamp
+                            .wall_time_ns
+                            .saturating_add(MAX_UNSIGNED_PEER_DEATH_SKEW_NS)
+                {
+                    return false;
+                }
             }
             SelfHealKind::ReflectedActor => {
                 if cmp != std::cmp::Ordering::Greater {
@@ -10457,8 +10679,11 @@ impl<T: 'static> GossipRegistry<T> {
                 }
             }
             SelfHealKind::ThirdPartyHijack => {
-                // Always re-assert & re-sign our live local actor above the
-                // incoming hijack's wall_time_ns (rate-limited by cooldown).
+                // Ignore stale replayed historical third-party claims that
+                // already lose to our current local stamp.
+                if cmp == std::cmp::Ordering::Less {
+                    return false;
+                }
             }
         }
 
@@ -12257,28 +12482,14 @@ impl<T: 'static> GossipRegistry<T> {
         let mut self_stamps_to_reassert: Vec<(String, crate::ActorClaimStamp, SelfHealKind)> =
             Vec::new();
         for (name, location) in remote_local.into_iter().chain(remote_known) {
-            // Cheap O(1) ingress pre-check (~1 ns): reject future-clock DoS,
-            // wrong domain (`is_removed`), or mismatched identity.
+            // Cheap O(1) ingress pre-check: reject future-clock DoS, wrong domain
+            // (`is_removed`), mismatched identity, or invalid Ed25519 curve points.
             if location.claim_stamp.wall_time_ns > wall_cap
                 || location.claim_stamp.is_removed
                 || location.claim_stamp.owner_node_id != location.node_id
-                || location.peer_id.to_node_id() != location.node_id
+                || location.peer_id.as_bytes() != location.node_id.as_bytes()
+                || location.peer_id.try_to_node_id().is_none()
             {
-                continue;
-            }
-            if location.peer_id == self.peer_id {
-                self.observe_remote_self_clock(location.claim_stamp.wall_time_ns);
-                if self.actor_state.local_actors.contains_sync(name.as_str()) {
-                    self_stamps_to_reassert.push((
-                        name.clone(),
-                        location.claim_stamp,
-                        SelfHealKind::ReflectedActor,
-                    ));
-                }
-                debug!(
-                    actor_name = %name,
-                    "skipping full-sync actor update - change references this node as the host"
-                );
                 continue;
             }
             // PEER_ID_REFACTOR §1.5: never dropped over the address. The
@@ -12292,9 +12503,35 @@ impl<T: 'static> GossipRegistry<T> {
             } else {
                 resolve_remote_actor_addr(&name, wire_addr, repair_addr, owner_is_sender)
             };
-            self.note_actor_addr_resolution(wire_addr, resolved, repair_addr, owner_is_sender);
             let mut location = location;
             location.address = resolved.to_string();
+
+            if location.peer_id == self.peer_id {
+                // Verify reflected self-claim signature BEFORE advancing
+                // `local_clock_floor` or enqueueing self-heal.
+                if verify_inbound_add_claim(
+                    name.as_str(),
+                    &location,
+                    wire_addr,
+                    resolved,
+                    owner_is_sender,
+                ) {
+                    self.observe_remote_self_clock(location.claim_stamp.wall_time_ns);
+                    if self.actor_state.local_actors.contains_sync(name.as_str()) {
+                        self_stamps_to_reassert.push((
+                            name.clone(),
+                            location.claim_stamp,
+                            SelfHealKind::ReflectedActor,
+                        ));
+                    }
+                }
+                debug!(
+                    actor_name = %name,
+                    "skipping full-sync actor update - change references this node as the host"
+                );
+                continue;
+            }
+            self.note_actor_addr_resolution(wire_addr, resolved, repair_addr, owner_is_sender);
 
             // REMOTE-P0-2: Third-party hijack of a locally hosted actor in FullSync
             // triggers immediate local self-heal instead of being silently ignored.
@@ -15643,9 +15880,7 @@ impl<T: 'static> GossipRegistry<T> {
 
         if critical_peers.is_empty() {
             let mut gossip_state = self.gossip_state.lock().await;
-            gossip_state
-                .pending_changes
-                .extend(urgent_changes.iter().map(Self::as_regular_gossip_change));
+            gossip_state.requeue_urgent_as_pending(&urgent_changes);
             return Ok(());
         }
 
@@ -15797,11 +16032,7 @@ impl<T: 'static> GossipRegistry<T> {
 
         if peer_connections.is_empty() {
             let mut gossip_state = self.gossip_state.lock().await;
-            gossip_state.pending_changes.extend(
-                urgent_changes_for_retry
-                    .iter()
-                    .map(Self::as_regular_gossip_change),
-            );
+            gossip_state.requeue_urgent_as_pending(&urgent_changes_for_retry);
             return Ok(());
         }
 
@@ -15852,11 +16083,7 @@ impl<T: 'static> GossipRegistry<T> {
                 "immediate gossip encountered send failures - scheduling retry via regular gossip"
             );
             let mut gossip_state = self.gossip_state.lock().await;
-            gossip_state.pending_changes.extend(
-                urgent_changes_for_retry
-                    .iter()
-                    .map(Self::as_regular_gossip_change),
-            );
+            gossip_state.requeue_urgent_as_pending(&urgent_changes_for_retry);
         }
 
         Ok(())
@@ -16164,16 +16391,17 @@ impl<T: 'static> GossipRegistry<T> {
             let mut gossip_state = self.gossip_state.lock().await;
 
             let parsed_sender_addr = sender_addr.parse::<SocketAddr>().ok();
-            let sender_is_authenticated_owner =
-                |target_peer: &PeerInfo, addr: SocketAddr| -> bool {
-                    match authenticated_sender_peer {
-                        Some(sender_peer) => match target_peer.node_id {
-                            Some(target_node_id) => target_node_id == sender_peer.to_node_id(),
-                            None => parsed_sender_addr == Some(addr),
-                        },
+            let sender_is_authenticated_owner = |target_peer: &PeerInfo,
+                                                 addr: SocketAddr|
+             -> bool {
+                match authenticated_sender_peer {
+                    Some(sender_peer) => match target_peer.node_id {
+                        Some(target_node_id) => target_node_id.as_bytes() == sender_peer.as_bytes(),
                         None => parsed_sender_addr == Some(addr),
-                    }
-                };
+                    },
+                    None => parsed_sender_addr == Some(addr),
+                }
+            };
 
             // Only update known_peers if peer discovery is enabled
             // OR if we're already connected to the peer (in gossip_state.peers)
@@ -16191,18 +16419,21 @@ impl<T: 'static> GossipRegistry<T> {
                             continue;
                         }
 
-                        // Conservative merge: only update if newer
+                        // Conservative merge: only update if newer, and never let
+                        // an unverified third-party claim overwrite an identity-verified entry.
                         if let Some(existing) = gossip_state.known_peers.get_mut(&peer_info.address)
                         {
-                            // Only update if the incoming info is newer
-                            if peer_gossip.last_success > existing.last_success {
-                                existing.last_success = peer_gossip.last_success;
-                                existing.last_attempt = peer_gossip.last_attempt;
-                                // Don't overwrite local failure count
+                            let is_owner =
+                                sender_is_authenticated_owner(existing, peer_info.address);
+                            if !existing.identity_verified || is_owner {
+                                // Only update if the incoming info is newer
+                                if peer_gossip.last_success > existing.last_success {
+                                    existing.last_success = peer_gossip.last_success;
+                                    existing.last_attempt = peer_gossip.last_attempt;
+                                    // Don't overwrite local failure count
+                                }
                             }
-                            if peer_info.dns_name.is_some()
-                                && sender_is_authenticated_owner(existing, peer_info.address)
-                            {
+                            if peer_info.dns_name.is_some() && is_owner {
                                 existing.dns_name = peer_info.dns_name.clone();
                             }
                         } else {
@@ -16218,13 +16449,15 @@ impl<T: 'static> GossipRegistry<T> {
                                             .peers
                                             .get(&known_entry.address)
                                             .is_some_and(|active| {
-                                                active.node_id == Some(sender_peer.to_node_id())
+                                                active.node_id.as_ref().is_some_and(|id| {
+                                                    id.as_bytes() == sender_peer.as_bytes()
+                                                })
                                             });
                                         let addr_and_id_match = parsed_sender_addr
                                             == Some(known_entry.address)
-                                            && known_entry
-                                                .node_id
-                                                .is_none_or(|id| id == sender_peer.to_node_id());
+                                            && known_entry.node_id.is_none_or(|id| {
+                                                id.as_bytes() == sender_peer.as_bytes()
+                                            });
                                         active_matches || addr_and_id_match
                                     }
                                     None => parsed_sender_addr == Some(known_entry.address),
@@ -16373,22 +16606,44 @@ impl<T: 'static> GossipRegistry<T> {
         }
     }
 
-    /// Lookup advertised address for a GossipNodeId
-    /// First checks active peers, then falls back to known_peers
+    /// Lookup advertised address for a GossipNodeId.
+    /// Prefers identity-verified active peers, then active peers, then
+    /// identity-verified `known_peers`, and only falls back to unverified
+    /// `known_peers` so unverified third-party `PeerInfoGossip` claims cannot
+    /// eclipse verified addresses.
     pub async fn lookup_advertised_addr(
         &self,
         node_id: &crate::GossipNodeId,
     ) -> Option<SocketAddr> {
         let gossip_state = self.gossip_state.lock().await;
 
-        // First check active peers
-        for (addr, peer_info) in gossip_state.peers.iter() {
-            if peer_info.node_id.as_ref() == Some(node_id) {
-                return Some(*addr);
-            }
+        // First check identity-verified active peers
+        if let Some((addr, _)) = gossip_state
+            .peers
+            .iter()
+            .find(|(_, info)| info.node_id.as_ref() == Some(node_id) && info.identity_verified)
+        {
+            return Some(*addr);
         }
 
-        // Fallback to known_peers
+        // Next check any active peer matching `node_id`
+        if let Some((addr, _)) = gossip_state
+            .peers
+            .iter()
+            .find(|(_, info)| info.node_id.as_ref() == Some(node_id))
+        {
+            return Some(*addr);
+        }
+
+        // Fallback to identity-verified known_peers before unverified gossip claims
+        if let Some((addr, _)) = gossip_state
+            .known_peers
+            .iter()
+            .find(|(_, info)| info.node_id.as_ref() == Some(node_id) && info.identity_verified)
+        {
+            return Some(*addr);
+        }
+
         for (addr, peer_info) in gossip_state.known_peers.iter() {
             if peer_info.node_id.as_ref() == Some(node_id) {
                 return Some(*addr);
@@ -16701,6 +16956,16 @@ impl<T: 'static> GossipRegistry<T> {
         peer_addr: SocketAddr,
         source: SocketAddr,
     ) {
+        self.mark_inbound_connection_observed_with_options(peer_addr, source, false)
+            .await;
+    }
+
+    pub(crate) async fn mark_inbound_connection_observed_with_options(
+        &self,
+        peer_addr: SocketAddr,
+        source: SocketAddr,
+        skip_discovery: bool,
+    ) {
         let now = current_timestamp();
         let now_ms = crate::current_timestamp_millis();
         let mut gossip_state = self.gossip_state.lock().await;
@@ -16743,9 +17008,13 @@ impl<T: 'static> GossipRegistry<T> {
         peer.failures = 0;
         peer.last_failure_time = None;
         peer.last_failure_instant = None;
-        self.record_peer_discovery_connected(&mut gossip_state, peer_addr);
+        if !skip_discovery {
+            self.record_peer_discovery_connected(&mut gossip_state, peer_addr);
+        }
         drop(gossip_state);
-        self.trigger_immediate_peer_gossip();
+        if !skip_discovery {
+            self.trigger_immediate_peer_gossip();
+        }
     }
 
     /// Notifies peer discovery that `addr` has a live, established
@@ -17193,17 +17462,14 @@ impl<T: 'static> GossipRegistry<T> {
             return false;
         }
 
-        let local_id = self.peer_id.to_node_id();
-        let remote_id = remote_peer_id.to_node_id();
-
-        match local_id.as_bytes().cmp(remote_id.as_bytes()) {
+        match self.peer_id.as_bytes().cmp(remote_peer_id.as_bytes()) {
             std::cmp::Ordering::Less => is_outbound,
             std::cmp::Ordering::Greater => !is_outbound,
             std::cmp::Ordering::Equal => {
                 // Same node ID shouldn't happen in practice
                 warn!(
-                    local = %local_id,
-                    remote = %remote_id,
+                    local = %self.peer_id,
+                    remote = %remote_peer_id,
                     "duplicate connection from same GossipNodeId"
                 );
                 false
@@ -19399,16 +19665,22 @@ mod tests {
     async fn wp1_full_sync_keeps_relayed_wildcard_route_unfalsified() {
         let reg =
             GossipRegistry::<()>::new(test_addr(7415), test_config_with_seed("wp1-relay-local"));
-        let owner = KeyPair::new_for_testing("wp1-relay-owner").peer_id();
+        let owner_kp = KeyPair::new_for_testing("wp1-relay-owner");
+        let owner = owner_kp.peer_id();
         let relay = KeyPair::new_for_testing("wp1-relay-sender").peer_id();
         let actor_addr: SocketAddr = "0.0.0.0:9400".parse().unwrap();
         let relay_addr: SocketAddr = "10.77.0.44:9400".parse().unwrap();
         let actor_name = "wp1/relayed-wildcard/service";
-        let mut known_actors = HashMap::new();
-        known_actors.insert(
-            actor_name.to_string(),
-            RemoteActorLocation::new_with_peer(actor_addr, owner.clone()),
+        let mut location = RemoteActorLocation::new_with_peer(actor_addr, owner.clone());
+        location.sign_claim(
+            &owner_kp,
+            actor_name,
+            crate::current_timestamp_nanos(),
+            [1; 16],
+            1,
         );
+        let mut known_actors = HashMap::new();
+        known_actors.insert(actor_name.to_string(), location);
 
         reg.merge_full_sync(
             HashMap::new(),
@@ -19484,15 +19756,21 @@ mod tests {
             test_addr(7418),
             test_config_with_seed("wp1-relay-route-local"),
         );
-        let owner = KeyPair::new_for_testing("wp1-relay-route-owner").peer_id();
+        let owner_kp = KeyPair::new_for_testing("wp1-relay-route-owner");
+        let owner = owner_kp.peer_id();
         let relay = KeyPair::new_for_testing("wp1-relay-route-sender").peer_id();
         let actor_addr: SocketAddr = "203.0.113.7:9400".parse().unwrap();
         let actor_name = "wp1/relay-route-poison/service";
-        let mut known_actors = HashMap::new();
-        known_actors.insert(
-            actor_name.to_string(),
-            RemoteActorLocation::new_with_peer(actor_addr, owner.clone()),
+        let mut location = RemoteActorLocation::new_with_peer(actor_addr, owner.clone());
+        location.sign_claim(
+            &owner_kp,
+            actor_name,
+            crate::current_timestamp_nanos(),
+            [2; 16],
+            1,
         );
+        let mut known_actors = HashMap::new();
+        known_actors.insert(actor_name.to_string(), location);
 
         reg.merge_full_sync(
             HashMap::new(),
@@ -19568,11 +19846,19 @@ mod tests {
             test_addr(7420),
             test_config_with_seed("wp1-malformed-relay-local"),
         );
-        let owner = KeyPair::new_for_testing("wp1-malformed-relay-owner").peer_id();
+        let owner_kp = KeyPair::new_for_testing("wp1-malformed-relay-owner");
+        let owner = owner_kp.peer_id();
         let relay = KeyPair::new_for_testing("wp1-malformed-relay-sender").peer_id();
         let actor_name = "wp1/malformed-relay/service";
         let mut location =
-            RemoteActorLocation::new_with_peer("10.0.0.1:9400".parse().unwrap(), owner.clone());
+            RemoteActorLocation::new_with_peer("0.0.0.0:0".parse().unwrap(), owner.clone());
+        location.sign_claim(
+            &owner_kp,
+            actor_name,
+            crate::current_timestamp_nanos(),
+            [3; 16],
+            1,
+        );
         location.address = "<script>alert(1)</script>".to_string();
         let mut known_actors = HashMap::new();
         known_actors.insert(actor_name.to_string(), location);
@@ -28097,16 +28383,28 @@ mod tests {
         let registry = GossipRegistry::<()>::new(test_addr(8080), test_config());
 
         let mut remote_local = HashMap::new();
-        remote_local.insert(
-            "remote_actor1".to_string(),
-            RemoteActorLocation::new_with_peer(test_addr(9001), test_peer_id("remote_actor1")),
+        let remote_kp1 = KeyPair::new_for_testing("remote_actor1");
+        let mut loc1 = RemoteActorLocation::new_with_peer(test_addr(9001), remote_kp1.peer_id());
+        loc1.sign_claim(
+            &remote_kp1,
+            "remote_actor1",
+            crate::current_timestamp_nanos(),
+            [1; 16],
+            1,
         );
+        remote_local.insert("remote_actor1".to_string(), loc1);
 
         let mut remote_known = HashMap::new();
-        remote_known.insert(
-            "remote_actor2".to_string(),
-            RemoteActorLocation::new_with_peer(test_addr(9002), test_peer_id("remote_actor2")),
+        let remote_kp2 = KeyPair::new_for_testing("remote_actor2");
+        let mut loc2 = RemoteActorLocation::new_with_peer(test_addr(9002), remote_kp2.peer_id());
+        loc2.sign_claim(
+            &remote_kp2,
+            "remote_actor2",
+            crate::current_timestamp_nanos(),
+            [2; 16],
+            1,
         );
+        remote_known.insert("remote_actor2".to_string(), loc2);
         remote_known.insert(
             "forged_local_actor".to_string(),
             RemoteActorLocation::new_with_peer(test_addr(9003), registry.peer_id.clone()),
@@ -41367,9 +41665,15 @@ mod tests {
             .claim_stamp
             .wall_time_ns
             .saturating_add(5_000_000_000);
+        let local_kp = KeyPair::new_for_testing("qa1-p2-8-local");
         let mut reflected = RemoteActorLocation::new_with_peer(local_addr, local.peer_id.clone());
-        reflected.claim_stamp.wall_time_ns = future_self_clock;
-        reflected.claim_stamp.seq = initial_loc.claim_stamp.seq.saturating_add(1);
+        reflected.sign_claim(
+            &local_kp,
+            actor,
+            future_self_clock,
+            initial_loc.claim_stamp.boot_id,
+            initial_loc.claim_stamp.seq.saturating_add(1),
+        );
 
         {
             let mut state = local.gossip_state.lock().await;
@@ -44038,6 +44342,271 @@ mod maintenance_queue_tests {
             "stale owner update must remain ordered before the urgent removal stamp"
         );
         drop(state);
+
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn qa_r9_rollback_fences_winning_concurrent_outbound_session() {
+        use crate::connection_pool::{
+            BufferConfig, ChannelId, ConnectionDirection, ConnectionState, LockFreeConnection,
+            LockFreeStreamHandle,
+        };
+
+        let registry = GossipRegistry::<()>::new(r4_addr(49_600), r4_config("qa-r9-rollback-reg"));
+        let peer_x = r4_peer("qa-r9-peer-x");
+        let peer_x_node = peer_x.to_node_id();
+        let bind_addr = r4_addr(49_601);
+
+        // Speculative inbound captures snapshot while peer_x has no session yet.
+        let snapshot = registry
+            .snapshot_inbound_claim_projection(bind_addr, bind_addr, &peer_x)
+            .await;
+
+        // Speculative inbound claims gossip_state.peers[bind_addr].
+        {
+            let mut state = registry.gossip_state.lock().await;
+            let mut peer = PeerInfo::local(bind_addr);
+            peer.node_id = Some(peer_x_node);
+            state.peers.insert(bind_addr, peer);
+        }
+
+        // Concurrent outbound wins simultaneous-open tie-break and publishes
+        // live session + route + capabilities for peer_x at bind_addr.
+        let (io, _peer_io) = tokio::io::duplex(1024);
+        let (stream_handle, _writer, _reader) = LockFreeStreamHandle::new(
+            io,
+            bind_addr,
+            ChannelId::Global,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+        let outbound_instance_id = stream_handle.instance_id();
+        let rejected_inbound_instance_id = outbound_instance_id.wrapping_add(1_000);
+        let mut out_conn = LockFreeConnection::new(bind_addr, ConnectionDirection::Outbound);
+        out_conn.stream_handle = Some(std::sync::Arc::new(stream_handle));
+        out_conn.embedded_peer_id = Some(peer_x.clone());
+        out_conn.set_state(ConnectionState::Connected);
+        let out_conn = std::sync::Arc::new(out_conn);
+
+        assert!(registry.connection_pool.publish_inbound_or_reresolve(
+            &peer_x,
+            &out_conn,
+            None,
+            &std::sync::Weak::new(),
+        ));
+        assert!(
+            registry
+                .connection_pool
+                .finish_indexing_accepted_connection(&peer_x, bind_addr, None, &out_conn)
+        );
+        let hello =
+            crate::handshake::Hello::with_features(vec![crate::handshake::Feature::PeerListGossip]);
+        let caps = crate::handshake::PeerCapabilities::from_hello_exchange(&hello, &hello);
+        registry.set_peer_capabilities(bind_addr, caps);
+        let _ = registry
+            .peer_capability_addr_to_node
+            .upsert_sync(bind_addr, peer_x_node);
+        let _ = registry
+            .peer_capabilities_by_node
+            .upsert_sync(peer_x_node, caps);
+
+        // Rejected inbound runs rollback with its OWN instance_id.
+        let rolled_back = registry
+            .restore_inbound_claim_projection_for_instance(
+                bind_addr,
+                &peer_x,
+                &snapshot,
+                Some(rejected_inbound_instance_id),
+            )
+            .await;
+        assert!(
+            !rolled_back,
+            "rollback must abort when a winning outbound session is live for peer_x"
+        );
+
+        // Every single winning outbound table entry MUST remain intact!
+        let live_peer_conn = registry
+            .connection_pool
+            .peer_current_connection_snapshot(&peer_x)
+            .expect("winning outbound connections_by_peer must survive rollback");
+        assert_eq!(
+            live_peer_conn
+                .stream_handle
+                .as_ref()
+                .map(|h| h.instance_id()),
+            Some(outbound_instance_id)
+        );
+        assert!(
+            registry
+                .connection_pool
+                .connections_by_addr
+                .read_sync(&bind_addr, |_, c| std::sync::Arc::ptr_eq(c, &out_conn))
+                .unwrap_or(false),
+            "winning outbound connections_by_addr must survive rollback"
+        );
+        assert_eq!(
+            registry
+                .connection_pool
+                .addr_to_peer_id
+                .read_sync(&bind_addr, |_, p| p.clone()),
+            Some(peer_x.clone()),
+            "winning outbound addr_to_peer_id must survive rollback"
+        );
+        assert_eq!(
+            registry.connection_pool.get_configured_peer_addr(&peer_x),
+            Some(bind_addr),
+            "winning outbound peer_id_to_addr must survive rollback"
+        );
+        assert!(
+            registry
+                .peer_capabilities
+                .read_sync(&bind_addr, |_, _| ())
+                .is_some(),
+            "winning outbound peer_capabilities must survive rollback"
+        );
+        assert!(
+            registry
+                .peer_capabilities_by_node
+                .read_sync(&peer_x_node, |_, _| ())
+                .is_some(),
+            "winning outbound peer_capabilities_by_node must survive rollback"
+        );
+
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn qa_r9_client_only_inbound_observed_never_enters_peer_discovery() {
+        let mut cfg = r4_config("qa-r9-client-only-reg");
+        cfg.enable_peer_discovery = true;
+        cfg.allow_loopback_discovery = true;
+        let registry = GossipRegistry::<()>::new(r4_addr(49_610), cfg);
+        let client_addr = r4_addr(49_611);
+
+        registry
+            .mark_inbound_connection_observed_with_options(client_addr, client_addr, true)
+            .await;
+
+        let state = registry.gossip_state.lock().await;
+        let discovery = state
+            .peer_discovery
+            .as_ref()
+            .expect("peer discovery enabled");
+        assert!(
+            discovery.get_peer_state(&client_addr).is_none(),
+            "client-only inbound peer must never enter PeerDiscovery"
+        );
+        drop(state);
+
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn qa_r9_boot_id_by_peer_detects_restart_across_port_and_ignores_ip_reuse() {
+        use crate::connection_pool::{
+            BufferConfig, ChannelId, ConnectionDirection, ConnectionState, LockFreeConnection,
+            LockFreeStreamHandle,
+        };
+
+        let make_conn = |addr: SocketAddr, peer_id: &PeerId, boot_id: [u8; 16]| {
+            let (io, _peer_io) = tokio::io::duplex(1024);
+            let (stream_handle, _w, _r) = LockFreeStreamHandle::new(
+                io,
+                addr,
+                ChannelId::Global,
+                BufferConfig::default(),
+                None,
+                None,
+            );
+            let mut conn = LockFreeConnection::new(addr, ConnectionDirection::Inbound);
+            conn.stream_handle = Some(std::sync::Arc::new(stream_handle));
+            conn.embedded_peer_id = Some(peer_id.clone());
+            conn.remote_boot_id = Some(crate::handshake::RemoteBootId::from_bytes(boot_id));
+            conn.set_state(ConnectionState::Connected);
+            std::sync::Arc::new(conn)
+        };
+
+        let registry = GossipRegistry::<()>::new(r4_addr(49_620), r4_config("qa-r9-boot-reg"));
+        let peer_a = r4_peer("qa-r9-boot-peer-a");
+        let peer_b = r4_peer("qa-r9-boot-peer-b");
+        let addr1 = r4_addr(49_621);
+        let addr2 = r4_addr(49_622);
+
+        // Peer A Boot 1 on addr1.
+        let conn_a1 = make_conn(addr1, &peer_a, [0x01; 16]);
+        {
+            let mut state = registry.gossip_state.lock().await;
+            let mut info = PeerInfo::local(addr1);
+            info.node_id = Some(peer_a.to_node_id());
+            state.peers.insert(addr1, info);
+        }
+        registry
+            .arm_sequence_reset_for_new_session(
+                addr1,
+                peer_a.to_node_id(),
+                addr1,
+                &peer_a,
+                &conn_a1,
+            )
+            .await;
+
+        // Peer A restarts with Boot 2 on a BRAND NEW ephemeral port addr2.
+        let conn_a2 = make_conn(addr2, &peer_a, [0x02; 16]);
+        {
+            let mut state = registry.gossip_state.lock().await;
+            let mut info = PeerInfo::local(addr2);
+            info.node_id = Some(peer_a.to_node_id());
+            state.peers.insert(addr2, info);
+        }
+        registry
+            .arm_sequence_reset_for_new_session(
+                addr2,
+                peer_a.to_node_id(),
+                addr2,
+                &peer_a,
+                &conn_a2,
+            )
+            .await;
+        {
+            let state = registry.gossip_state.lock().await;
+            assert!(
+                state
+                    .peers
+                    .get(&addr2)
+                    .is_some_and(|p| p.session_restart_confirmed),
+                "Peer A restart on a new port must set session_restart_confirmed via PeerId boot tracking"
+            );
+        }
+
+        // Unrelated Peer B connects from reused addr1: MUST NOT falsely trigger restart!
+        let conn_b1 = make_conn(addr1, &peer_b, [0x09; 16]);
+        {
+            let mut state = registry.gossip_state.lock().await;
+            let mut info = PeerInfo::local(addr1);
+            info.node_id = Some(peer_b.to_node_id());
+            state.peers.insert(addr1, info);
+        }
+        registry
+            .arm_sequence_reset_for_new_session(
+                addr1,
+                peer_b.to_node_id(),
+                addr1,
+                &peer_b,
+                &conn_b1,
+            )
+            .await;
+        {
+            let state = registry.gossip_state.lock().await;
+            assert!(
+                !state
+                    .peers
+                    .get(&addr1)
+                    .is_some_and(|p| p.session_restart_confirmed),
+                "different Peer B reusing Peer A's old addr1 must NOT falsely confirm restart"
+            );
+        }
 
         registry.shutdown().await;
     }

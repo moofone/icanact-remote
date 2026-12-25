@@ -147,6 +147,7 @@ async fn rollback_rejected_inbound_claim(
     peer_id: &crate::PeerId,
     claim_generation: crate::registry_owner::CommitSeq,
     prior_projection: crate::registry::InboundClaimProjectionSnapshot,
+    rejected_instance_id: u64,
 ) {
     let Some(release_seq) = registry
         .registry_owner
@@ -162,8 +163,72 @@ async fn rollback_rejected_inbound_claim(
     }
 
     let _ = registry
-        .restore_inbound_claim_projection(addr, peer_id, &prior_projection)
+        .restore_inbound_claim_projection_for_instance(
+            addr,
+            peer_id,
+            &prior_projection,
+            Some(rejected_instance_id),
+        )
         .await;
+}
+
+/// RAII reservation for an unallowlisted inbound connection slot so concurrent
+/// bursts cannot bypass `max_pooled_connections` across `.await` points.
+struct UnallowlistedInboundReservation {
+    counter: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl UnallowlistedInboundReservation {
+    fn try_acquire(registry: &GossipRegistry, active_cap: usize) -> Option<Self> {
+        let counter = registry.reserved_unallowlisted_inbound.clone();
+        loop {
+            let reserved = counter.load(std::sync::atomic::Ordering::Acquire);
+            let current = registry.connection_pool.connection_count();
+            if current.saturating_add(reserved) >= active_cap {
+                return None;
+            }
+            if counter
+                .compare_exchange_weak(
+                    reserved,
+                    reserved.saturating_add(1),
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return Some(Self { counter });
+            }
+        }
+    }
+}
+
+impl Drop for UnallowlistedInboundReservation {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Clear address-keyed peer capabilities ONLY when `addr` does not currently
+/// hold a different live connection instance (e.g. a concurrent winning
+/// outbound session).
+fn clear_peer_capabilities_if_not_other_live(
+    registry: &GossipRegistry,
+    addr: &SocketAddr,
+    rejected_instance_id: u64,
+) {
+    let other_live = registry
+        .connection_pool
+        .connections_by_addr
+        .read_sync(addr, |_, conn| {
+            conn.stream_handle
+                .as_ref()
+                .is_none_or(|handle| handle.instance_id() != rejected_instance_id)
+        })
+        .unwrap_or(false);
+    if !other_live {
+        registry.clear_peer_capabilities(addr);
+    }
 }
 
 /// Lifecycle of the inbound accept loop and the setup tasks it owns.
@@ -4727,9 +4792,48 @@ where
                     ));
                     set_tracked(children.len());
                 }
-                Err(err) => {
-                    error!(error = %err, "failed to accept connection");
-                }
+                Err(err) => match err.kind() {
+                    std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::Interrupted => {
+                        debug!(error = %err, "transient error accepting connection");
+                    }
+                    std::io::ErrorKind::OutOfMemory => {
+                        warn!(error = %err, "resource exhaustion accepting connection; backing off");
+                        tokio::select! {
+                            biased;
+                            changed = phase_rx.changed() => {
+                                phase = match changed {
+                                    Ok(()) => *phase_rx.borrow_and_update(),
+                                    Err(_) => ServerPhase::Closing,
+                                };
+                            }
+                            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        }
+                    }
+                    _ => match err.raw_os_error() {
+                        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM) => {
+                            warn!(error = %err, "resource exhaustion accepting connection; backing off");
+                            tokio::select! {
+                                biased;
+                                changed = phase_rx.changed() => {
+                                    phase = match changed {
+                                        Ok(()) => *phase_rx.borrow_and_update(),
+                                        Err(_) => ServerPhase::Closing,
+                                    };
+                                }
+                                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            }
+                        }
+                        Some(libc::EBADF | libc::EINVAL) => {
+                            error!(error = %err, "fatal listener error; stopping accept loop");
+                            break;
+                        }
+                        _ => {
+                            error!(error = %err, "failed to accept connection");
+                        }
+                    },
+                },
             },
         }
     }
@@ -5452,14 +5556,9 @@ where
         "inbound_identified"
     );
 
-    // R6: the inbound peer is now identified (TLS accept + hello happened in
-    // handle_connection; the first frame was just read above). Release the
-    // admission permit here so the established connection — which lives on
-    // until its IO task exits — no longer occupies a half-open-handshake slot.
-    // Without this, `max_inflight_inbound_handshakes` would cap the number of
-    // concurrent established inbound connections rather than just in-progress
-    // handshakes.
-    drop(handshake_permit.take());
+    // Hold `handshake_permit` through session admission
+    // (`finish_indexing_accepted_connection` / rejection) so half-open/unadmitted
+    // bursts remain strictly bounded by `max_inflight_inbound_handshakes`.
 
     // Update the gossip state with the GossipNodeId for this peer
     // This is critical for bidirectional TLS connections
@@ -5482,7 +5581,17 @@ where
         );
         return ConnectionCloseOutcome::Normal { node_id: None };
     }
-    let sender_node_id_from_message = peer_id.to_node_id();
+    let sender_node_id_from_message = match peer_id.try_to_node_id() {
+        Some(node_id) => node_id,
+        None => {
+            warn!(
+                peer_addr = %peer_addr,
+                peer_id = %peer_id,
+                "Peer id in first message is not a valid Ed25519 curve point; dropping connection"
+            );
+            return ConnectionCloseOutcome::Normal { node_id: None };
+        }
+    };
     if !inbound_tls_sender_is_authenticated(peer_node_id, sender_node_id_from_message) {
         match peer_node_id {
             Some(authenticated_node_id) => {
@@ -5507,24 +5616,37 @@ where
     }
     let node_id_opt = Some(sender_node_id_from_message);
 
-    // REMOTE-5 / C-06b: cap active unallowlisted inbound connections before
-    // allocating a per-peer session / correlation tracker so Sybil peers
-    // cannot exhaust memory.
-    if registry.config.inbound_peer_allowlist.is_none()
+    // REMOTE-5 / C-06b: atomically reserve an unallowlisted active-connection
+    // slot before allocating per-peer session state so concurrent bursts cannot
+    // bypass `max_pooled_connections` across `.await` points.
+    let unallowlisted_reservation = if registry.config.inbound_peer_allowlist.is_none()
         && !registry.connection_pool.is_required_peer(&peer_id)
         && !registry.connection_pool.has_connection_by_peer_id(&peer_id)
     {
         let active_cap = registry.config.max_pooled_connections.max(1);
-        if registry.connection_pool.connection_count() >= active_cap {
-            warn!(
-                peer_addr = %peer_addr,
-                peer_id = %peer_id,
-                active_cap,
-                "rejecting unallowlisted inbound connection at active connection cap"
-            );
-            return ConnectionCloseOutcome::Normal { node_id: None };
+        match UnallowlistedInboundReservation::try_acquire(&registry, active_cap) {
+            Some(reservation) => Some(reservation),
+            None => {
+                warn!(
+                    peer_addr = %peer_addr,
+                    peer_id = %peer_id,
+                    active_cap,
+                    "rejecting unallowlisted inbound connection at active connection cap"
+                );
+                return ConnectionCloseOutcome::Normal { node_id: None };
+            }
         }
-    }
+    } else {
+        None
+    };
+
+    // Early tie-break / RemoteBootId conflict pre-check BEFORE creating any
+    // ownership claim or mutating `PeerInfo`/`PeerDiscovery` for duplicates.
+    let is_client_only = inbound_capabilities.is_some_and(|caps| caps.remote_client_only);
+    let has_live_incumbent = registry
+        .connection_pool
+        .peer_current_connection_snapshot(&peer_id)
+        .is_some_and(|existing_conn| existing_conn.has_live_stream());
 
     // Prefer the sender's advertised bind address only after validation. If it
     // is rejected, preserve any configured stable address instead of letting an
@@ -5698,19 +5820,26 @@ where
 
         // Notify peer discovery that a connection is established (incoming),
         // skipping client-only peers which must never occupy a discovery slot.
-        if !inbound_capabilities.is_some_and(|caps| caps.remote_client_only) {
+        // Also avoid overwriting incumbent `PeerInfo` for duplicate sessions
+        // (`created_ownership() == false` with a live incumbent) before
+        // tie-break resolves.
+        if !is_client_only && (claim_receipt.created_ownership() || !has_live_incumbent) {
             registry.mark_peer_connected(effective_addr).await;
         }
         // Attribute liveness to the address arbitration accepted and retain
-        // the raw TCP source in `PeerInfo::peer_address`. Creating a separate
-        // PeerInfo at the ephemeral source would let the first FullSync
-        // migration overwrite this identity-bearing entry. Does not
-        // (cannot) touch `transport_source_keyed`; that was already set
-        // above, before `mark_peer_connected`, from this function's own
-        // first-hand knowledge of whether the claim fell back.
-        registry
-            .mark_inbound_connection_observed(effective_addr, peer_addr)
-            .await;
+        // the raw TCP source in `PeerInfo::peer_address`. Skip PeerDiscovery
+        // for client-only peers so they never leak into `PeerListGossip`, and
+        // skip overwriting incumbent `PeerInfo` when a live duplicate already
+        // exists.
+        if claim_receipt.created_ownership() || !has_live_incumbent {
+            registry
+                .mark_inbound_connection_observed_with_options(
+                    effective_addr,
+                    peer_addr,
+                    is_client_only,
+                )
+                .await;
+        }
 
         debug!(
             peer_addr = %peer_addr,
@@ -5897,7 +6026,11 @@ where
                         // durably indexed): never indexed, never counted,
                         // rejected exactly like the existing-connection
                         // reject arms below.
-                        registry.clear_peer_capabilities(&peer_addr);
+                        clear_peer_capabilities_if_not_other_live(
+                            &registry,
+                            &peer_addr,
+                            connection_instance_id,
+                        );
                     }
                     accepted
                 }
@@ -6010,12 +6143,20 @@ where
                                 ) {
                                     true
                                 } else {
-                                    registry.clear_peer_capabilities(&peer_addr);
+                                    clear_peer_capabilities_if_not_other_live(
+                                        &registry,
+                                        &peer_addr,
+                                        connection_instance_id,
+                                    );
                                     registry.note_tie_break_eviction(&peer_id);
                                     false
                                 }
                             } else {
-                                registry.clear_peer_capabilities(&peer_addr);
+                                clear_peer_capabilities_if_not_other_live(
+                                    &registry,
+                                    &peer_addr,
+                                    connection_instance_id,
+                                );
                                 registry.note_tie_break_eviction(&peer_id);
                                 false
                             }
@@ -6037,7 +6178,11 @@ where
                                 peer_state_addr = %peer_state_addr,
                                 "inbound_tiebreak_reject_non_preferred_inbound"
                             );
-                            registry.clear_peer_capabilities(&peer_addr);
+                            clear_peer_capabilities_if_not_other_live(
+                                &registry,
+                                &peer_addr,
+                                connection_instance_id,
+                            );
                             // Direct, local evidence of a duplicate-connection
                             // conflict for this peer — arm the storm-prevention
                             // cooldown (narrow: not on generic socket failures).
@@ -6114,10 +6259,18 @@ where
                                     &connection_arc,
                                 );
                                 if !accepted {
-                                    registry.clear_peer_capabilities(&peer_addr);
+                                    clear_peer_capabilities_if_not_other_live(
+                                        &registry,
+                                        &peer_addr,
+                                        connection_instance_id,
+                                    );
                                 }
                             } else {
-                                registry.clear_peer_capabilities(&peer_addr);
+                                clear_peer_capabilities_if_not_other_live(
+                                    &registry,
+                                    &peer_addr,
+                                    connection_instance_id,
+                                );
                             }
                             // Direct, local evidence of a duplicate-connection
                             // conflict for this peer — arm the storm-prevention
@@ -6164,13 +6317,23 @@ where
                                 );
                                 registry.note_tie_break_eviction(&peer_id);
                             }
-                            registry.clear_peer_capabilities(&peer_addr);
+                            clear_peer_capabilities_if_not_other_live(
+                                &registry,
+                                &peer_addr,
+                                connection_instance_id,
+                            );
                             false
                         }
                     }
                 }
             }
         };
+        // Admission complete (`finish_indexing_accepted_connection` succeeded or
+        // candidate was rejected). Release both the handshake permit and the
+        // unallowlisted active-connection reservation now.
+        drop(handshake_permit.take());
+        drop(unallowlisted_reservation);
+
         if keep_connection {
             crate::lifecycle::record_transport_event(
                 crate::lifecycle::TransportLifecycleEvent::InboundReady {
@@ -6191,6 +6354,7 @@ where
                     &peer_id,
                     claim_generation,
                     prior_projection,
+                    connection_instance_id,
                 )
                 .await;
             }

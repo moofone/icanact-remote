@@ -50,6 +50,7 @@ pub mod typed;
 
 use arc_swap::ArcSwap;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
@@ -197,9 +198,14 @@ impl PublicKey {
         hex::encode(&self.inner[..5])
     }
 
+    /// Try to convert to PeerId, validating Ed25519 curve membership.
+    pub fn try_to_peer_id(&self) -> Option<PeerId> {
+        PeerId::from_bytes(self.as_bytes()).ok()
+    }
+
     /// Convert to PeerId
     pub fn to_peer_id(&self) -> PeerId {
-        PeerId::from_bytes(self.as_bytes())
+        self.try_to_peer_id()
             .expect("GossipNodeId should always convert to valid PeerId")
     }
 }
@@ -222,6 +228,7 @@ impl std::fmt::Display for PublicKey {
     }
 }
 
+#[cfg(feature = "serde")]
 impl Serialize for PublicKey {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
@@ -238,6 +245,7 @@ impl Serialize for PublicKey {
     }
 }
 
+#[cfg(feature = "serde")]
 impl<'de> Deserialize<'de> for PublicKey {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
@@ -889,9 +897,15 @@ impl PeerId {
         })
     }
 
+    /// Try to convert to GossipNodeId, validating Ed25519 curve membership.
+    pub fn try_to_node_id(&self) -> Option<GossipNodeId> {
+        GossipNodeId::from_bytes(&self.0).ok()
+    }
+
     /// Convert to GossipNodeId (which is just an alias for PublicKey)
     pub fn to_node_id(&self) -> GossipNodeId {
-        GossipNodeId::from_bytes(&self.0).expect("PeerId should always be a valid GossipNodeId")
+        self.try_to_node_id()
+            .expect("PeerId should always be a valid GossipNodeId")
     }
 }
 
