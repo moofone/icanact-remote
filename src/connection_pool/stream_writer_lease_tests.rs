@@ -665,12 +665,9 @@ async fn registered_lease_notification() {
     .try_reply_lease(&budget, 32)
     .expect("lease admission");
     drop(lease);
-    tokio::time::timeout(
-        LOAD_TOLERANT_WAIT,
-        &mut lease_branch_observed,
-    )
-    .await
-    .expect("the lease notification must select its dedicated branch");
+    tokio::time::timeout(LOAD_TOLERANT_WAIT, &mut lease_branch_observed)
+        .await
+        .expect("the lease notification must select its dedicated branch");
     assert_eq!(
         wire_bytes.load(std::sync::atomic::Ordering::Acquire),
         wire_before_lease,
@@ -700,22 +697,16 @@ async fn registered_lease_notification() {
         frame
     };
     let mut received_ordinary = vec![0u8; ordinary_wire_len];
-    tokio::time::timeout(
-        LOAD_TOLERANT_WAIT,
-        peer.read_exact(&mut received_ordinary),
-    )
-    .await
-    .expect("parked owner must finish the ordinary frame first")
-    .expect("ordinary wire read");
+    tokio::time::timeout(LOAD_TOLERANT_WAIT, peer.read_exact(&mut received_ordinary))
+        .await
+        .expect("parked owner must finish the ordinary frame first")
+        .expect("ordinary wire read");
     assert_eq!(received_ordinary, ordinary_frame);
     let mut received_terminal = vec![0u8; terminal_wire_len];
-    tokio::time::timeout(
-        LOAD_TOLERANT_WAIT,
-        peer.read_exact(&mut received_terminal),
-    )
-    .await
-    .expect("the lease wake must produce the terminal frame")
-    .expect("terminal wire read");
+    tokio::time::timeout(LOAD_TOLERANT_WAIT, peer.read_exact(&mut received_terminal))
+        .await
+        .expect("the lease wake must produce the terminal frame")
+        .expect("terminal wire read");
     assert_eq!(received_terminal, terminal_frame);
 
     handle.shutdown();

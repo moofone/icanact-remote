@@ -545,6 +545,11 @@ impl WriteQueue {
         self.queue.pop()
     }
 
+    #[inline]
+    fn has_pending(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
     fn notify_space(&self) {
         self.space_notify.notify_one();
     }
@@ -575,6 +580,10 @@ struct StreamingQueue {
     try_push_state: AtomicUsize,
     /// Peer address used to construct the `ConnectionClosed` error on teardown.
     addr: SocketAddr,
+    /// Monotonic count of commands popped by the single IO consumer task.
+    /// Used with `OutboundStreamTracker` to retire producer-finished abort
+    /// suppressions once all chunks queued prior to the abort have drained.
+    popped_count: AtomicU64,
     #[cfg(test)]
     space_notification_count: AtomicUsize,
 }
@@ -602,6 +611,7 @@ impl StreamingQueue {
             closed: AtomicBool::new(false),
             try_push_state: AtomicUsize::new(0),
             addr,
+            popped_count: AtomicU64::new(0),
             #[cfg(test)]
             space_notification_count: AtomicUsize::new(0),
         })
@@ -736,7 +746,29 @@ impl StreamingQueue {
     }
 
     fn pop(&self) -> Option<StreamingCommand> {
-        self.queue.pop()
+        let cmd = self.queue.pop()?;
+        self.popped_count.fetch_add(1, Ordering::Relaxed);
+        Some(cmd)
+    }
+
+    #[inline]
+    fn popped_count(&self) -> u64 {
+        self.popped_count.load(Ordering::Relaxed)
+    }
+
+    /// Upper bound on how many commands may currently sit ahead of (or include)
+    /// any command already pushed before this observation: current queue length
+    /// plus any concurrent in-flight pushers that may occupy earlier FIFO slots.
+    #[inline]
+    fn queued_upper_bound(&self) -> usize {
+        let pushers = self.try_push_state.load(Ordering::Acquire) & STREAMING_QUEUE_PUSHERS;
+        self.queue.len().saturating_add(pushers)
+    }
+
+    #[inline]
+    fn is_drained_and_idle(&self) -> bool {
+        self.queue.is_empty()
+            && (self.try_push_state.load(Ordering::Acquire) & STREAMING_QUEUE_PUSHERS) == 0
     }
 
     #[inline]

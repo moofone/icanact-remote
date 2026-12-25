@@ -1,3 +1,7 @@
+/// Maximum encoded frame body size (64 KiB) allowed on the reserved
+/// `immediate_write_queue` control actor lane (`SWIM-P0-1`).
+pub const MAX_CONTROL_ACTOR_FRAME_BYTES: usize = 64 * 1024;
+
 /// Handle to send messages through a persistent connection - LOCK-FREE
 #[derive(Clone)]
 pub struct ConnectionHandle<T = ()> {
@@ -486,6 +490,19 @@ impl<T> ConnectionHandle<T> {
         )
     }
 
+    fn reject_oversize_control_frame(
+        &self,
+        fixed_header_len: usize,
+        payload_len: usize,
+    ) -> Result<()> {
+        let limit = self
+            .stream_handle
+            .as_ref()
+            .map(|h| h.max_message_size().min(MAX_CONTROL_ACTOR_FRAME_BYTES))
+            .unwrap_or(MAX_CONTROL_ACTOR_FRAME_BYTES);
+        framing::reject_oversize_for_inline_send(fixed_header_len, payload_len, limit)
+    }
+
     /// `WireKind::RawTell` control word for a `payload_len`-byte raw body,
     /// placed in the 16-byte inline header buffer the write queue takes
     /// (4 bytes used). Same size and cost as the bare length it replaces.
@@ -813,6 +830,45 @@ impl<T> ConnectionHandle<T> {
         let header =
             crate::framing::try_write_actor_tell_header(actor_id, type_hash, payload.len())?;
         self.write_header_and_payload_control_inline_nonblocking(header, 16, payload)
+    }
+
+    /// Tell an actor over the reserved immediate control lane (`immediate_write_queue`).
+    ///
+    /// Bounded to frames `<= 64 KiB` (`MAX_CONTROL_ACTOR_FRAME_BYTES`) so
+    /// latency-critical control-plane traffic (such as SWIM `Ping`/`Ack`/
+    /// `PingReq`/`Left`) never blocks behind saturated ordinary `write_queue`
+    /// data traffic (`SWIM-P0-1`).
+    pub async fn tell_control_actor_frame(
+        &self,
+        actor_id: u64,
+        type_hash: u32,
+        payload: bytes::Bytes,
+    ) -> Result<()> {
+        self.reject_oversize_control_frame(framing::ACTOR_TELL_HEADER_LEN, payload.len())?;
+        let header =
+            crate::framing::try_write_actor_tell_header(actor_id, type_hash, payload.len())?;
+        self.stream_handle()?
+            .write_header_and_payload_control_inline_immediate(header, 16, payload)
+            .await
+    }
+
+    /// Non-blocking variant of [`Self::tell_control_actor_frame`] backed by
+    /// `immediate_write_queue`.
+    ///
+    /// Returns `GossipError::WriteQueueFull` only if the reserved immediate
+    /// control lane itself is full, independent of ordinary `write_queue`
+    /// saturation (`SWIM-P0-1`).
+    pub fn try_tell_control_actor_frame(
+        &self,
+        actor_id: u64,
+        type_hash: u32,
+        payload: bytes::Bytes,
+    ) -> Result<()> {
+        self.reject_oversize_control_frame(framing::ACTOR_TELL_HEADER_LEN, payload.len())?;
+        let header =
+            crate::framing::try_write_actor_tell_header(actor_id, type_hash, payload.len())?;
+        self.stream_handle()?
+            .write_header_and_payload_control_inline_immediate_nonblocking(header, 16, payload)
     }
 
     /// Ask an actor using the direct actor frame envelope (MessageType::ActorAsk).
@@ -1670,38 +1726,9 @@ impl<T> ConnectionHandle<T> {
         Ok(handles)
     }
 
-    /// Zero-copy vectored write for header + payload in single syscall
-    /// This eliminates the need to copy payload data into frame buffer
-    pub async fn write_bytes_vectored<const N: usize>(
-        &self,
-        header: [u8; N],
-        payload: bytes::Bytes,
-    ) -> Result<()> {
-        if let Some(stream_handle) = self.stream_handle.as_ref() {
-            stream_handle.write_bytes_vectored(header, payload).await
-        } else {
-            Err(GossipError::Network(std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                format!("connection {} has no writer path", self.addr),
-            )))
-        }
-    }
-
     /// Abort a V5 stream without delivering its partial payload.
     pub async fn abort_stream(&self, stream_id: u32, reason: u32) -> Result<()> {
         self.stream_handle()?.abort_stream(stream_id, reason).await
-    }
-
-    /// Send owned chunks without copying - optimal for streaming large messages
-    pub fn write_owned_chunks(&self, chunks: Vec<bytes::Bytes>) -> Result<()> {
-        if let Some(stream_handle) = self.stream_handle.as_ref() {
-            stream_handle.write_owned_chunks(chunks)
-        } else {
-            Err(GossipError::Network(std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                format!("connection {} has no writer path", self.addr),
-            )))
-        }
     }
 }
 

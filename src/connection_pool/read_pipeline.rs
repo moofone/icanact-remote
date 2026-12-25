@@ -293,13 +293,14 @@ mod read_pipeline_tests {
     /// working immediately afterward (a following frame reads cleanly).
     #[tokio::test]
     async fn slow_progressing_stream_survives_reaper_ticks_and_connection_keeps_working() {
-        const STRIDE: usize = 8;
+        const STRIDE: usize = crate::protocol::MIN_V5_MULTI_CHUNK_STRIDE;
         const CHUNKS: u32 = 4;
         let stream_id = 41u32;
         let total_size = STRIDE as u32 * CHUNKS;
 
-        let (mut writer, mut reader) = tokio::io::duplex(4096);
-        let ctx = test_read_context(9100);
+        let (mut writer, mut reader) = tokio::io::duplex(STRIDE * 2);
+        let mut ctx = test_read_context(9100);
+        ctx.max_message_size = STRIDE * 2;
         let mut state = super::ReadState::new();
         let mut streams = crate::protocol::StreamingState::new();
 
@@ -1106,6 +1107,7 @@ fn reserve_v5_stream_payload(
     meta: &[u8],
     streaming_state: &mut crate::protocol::StreamingState,
     pool: Arc<crate::AlignedBytesPool>,
+    max_message_size: usize,
 ) -> Result<Option<crate::protocol::StreamChunkReservation>> {
     let meta_len = stream_meta_len(kind).expect("stream kind has metadata");
     let payload_len = body_len.checked_sub(meta_len).ok_or_else(|| {
@@ -1121,7 +1123,7 @@ fn reserve_v5_stream_payload(
             let total_size = u32::from_be_bytes(meta[8..12].try_into().unwrap()) as u64;
             let actor_id = u64::from_be_bytes(meta[12..20].try_into().unwrap());
             let type_hash = u32::from_be_bytes(meta[20..24].try_into().unwrap());
-            streaming_state.begin_v5_stream_or_discard(
+            streaming_state.begin_v5_stream_or_discard_with_max_message_size(
                 crate::StreamHeader {
                     stream_id,
                     total_size,
@@ -1134,13 +1136,14 @@ fn reserve_v5_stream_payload(
                 pool,
                 false,
                 payload_len,
+                max_message_size,
             )
         }
         crate::framing::WireKind::StreamResponseStart => {
             let stream_id = u32::from_be_bytes(meta[..4].try_into().unwrap()) as u64;
             let correlation_id = u32::from_be_bytes(meta[4..8].try_into().unwrap());
             let total_size = u32::from_be_bytes(meta[8..12].try_into().unwrap()) as u64;
-            streaming_state.begin_v5_stream_or_discard(
+            streaming_state.begin_v5_stream_or_discard_with_max_message_size(
                 crate::StreamHeader {
                     stream_id,
                     total_size,
@@ -1153,6 +1156,7 @@ fn reserve_v5_stream_payload(
                 pool,
                 true,
                 payload_len,
+                max_message_size,
             )
         }
         crate::framing::WireKind::StreamData | crate::framing::WireKind::StreamResponseData => {
@@ -1474,6 +1478,7 @@ where
                     &meta[..*meta_len],
                     streaming_state,
                     ctx.aligned_pool.clone(),
+                    ctx.max_message_size,
                 )?;
                 *state = stream_payload_state(reservation, *body_len, *meta_len);
                 Poll::Ready(Ok(ReadPollResult {
