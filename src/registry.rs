@@ -99,42 +99,62 @@ fn stable_concurrent_location_wins(
     candidate.local_registration_time > existing.local_registration_time
 }
 
-#[inline]
-fn stable_concurrent_removal_wins(
-    removing_node_id: &crate::GossipNodeId,
-    removal_clock: &crate::VectorClock,
-    existing: &RemoteActorLocation,
-) -> bool {
-    use std::cmp::Ordering;
-
-    // Stable total order for concurrent removal vs existing state.
-    // Compare vector-clocks by their sorted representation first, then node IDs.
-    // (VectorClock::to_vec is stable-sorted by GossipNodeId.)
-    match removal_clock.to_vec().cmp(&existing.vector_clock.to_vec()) {
-        Ordering::Greater => true,
-        Ordering::Less => false,
-        Ordering::Equal => removing_node_id > &existing.node_id,
-    }
-}
-
 /// Distinguishes why local-actor self-heal was invoked so reflected steady-state
 /// equal-clock gossip does not trigger a feedback loop, while an equal-clock
-/// `ActorRemoved` still re-asserts the live actor.
+/// `ActorRemoved` or a third-party `ActorAdded` hijack still re-asserts the live
+/// actor immediately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelfHealKind {
     Removal,
     ReflectedActor,
+    ThirdPartyHijack,
 }
 
 /// Maximum jump allowed when healing `local_clock_floor` from a remote peer's
-/// observed vector clock for our own node ID (24 hours in nanoseconds). Bounds
-/// self-clock healing so a misbehaving peer cannot saturate `local_clock_floor`
-/// near `u64::MAX`.
+/// observed timestamp (24 hours in nanoseconds). Bounds both inbound claim
+/// acceptance and self-clock healing so a misbehaving peer cannot install
+/// unhealable future tombstones or saturate `local_clock_floor` near `u64::MAX`.
 const MAX_SELF_CLOCK_HEAL_JUMP_NS: u64 = 86_400_000_000_000;
 
-/// Ceiling above which remote vector-clock components are treated as untrusted
-/// saturation values and ignored during self-clock healing / local re-assertion.
+/// Ceiling above which remote timestamps are treated as untrusted saturation
+/// values and rejected.
 const MAX_SAFE_VECTOR_CLOCK_VALUE: u64 = u64::MAX - 1_000_000_000;
+
+/// Verify the cryptographic signature and address binding of an inbound
+/// `ActorAdded` claim. Called ONLY after the cheap `O(1)` wall-cap and
+/// `ordering_key()` pre-checks indicate the claim would mutate state.
+#[inline]
+fn verify_inbound_add_claim(
+    name: &str,
+    location: &RemoteActorLocation,
+    wire_addr: SocketAddr,
+    resolved_addr: SocketAddr,
+    owner_is_sender: bool,
+) -> bool {
+    let stamp = &location.claim_stamp;
+    if stamp.is_removed {
+        return false;
+    }
+    if stamp.owner_node_id != location.node_id || location.peer_id.to_node_id() != location.node_id
+    {
+        return false;
+    }
+    if stamp.is_signed() {
+        let addr_to_check = if owner_is_sender {
+            wire_addr
+        } else {
+            resolved_addr
+        };
+        if !stamp.matches_addr(addr_to_check) {
+            return false;
+        }
+        return stamp.verify_signature(name);
+    }
+    // Unsigned claims (`signature == [0u8; 64]`) are NEVER accepted from a
+    // third-party relay (`!owner_is_sender`). Direct 1-hop owners are already
+    // authenticated by mTLS (`sender_peer_id == location.peer_id`).
+    owner_is_sender
+}
 
 #[inline]
 fn owner_recovery_wins_tombstone(
@@ -144,22 +164,32 @@ fn owner_recovery_wins_tombstone(
     owner_restart_authenticated: bool,
     current_session_epoch: Option<u64>,
 ) -> bool {
-    let owner_clock = location.vector_clock.get(&location.node_id);
-    let tombstone_owner_clock = tombstone.vector_clock.get(&location.node_id);
+    let incoming = &location.claim_stamp;
+    let tomb = &tombstone.claim_stamp;
+    let same_owner =
+        tombstone.owner_node_id == Some(location.node_id) || tomb.owner_node_id == location.node_id;
 
-    // Causal forward progress by the actor's own owner:
-    // - Direct owner traffic with a strictly higher owner clock always wins
-    //   regardless of tombstone kind.
-    // - Multi-hop relayed traffic with a strictly higher owner clock also wins
-    //   when the tombstone explicitly belongs to this same owner (e.g. a
-    //   PeerDeath tombstone carrying an orthogonal observer component
-    //   `{ owner: c1, observer: 1 }` vs the owner's newer `{ owner: c2 }`
-    //   with `c2 > c1`).
-    if owner_clock > tombstone_owner_clock {
-        if location.peer_id == *sender_peer_id {
+    // A third-party PeerDeath reap is ALWAYS superseded by any valid
+    // owner-signed ActorAdded from a new `boot_id` or strictly newer
+    // `(wall_time_ns, seq)` across both 1-hop AND multi-hop relays
+    // (`REM-REG-P1-04`).
+    if tombstone.kind == TombstoneKind::PeerDeath && same_owner {
+        if incoming.is_signed()
+            && incoming.boot_id != [0u8; 16]
+            && tomb.boot_id != [0u8; 16]
+            && incoming.boot_id != tomb.boot_id
+        {
             return true;
         }
-        if tombstone_owner_clock > 0 && tombstone.owner_node_id == Some(location.node_id) {
+        if (incoming.wall_time_ns, incoming.seq) > (tomb.wall_time_ns, tomb.seq) {
+            return true;
+        }
+    }
+
+    // Strictly newer `(wall_time_ns, seq)` by the actor's own owner beats any
+    // tombstone across all hops.
+    if same_owner && (incoming.wall_time_ns, incoming.seq) > (tomb.wall_time_ns, tomb.seq) {
+        if location.peer_id == *sender_peer_id || incoming.is_signed() {
             return true;
         }
     }
@@ -168,30 +198,20 @@ fn owner_recovery_wins_tombstone(
         return false;
     }
 
-    // Equal owner-clock recovery (no restart): retains established
+    // Equal `(wall_time_ns, seq)` recovery (no restart): retains established
     // compatibility for transient disconnects against observer PeerDeath
     // tombstones, while still rejecting equal-clock replays against explicit
     // unregistrations.
-    if owner_clock == tombstone_owner_clock && tombstone.kind == TombstoneKind::PeerDeath {
+    if (incoming.wall_time_ns, incoming.seq) == (tomb.wall_time_ns, tomb.seq)
+        && tombstone.kind == TombstoneKind::PeerDeath
+    {
         return true;
     }
 
-    // Below this point the owner's clock component is <= the tombstone's
-    // (the reset-clock-after-restart shape, e.g. backward wall-clock step or
-    // pre-HLC peer). Bypassing the tombstone here requires BOTH:
-    //
-    // - `owner_restart_authenticated`: durable evidence
-    //   (`PeerInfo::session_restart_confirmed`) that a genuine sequence-reset
-    //   restart was actually observed for this exact, currently-authenticated
-    //   session -- never a replay, routine reconnect, or non-current socket.
-    // - A PRIOR-session tombstone (`owner_session_epoch != Some(current_epoch)`)
-    //   of known kind (`PeerDeath` or `ExplicitUnregister`). A clean service
-    //   shutdown explicitly unregisters its actors before exiting and then
-    //   re-registers them after restarting under the same `PeerId`; blocking
-    //   that on a confirmed new session strands lookups for the full 2-hour
-    //   tombstone TTL. By contrast, an explicit unregister recorded DURING
-    //   THIS SAME session is never bypassed by a lower-clock replay, and
-    //   `TombstoneKind::Unknown` remains fail-closed.
+    // Below this point the owner's stamp is <= the tombstone's (e.g. backward
+    // wall-clock step across restart). Bypassing requires BOTH authenticated
+    // restart evidence on the current session AND a prior-session tombstone of
+    // known kind (`PeerDeath` or `ExplicitUnregister`).
     if owner_restart_authenticated {
         let recorded_in_current_session = current_session_epoch
             .is_some_and(|epoch| epoch != 0 && tombstone.owner_session_epoch == Some(epoch));
@@ -1060,7 +1080,7 @@ pub trait PeerLivenessHandler: Send + Sync {
     ) -> BoxFuture<'_, ()>;
 }
 
-/// Registry change types for delta tracking with vector clocks
+/// Registry change types for delta tracking with fixed-size owner-signed stamps
 #[derive(Archive, RkyvSerialize, RkyvDeserialize, Debug, Clone)]
 #[repr(u8)]
 pub enum RegistryChange {
@@ -1073,7 +1093,7 @@ pub enum RegistryChange {
     /// Actor was removed
     ActorRemoved {
         name: String,
-        vector_clock: crate::VectorClock,
+        claim_stamp: crate::ActorClaimStamp,
         removing_node_id: crate::GossipNodeId, // Node that performed the removal
         priority: RegistrationPriority,
     } = 1,
@@ -2167,7 +2187,7 @@ pub enum TombstoneKind {
 
 #[derive(Debug, Clone)]
 pub struct RemovedActorTombstone {
-    pub vector_clock: crate::VectorClock,
+    pub claim_stamp: crate::ActorClaimStamp,
     pub removed_at: u64,
     /// Monotonic local creation time for tombstone retention/expiry, immune to
     /// NTP wall-clock steps.
@@ -2189,49 +2209,49 @@ impl RemovedActorTombstone {
     /// an observer, not the owner itself. Use `new_explicit_unregister` for
     /// a deliberate removal the owner itself requested.
     #[allow(dead_code)]
-    fn new(vector_clock: crate::VectorClock) -> Self {
-        Self::with_kind_and_owner(vector_clock, TombstoneKind::PeerDeath, None)
+    fn new(claim_stamp: crate::ActorClaimStamp) -> Self {
+        Self::with_kind_and_owner(claim_stamp, TombstoneKind::PeerDeath, None)
     }
 
     pub(crate) fn new_with_owner(
-        vector_clock: crate::VectorClock,
+        claim_stamp: crate::ActorClaimStamp,
         owner_node_id: crate::GossipNodeId,
     ) -> Self {
-        Self::with_kind_and_owner(vector_clock, TombstoneKind::PeerDeath, Some(owner_node_id))
+        Self::with_kind_and_owner(claim_stamp, TombstoneKind::PeerDeath, Some(owner_node_id))
     }
 
     #[allow(dead_code)]
-    fn new_explicit_unregister(vector_clock: crate::VectorClock) -> Self {
-        Self::with_kind_and_owner(vector_clock, TombstoneKind::ExplicitUnregister, None)
+    fn new_explicit_unregister(claim_stamp: crate::ActorClaimStamp) -> Self {
+        Self::with_kind_and_owner(claim_stamp, TombstoneKind::ExplicitUnregister, None)
     }
 
     fn new_explicit_unregister_by_owner(
-        vector_clock: crate::VectorClock,
+        claim_stamp: crate::ActorClaimStamp,
         owner_node_id: crate::GossipNodeId,
     ) -> Self {
         Self::with_kind_and_owner(
-            vector_clock,
+            claim_stamp,
             TombstoneKind::ExplicitUnregister,
             Some(owner_node_id),
         )
     }
 
     fn with_kind_and_owner(
-        vector_clock: crate::VectorClock,
+        claim_stamp: crate::ActorClaimStamp,
         kind: TombstoneKind,
         owner_node_id: Option<crate::GossipNodeId>,
     ) -> Self {
-        Self::with_kind_owner_and_epoch(vector_clock, kind, owner_node_id, None)
+        Self::with_kind_owner_and_epoch(claim_stamp, kind, owner_node_id, None)
     }
 
     fn with_kind_owner_and_epoch(
-        vector_clock: crate::VectorClock,
+        claim_stamp: crate::ActorClaimStamp,
         kind: TombstoneKind,
         owner_node_id: Option<crate::GossipNodeId>,
         owner_session_epoch: Option<u64>,
     ) -> Self {
         Self {
-            vector_clock,
+            claim_stamp,
             removed_at: current_timestamp(),
             removed_at_instant: Instant::now(),
             kind,
@@ -2241,33 +2261,21 @@ impl RemovedActorTombstone {
     }
 }
 
-/// Classifies an incoming `RegistryChange::ActorRemoved`'s tombstone kind
-/// from information available BEFORE the removal is applied -- callers must
-/// capture `owner_node_id` ahead of any mutation that could remove the
-/// `known_actors` entry being classified.
+/// Classifies an incoming `RegistryChange::ActorRemoved` into a `TombstoneKind`.
 ///
-/// `owner_node_id` is the actor's CURRENTLY KNOWN owner; only call this when
-/// `known_actors` actually has an entry for the actor being removed. When it
-/// does not -- either because the actor was never known here at all, or
-/// because an earlier removal already deleted it -- there is no owner
-/// evidence to classify from, and the caller must decide the tombstone kind
-/// some other way rather than calling this (see the two very different call
-/// sites this distinction matters at in `apply_delta_from`).
-///
-/// `removing_node_id` is the wire-claimed reporter of the removal.
-/// `removing_node_id == owner_node_id` means the actor's own owner reported
-/// its own removal -- a deliberate `unregister_actor` decision propagating
-/// through gossip -- classified `ExplicitUnregister`. A DIFFERENT reporter is
-/// a third party (an observer reaping a peer it believes is dead) classified
-/// `PeerDeath`.
-fn tombstone_kind_for_removal(
-    owner_node_id: crate::GossipNodeId,
-    removing_node_id: crate::GossipNodeId,
-) -> TombstoneKind {
-    if owner_node_id == removing_node_id {
+/// SECURITY (`REMOTE-P0-2`): an `ActorRemoved` is classified
+/// `TombstoneKind::ExplicitUnregister` **ONLY** when it carries a valid
+/// Ed25519 signature (`is_removed == true`) from the actor's owner (`owner_node_id`).
+/// Unsigned third-party observer reaps can NEVER be classified as
+/// `ExplicitUnregister`.
+#[inline]
+fn tombstone_kind_for_removal(owner_signed_unregister: bool, known_owner: bool) -> TombstoneKind {
+    if owner_signed_unregister {
         TombstoneKind::ExplicitUnregister
-    } else {
+    } else if known_owner {
         TombstoneKind::PeerDeath
+    } else {
+        TombstoneKind::Unknown
     }
 }
 
@@ -2422,6 +2430,10 @@ pub struct GossipState {
     /// reset outbound sync progress (`last_sent_sequence`, `consecutive_deltas`)
     /// when a restarted process connects even if its prior `last_sequence` was 0.
     pub(crate) peer_last_boot_id: HashMap<SocketAddr, crate::handshake::RemoteBootId>,
+    /// Bounded LRU mirror of `peer_last_boot_id` keyed by `PeerId` (`REM-REG-P1-04`)
+    /// so a restarted peer dialing from a new ephemeral source port or container IP
+    /// is still immediately recognized as a new `RemoteBootId`.
+    pub(crate) peer_last_boot_id_by_peer: LruCache<crate::PeerId, crate::handshake::RemoteBootId>,
     /// Per-local-actor self-heal cooldown timestamps to prevent repeated
     /// incoming frames from causing a per-packet broadcast storm.
     last_self_heal_at: HashMap<String, Instant>,
@@ -2854,14 +2866,13 @@ impl GossipState {
 
     /// Bytes charged for one metadata-stripped compact name-bearing record in
     /// `encode_outbound_gossip_for_inline_limit`. Accounts for `name` serialized
-    /// twice (`2 * name.len()`), `address`, `vector_clock` entries (~48B each),
+    /// twice (`2 * name.len()`), `address`, fixed-size `ActorClaimStamp` (~152B),
     /// and ~160B fixed `rkyv` entry overhead.
     fn compact_stripped_record_charge(name: &str, location: &RemoteActorLocation) -> usize {
         name.len()
             .saturating_mul(2)
             .saturating_add(location.address.len())
-            .saturating_add(location.vector_clock.len().saturating_mul(48))
-            .saturating_add(160)
+            .saturating_add(312)
     }
 
     /// Bytes charged for one retained record (metadata-stripped compact charge
@@ -3900,11 +3911,17 @@ pub struct GossipRegistry<T = ()> {
     pub(crate) tie_break_evictions: Arc<AtomicU64>,
     /// Inbound `Response`/`AskNack` frames that matched no pending ask slot.
     pub(crate) unmatched_responses: Arc<AtomicU64>,
-    /// Monotonic nanosecond-seeded floor for this node's own `VectorClock`
-    /// component so a cleanly restarted process reusing the same `PeerId`
-    /// naturally emits clocks strictly greater than pre-restart tombstones
+    /// Monotonic nanosecond-seeded floor for this node's own `ActorClaimStamp`
+    /// timestamps so a cleanly restarted process reusing the same `PeerId`
+    /// naturally emits stamps strictly greater than pre-restart tombstones
     /// across all hops (1-hop and multi-hop relays alike).
     local_clock_floor: Arc<AtomicU64>,
+    /// Monotonic per-registry sequence counter embedded in every signed
+    /// `ActorClaimStamp`.
+    local_claim_seq: Arc<AtomicU64>,
+    /// Local Ed25519 identity keypair used to sign `ActorClaimStamp` records
+    /// for locally hosted actors and explicit unregistrations.
+    signing_keypair: Arc<crate::KeyPair>,
 
     // Callback slots. Delivery reads these lock-free (`load`/`load_full`
     // snapshots); they are WRITTEN only through the registration boundary
@@ -4028,6 +4045,8 @@ impl<T> Clone for GossipRegistry<T> {
             tie_break_evictions: self.tie_break_evictions.clone(),
             unmatched_responses: self.unmatched_responses.clone(),
             local_clock_floor: self.local_clock_floor.clone(),
+            local_claim_seq: self.local_claim_seq.clone(),
+            signing_keypair: self.signing_keypair.clone(),
             actor_message_handler: self.actor_message_handler.clone(),
             actor_tell_handler_sync: self.actor_tell_handler_sync.clone(),
             actor_tell_handler_sync_context: self.actor_tell_handler_sync_context.clone(),
@@ -4252,12 +4271,12 @@ impl<T: 'static> GossipRegistry<T> {
             },
             RegistryChange::ActorRemoved {
                 name,
-                vector_clock,
+                claim_stamp,
                 removing_node_id,
                 ..
             } => RegistryChange::ActorRemoved {
                 name: name.clone(),
-                vector_clock: vector_clock.clone(),
+                claim_stamp: *claim_stamp,
                 removing_node_id: *removing_node_id,
                 priority: RegistrationPriority::Normal,
             },
@@ -4287,15 +4306,12 @@ impl<T: 'static> GossipRegistry<T> {
         config.validate_and_normalize()?;
 
         // Use public key from config (required for TLS identity)
-        let peer_id = config
-            .key_pair
-            .as_ref()
-            .ok_or_else(|| {
-                GossipError::InvalidConfig(
-                    "GossipConfig.key_pair is required for TLS-only mode".to_owned(),
-                )
-            })?
-            .peer_id();
+        let signing_keypair = Arc::new(config.key_pair.clone().ok_or_else(|| {
+            GossipError::InvalidConfig(
+                "GossipConfig.key_pair is required for TLS-only mode".to_owned(),
+            )
+        })?);
+        let peer_id = signing_keypair.peer_id();
 
         let boot_id = crate::handshake::RemoteBootId::new();
         info!(
@@ -4349,6 +4365,10 @@ impl<T: 'static> GossipRegistry<T> {
                 pending_outbound_gossip: HashMap::new(),
                 peer_outbound_sync_generation: HashMap::new(),
                 peer_last_boot_id: HashMap::new(),
+                peer_last_boot_id_by_peer: LruCache::new(
+                    NonZeroUsize::new(config.known_peers_capacity)
+                        .unwrap_or(NonZeroUsize::new(10_000).unwrap()),
+                ),
                 last_self_heal_at: HashMap::new(),
                 compact_admission_bytes: GossipRegistry::<()>::GOSSIP_MESSAGE_SIZE_SLACK,
                 compact_charge_by_name: HashMap::new(),
@@ -4414,6 +4434,8 @@ impl<T: 'static> GossipRegistry<T> {
             local_clock_floor: Arc::new(std::sync::atomic::AtomicU64::new(
                 crate::current_timestamp_nanos(),
             )),
+            local_claim_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            signing_keypair,
             actor_message_handler: Arc::new(ArcSwapOption::empty()),
             actor_tell_handler_sync: Arc::new(ArcSwapOption::empty()),
             actor_tell_handler_sync_context: Arc::new(ArcSwapOption::empty()),
@@ -5807,8 +5829,13 @@ impl<T: 'static> GossipRegistry<T> {
             // tombstone-recovery exemption may fire for this session.
             peer_info.session_restart_confirmed = false;
             if let Some(new_boot_id) = connection_instance.remote_boot_id {
-                let prev_boot_id = state.peer_last_boot_id.insert(peer_addr, new_boot_id);
-                if prev_boot_id.is_some_and(|prev| prev != new_boot_id) {
+                let prev_addr_boot = state.peer_last_boot_id.insert(peer_addr, new_boot_id);
+                let prev_peer_boot = state
+                    .peer_last_boot_id_by_peer
+                    .put(peer_id.clone(), new_boot_id);
+                let boot_changed = prev_addr_boot.is_some_and(|prev| prev != new_boot_id)
+                    || prev_peer_boot.is_some_and(|prev| prev != new_boot_id);
+                if boot_changed {
                     peer_info.session_restart_confirmed = true;
                     peer_info.last_sent_sequence = 0;
                     peer_info.consecutive_deltas = 0;
@@ -5819,6 +5846,24 @@ impl<T: 'static> GossipRegistry<T> {
                     *sync_gen = sync_gen.saturating_add(1);
                     if let Some(pending) = state.pending_outbound_gossip.get_mut(&peer_addr) {
                         pending.invalidated = true;
+                    }
+                    // Also mirror restart confirmation and reset outbound sync on
+                    // sibling aliases for the same PeerId (e.g. a dialable bind addr
+                    // while Boot 2 connected from a new ephemeral source port).
+                    let sibling_addrs: Vec<SocketAddr> = state
+                        .peers
+                        .iter()
+                        .filter(|(addr, info)| **addr != peer_addr && info.node_id == Some(node_id))
+                        .map(|(addr, _)| *addr)
+                        .collect();
+                    for sib_addr in sibling_addrs {
+                        if let Some(sib) = state.peers.get_mut(&sib_addr) {
+                            sib.session_restart_confirmed = true;
+                            sib.last_sent_sequence = 0;
+                            sib.consecutive_deltas = 0;
+                        }
+                        state.peer_last_boot_id.insert(sib_addr, new_boot_id);
+                        state.reset_peer_outbound_sync(sib_addr);
                     }
                 }
             }
@@ -8364,11 +8409,16 @@ impl<T: 'static> GossipRegistry<T> {
     pub async fn register_actor_replacing_known(
         &self,
         name: String,
-        location: RemoteActorLocation,
+        mut location: RemoteActorLocation,
     ) -> Result<()> {
         if let Some((_, known_location)) = self.actor_state.known_actors.remove_sync(name.as_str())
         {
-            location.vector_clock.merge(&known_location.vector_clock);
+            let bounded_known_wall = known_location
+                .claim_stamp
+                .wall_time_ns
+                .min(Self::self_clock_wall_cap());
+            location.claim_stamp.wall_time_ns =
+                location.claim_stamp.wall_time_ns.max(bounded_known_wall);
             self.actor_state.mark_routing_changed_for_actor(&name);
             let mut gossip_state = self.gossip_state.lock().await;
             gossip_state.release_actor_admission(&name);
@@ -8444,80 +8494,48 @@ impl<T: 'static> GossipRegistry<T> {
             return Err(GossipError::ActorAlreadyExists(name));
         }
 
-        // Increment vector clock before insertion for atomicity of "this write".
-        // Fit/charge checks run after this so a merged tombstone clock is part
-        // of the encoded record and the compact admission occupancy.
-        let base_location = location.clone();
+        // Stamp and sign the location before insertion so the signed fixed-size
+        // `ActorClaimStamp` dominates any local/tombstone timestamp (bounded by
+        // `self_clock_wall_cap`) and is accounted for in solo-frame / compact checks.
         let previous_tombstone = self
             .actor_state
             .removed_actors
             .read_sync(name.as_str(), |_, tombstone| tombstone.clone());
-        let mut bounded_self_cap = self.local_clock_floor.load(Ordering::Acquire);
-        let tombstone_self_clock = previous_tombstone
+        let wall_cap = Self::self_clock_wall_cap();
+        let tombstone_wall = previous_tombstone
             .as_ref()
-            .map(|t| t.vector_clock.get(&self_node_id))
+            .map(|t| t.claim_stamp.wall_time_ns)
             .unwrap_or(0);
-        if let Some(tombstone) = previous_tombstone.as_ref() {
-            self.observe_remote_self_clock(tombstone_self_clock);
-            bounded_self_cap = self.local_clock_floor.load(Ordering::Acquire);
-            location.vector_clock.merge_bounded(
-                &tombstone.vector_clock,
-                self_node_id,
-                bounded_self_cap,
-                MAX_SAFE_VECTOR_CLOCK_VALUE,
-            );
+        if tombstone_wall > 0 && tombstone_wall <= wall_cap {
+            self.observe_remote_self_clock(tombstone_wall);
         }
-        let next_local_self_clock = if location.node_id == self_node_id {
-            let next_clock = self.next_local_clock(location.vector_clock.get(&self_node_id));
-            location.vector_clock.advance_to(self_node_id, next_clock);
-            Some(next_clock)
+        let min_wall =
+            location
+                .claim_stamp
+                .wall_time_ns
+                .min(wall_cap)
+                .max(if tombstone_wall <= wall_cap {
+                    tombstone_wall
+                } else {
+                    0
+                });
+        let parsed_addr = canonical_wire_addr(&name, &location.address);
+        if location.node_id == self_node_id {
+            location.claim_stamp = self.sign_local_actor_add(&name, parsed_addr, min_wall);
         } else {
-            location.vector_clock.increment(location.node_id);
-            None
-        };
-
-        let build_fallback_location = || {
-            let fallback = base_location.clone();
-            if let Some(next_clock) = next_local_self_clock {
-                let capped_tombstone_self = tombstone_self_clock.min(bounded_self_cap);
-                let target_clock = next_clock.max(capped_tombstone_self.saturating_add(1));
-                fallback.vector_clock.advance_to(self_node_id, target_clock);
-            } else {
-                fallback.vector_clock.increment(fallback.node_id);
-            }
-            fallback
-        };
-
-        // A single record must fit one gossip frame. If merging foreign
-        // tombstone keys bloated the vector clock past the solo-frame limit,
-        // fall back to advancing only our own component (mirroring
-        // `reassert_local_actor_against_clock`).
-        let mut used_tombstone_fallback = false;
-        if let Err(err) = self.ensure_solo_change_fits(&name, &location) {
-            if previous_tombstone.is_some() {
-                let fallback = build_fallback_location();
-                self.ensure_solo_change_fits(&name, &fallback)?;
-                location = fallback;
-                used_tombstone_fallback = true;
-            } else {
-                return Err(err);
-            }
+            let wall_time_ns = self.next_local_clock(min_wall);
+            let seq = self.next_claim_seq();
+            location.claim_stamp.wall_time_ns = wall_time_ns;
+            location.claim_stamp.seq = seq;
+            location.claim_stamp.boot_id = *self.boot_id.as_bytes();
+            location.claim_stamp.is_removed = false;
         }
-        // Pre-validate fallback outside `gossip_state` lock so we never run
-        // `rkyv::to_bytes` inside the mutex critical section.
-        let validated_fallback = if previous_tombstone.is_some() && !used_tombstone_fallback {
-            let fallback = build_fallback_location();
-            Some(
-                self.ensure_solo_change_fits(&name, &fallback)
-                    .map(|()| fallback),
-            )
-        } else {
-            None
-        };
+
+        // A single record must fit one gossip frame.
+        self.ensure_solo_change_fits(&name, &location)?;
 
         // Charge compact admission, insert, and enqueue the gossip change in
-        // one critical section. The previous check-then-insert window let two
-        // registers pass a cloned snapshot encode and then both commit.
+        // one critical section.
         let should_trigger_immediate = {
             let mut gossip_state = self.gossip_state.lock().await;
 
@@ -8529,23 +8547,11 @@ impl<T: 'static> GossipRegistry<T> {
             {
                 return Err(GossipError::ActorAlreadyExists(name));
             }
-            if let Err(err) = gossip_state.try_charge_compact_snapshot(
+            gossip_state.try_charge_compact_snapshot(
                 &name,
                 &location,
                 self.config.max_message_size,
-            ) {
-                if let Some(fallback_result) = validated_fallback {
-                    let fallback = fallback_result?;
-                    gossip_state.try_charge_compact_snapshot(
-                        &name,
-                        &fallback,
-                        self.config.max_message_size,
-                    )?;
-                    location = fallback;
-                } else {
-                    return Err(err);
-                }
-            }
+            )?;
 
             if self
                 .actor_state
@@ -8672,24 +8678,24 @@ impl<T: 'static> GossipRegistry<T> {
                 gossip_state.release_compact_snapshot(name);
                 gossip_state.last_self_heal_at.remove(name);
 
-                // Create a new vector clock for the removal with proper causality
-                let removal_clock = location.vector_clock.clone();
-                let next_clock = self.next_local_clock(removal_clock.get(&self_node_id));
-                removal_clock.advance_to(self_node_id, next_clock);
+                // Sign an owner-authenticated ExplicitUnregister stamp strictly
+                // advancing past the removed actor's stamp.
+                let removal_stamp =
+                    self.sign_local_actor_remove(name, location.claim_stamp.wall_time_ns);
                 // This node is explicitly unregistering its OWN actor -- a
                 // deliberate decision, never to be silently undone by a
                 // later restart-looking session (see `TombstoneKind`).
                 let _ = self.actor_state.removed_actors.upsert_sync(
                     name.to_string(),
                     RemovedActorTombstone::new_explicit_unregister_by_owner(
-                        removal_clock.clone(),
+                        removal_stamp,
                         self_node_id,
                     ),
                 );
 
                 let change = RegistryChange::ActorRemoved {
                     name: name.to_string(),
-                    vector_clock: removal_clock,
+                    claim_stamp: removal_stamp,
                     removing_node_id: self_node_id,
                     priority: location.priority,
                 };
@@ -9030,11 +9036,22 @@ impl<T: 'static> GossipRegistry<T> {
                         mut location,
                         priority,
                     } => {
+                        let wall_cap = Self::self_clock_wall_cap();
+                        // Cheap O(1) ingress pre-check BEFORE any crypto or state lookup (~1 ns):
+                        // reject future-clock DoS, wrong domain (`is_removed`), or mismatched identity.
+                        if location.claim_stamp.wall_time_ns > wall_cap
+                            || location.claim_stamp.is_removed
+                            || location.claim_stamp.owner_node_id != location.node_id
+                            || location.peer_id.to_node_id() != location.node_id
+                        {
+                            continue;
+                        }
+
                         if location.peer_id == self.peer_id {
-                            if self.reassert_local_actor_against_clock(
+                            if self.reassert_local_actor_against_stamp(
                                 &mut gossip_state,
                                 name.as_str(),
-                                &location.vector_clock,
+                                &location.claim_stamp,
                                 SelfHealKind::ReflectedActor,
                             ) {
                                 should_trigger_immediate_self_heal = true;
@@ -9083,6 +9100,29 @@ impl<T: 'static> GossipRegistry<T> {
                         {
                             continue;
                         }
+
+                        // REMOTE-P0-2: Third-party hijack of a locally hosted actor MUST
+                        // trigger immediate local self-heal (re-sign above incoming wall_time_ns
+                        // bounded by `self_clock_wall_cap`) instead of silently ignoring it.
+                        if self.actor_state.local_actors.contains_sync(name.as_str()) {
+                            if verify_inbound_add_claim(
+                                name.as_str(),
+                                &location,
+                                wire_addr,
+                                resolved,
+                                owner_is_sender,
+                            ) && self.reassert_local_actor_against_stamp(
+                                &mut gossip_state,
+                                name.as_str(),
+                                &location.claim_stamp,
+                                SelfHealKind::ThirdPartyHijack,
+                            ) {
+                                should_trigger_immediate_self_heal = true;
+                            }
+                            continue;
+                        }
+
+                        // Cheap O(1) ordering pre-check BEFORE Ed25519 verification (~2 ns).
                         let Some((clear_tombstone, is_update)) = self.current_actor_upsert_plan(
                             name.as_str(),
                             &location,
@@ -9092,6 +9132,23 @@ impl<T: 'static> GossipRegistry<T> {
                         ) else {
                             continue;
                         };
+                        // Run strict Ed25519 verification ONLY when the claim is strictly
+                        // newer and would actually mutate `known_actors`.
+                        if !verify_inbound_add_claim(
+                            name.as_str(),
+                            &location,
+                            wire_addr,
+                            resolved,
+                            owner_is_sender,
+                        ) {
+                            debug!(
+                                actor_name = %name,
+                                owner = %location.peer_id,
+                                sender = %sender_peer_id,
+                                "rejecting ActorAdded with invalid/unauthenticated claim signature"
+                            );
+                            continue;
+                        }
                         let transfers_admission =
                             gossip_state.actor_admission_peer_by_name.get(&name)
                                 != Some(&sender_peer_id);
@@ -9155,21 +9212,28 @@ impl<T: 'static> GossipRegistry<T> {
                     }
                     RegistryChange::ActorRemoved {
                         name,
-                        vector_clock,
+                        claim_stamp,
                         removing_node_id,
                         priority,
                     } => {
+                        let wall_cap = Self::self_clock_wall_cap();
+                        // Cheap O(1) ingress pre-check (~1 ns): reject future-clock DoS
+                        // and wrong domain (`!is_removed`).
+                        if claim_stamp.wall_time_ns > wall_cap || !claim_stamp.is_removed {
+                            continue;
+                        }
+
                         // If a remote peer gossips an ActorRemoved for an actor
                         // we STILL host locally (e.g. a stale pre-restart
                         // tombstone after a backward wall-clock step, or an
                         // observer's false PeerDeath reap), heal our local
-                        // clock above the sanitized removal clock and re-assert
-                        // the live actor so every hop converges on it.
+                        // stamp above the removal stamp and re-assert the live
+                        // actor so every hop converges on it.
                         if self.actor_state.local_actors.contains_sync(name.as_str()) {
-                            if self.reassert_local_actor_against_clock(
+                            if self.reassert_local_actor_against_stamp(
                                 &mut gossip_state,
                                 name.as_str(),
-                                &vector_clock,
+                                &claim_stamp,
                                 SelfHealKind::Removal,
                             ) {
                                 should_trigger_immediate_self_heal = true;
@@ -9177,22 +9241,10 @@ impl<T: 'static> GossipRegistry<T> {
                             continue;
                         }
 
-                        // Captured BEFORE `current_actor_removal_plan` (which
-                        // may `remove_sync` the entry): the actor's current
-                        // owner, if this node still has it in `known_actors`
-                        // at all. See `TombstoneKind` / `tombstone_kind_for_removal`.
                         let owner_node_id = self
                             .actor_state
                             .known_actors
                             .read_sync(name.as_str(), |_, loc| loc.node_id);
-                        // Also captured BEFORE any upsert below overwrites
-                        // it: an existing tombstone this message's removal is
-                        // concurrent with (see `current_actor_removal_plan`'s
-                        // `Concurrent` branch, which merges the vector clock
-                        // but not the kind) must not have its classification
-                        // silently changed just because a later,
-                        // concurrently-merged report happens to classify
-                        // differently from ITS OWN sender's perspective.
                         let existing_tombstone = self
                             .actor_state
                             .removed_actors
@@ -9205,54 +9257,114 @@ impl<T: 'static> GossipRegistry<T> {
                         let existing_owner_session_epoch = existing_tombstone
                             .as_ref()
                             .and_then(|tombstone| tombstone.owner_session_epoch);
-                        // `owner_node_id` is `None` in two very different
-                        // situations that must not be conflated: the actor
-                        // was never known here at all (no tombstone exists
-                        // either, so there is nothing to protect --
-                        // `tombstone_kind_for_removal` conservatively
-                        // classifies a first-ever report `ExplicitUnregister`,
-                        // never later bypassed by a restart exemption), OR
-                        // the actor WAS known and an EARLIER removal already
-                        // deleted it (a tombstone already exists). The second
-                        // case carries no owner evidence of its own -- it
-                        // reflects only that this node's own prior processing
-                        // already removed the entry -- and must not be
-                        // allowed to upgrade whatever kind that earlier,
-                        // better-informed removal established (e.g. a
-                        // multi-observer `PeerDeath` reap, where a second
-                        // observer's removal for the same actor arrives after
-                        // the first has already deleted it). Preserve the
-                        // existing tombstone's kind unchanged in that case
-                        // instead.
-                        let kind = match owner_node_id {
-                            Some(owner) => merge_tombstone_kind(
-                                existing_kind,
-                                tombstone_kind_for_removal(owner, removing_node_id),
-                            ),
-                            None => {
-                                let inferred_kind = match existing_owner_node_id {
-                                    Some(owner) if owner == removing_node_id => {
-                                        TombstoneKind::ExplicitUnregister
-                                    }
-                                    _ => existing_kind.unwrap_or(TombstoneKind::Unknown),
-                                };
-                                merge_tombstone_kind(existing_kind, inferred_kind)
+
+                        // Reject unsigned third-party forgery claiming `removing_node_id == owner`
+                        // before touching state (`REMOTE-P0-2`).
+                        let sender_node_id = sender_peer_id.to_node_id();
+                        if !claim_stamp.is_signed()
+                            && sender_node_id != removing_node_id
+                            && (owner_node_id == Some(removing_node_id)
+                                || existing_owner_node_id == Some(removing_node_id)
+                                || claim_stamp.owner_node_id == removing_node_id)
+                        {
+                            debug!(
+                                actor_name = %name,
+                                sender = %sender_peer_id,
+                                removing_node = %removing_node_id,
+                                "rejecting unsigned third-party ActorRemoved forging owner removing_node_id"
+                            );
+                            continue;
+                        }
+
+                        // Cheap O(1) ordering pre-check BEFORE Ed25519 verification (~2 ns).
+                        let removal_plan = self.current_actor_removal_plan(
+                            name.as_str(),
+                            &claim_stamp,
+                            &removing_node_id,
+                        );
+                        let Some((removal_stamp, tombstone_only)) = removal_plan else {
+                            // If a relayed removal already recorded this exact
+                            // ExplicitUnregister tombstone without a session
+                            // epoch, backfill the epoch when the owner's direct
+                            // equal-stamp signed ActorRemoved arrives.
+                            if let (Some(epoch), Some(mut existing)) = (
+                                current_session_epoch
+                                    .filter(|e| *e != 0 && sender_node_id == removing_node_id),
+                                existing_tombstone,
+                            ) && existing.owner_session_epoch.is_none()
+                                && existing.kind == TombstoneKind::ExplicitUnregister
+                                && claim_stamp.ordering_key() == existing.claim_stamp.ordering_key()
+                                && claim_stamp.owner_node_id == removing_node_id
+                                && claim_stamp.verify_signature(name.as_str())
+                            {
+                                existing.owner_session_epoch = Some(epoch);
+                                let _ = self.actor_state.removed_actors.upsert_sync(name, existing);
                             }
+                            continue;
                         };
-                        let tombstone_owner_node_id = match owner_node_id {
-                            Some(owner) => Some(owner),
-                            None => match existing_owner_node_id {
-                                Some(owner) => Some(owner),
-                                None => match kind {
-                                    TombstoneKind::ExplicitUnregister => Some(removing_node_id),
-                                    TombstoneKind::PeerDeath | TombstoneKind::Unknown => None,
-                                },
-                            },
+
+                        // Run strict Ed25519 verification ONLY when the removal would mutate
+                        // `known_actors` or `removed_actors`.
+                        // `ExplicitUnregister` requires a valid owner Ed25519 signature over
+                        // `is_removed == true`; any non-zero invalid signature is rejected outright.
+                        let owner_signed_unregister = if claim_stamp.is_signed() {
+                            if claim_stamp.owner_node_id != removing_node_id
+                                || !claim_stamp.verify_signature(name.as_str())
+                            {
+                                debug!(
+                                    actor_name = %name,
+                                    removing_node = %removing_node_id,
+                                    "rejecting ActorRemoved with forged/invalid Ed25519 signature"
+                                );
+                                continue;
+                            }
+                            // If a live actor is owned by someone else, an unrelated owner's
+                            // signed removal cannot unregister it unless it already dominated
+                            // ordering_key and matched owner_node_id.
+                            if let Some(live_owner) = owner_node_id
+                                && live_owner != claim_stamp.owner_node_id
+                            {
+                                debug!(
+                                    actor_name = %name,
+                                    live_owner = %live_owner,
+                                    signer = %claim_stamp.owner_node_id,
+                                    "rejecting signed ActorRemoved from non-owner"
+                                );
+                                continue;
+                            }
+                            true
+                        } else {
+                            false
                         };
+
+                        let known_owner = owner_node_id.is_some()
+                            || existing_owner_node_id.is_some()
+                            || claim_stamp.owner_node_id != removing_node_id;
+                        let inferred_kind =
+                            tombstone_kind_for_removal(owner_signed_unregister, known_owner);
+                        let kind = match existing_kind {
+                            Some(prev) if !owner_signed_unregister && owner_node_id.is_none() => {
+                                prev
+                            }
+                            _ => merge_tombstone_kind(existing_kind, inferred_kind),
+                        };
+
+                        let tombstone_owner_node_id = if owner_signed_unregister {
+                            Some(claim_stamp.owner_node_id)
+                        } else if let Some(owner) = owner_node_id {
+                            Some(owner)
+                        } else if let Some(owner) = existing_owner_node_id {
+                            Some(owner)
+                        } else if claim_stamp.owner_node_id != removing_node_id {
+                            Some(claim_stamp.owner_node_id)
+                        } else {
+                            None
+                        };
+
                         let direct_owner_session_epoch = current_session_epoch.filter(|epoch| {
                             *epoch != 0
                                 && kind == TombstoneKind::ExplicitUnregister
-                                && sender_peer_id.to_node_id() == removing_node_id
+                                && sender_node_id == removing_node_id
                                 && tombstone_owner_node_id == Some(removing_node_id)
                         });
                         let known_actor_epoch = gossip_state
@@ -9285,33 +9397,9 @@ impl<T: 'static> GossipRegistry<T> {
                             .or(active_owner_session_epoch)
                             .or(existing_owner_session_epoch);
 
-                        let Some((removal_clock, tombstone_only)) = self
-                            .current_actor_removal_plan(
-                                name.as_str(),
-                                &vector_clock,
-                                &removing_node_id,
-                            )
-                        else {
-                            // If a relayed removal already recorded this exact
-                            // ExplicitUnregister tombstone without a session
-                            // epoch, backfill the epoch when the owner's direct
-                            // equal-clock ActorRemoved arrives.
-                            if let (Some(epoch), Some(mut existing)) =
-                                (direct_owner_session_epoch, existing_tombstone)
-                                && existing.owner_session_epoch.is_none()
-                                && existing.kind == TombstoneKind::ExplicitUnregister
-                                && vector_clock.compare(&existing.vector_clock)
-                                    == crate::ClockOrdering::Equal
-                            {
-                                existing.owner_session_epoch = Some(epoch);
-                                let _ = self.actor_state.removed_actors.upsert_sync(name, existing);
-                            }
-                            continue;
-                        };
-
                         let forwarded = RegistryChange::ActorRemoved {
                             name: name.clone(),
-                            vector_clock: removal_clock.clone(),
+                            claim_stamp: removal_stamp,
                             removing_node_id,
                             priority,
                         };
@@ -9320,7 +9408,7 @@ impl<T: 'static> GossipRegistry<T> {
                             let _ = self.actor_state.removed_actors.upsert_sync(
                                 name.clone(),
                                 RemovedActorTombstone::with_kind_owner_and_epoch(
-                                    removal_clock,
+                                    removal_stamp,
                                     kind,
                                     tombstone_owner_node_id,
                                     recorded_owner_session_epoch,
@@ -9344,7 +9432,7 @@ impl<T: 'static> GossipRegistry<T> {
                             let _ = self.actor_state.removed_actors.upsert_sync(
                                 name,
                                 RemovedActorTombstone::with_kind_owner_and_epoch(
-                                    removal_clock,
+                                    removal_stamp,
                                     kind,
                                     tombstone_owner_node_id,
                                     recorded_owner_session_epoch,
@@ -10270,27 +10358,71 @@ impl<T: 'static> GossipRegistry<T> {
         }
     }
 
-    /// Re-assert a live local actor if an incoming remote clock (`ActorRemoved`
-    /// or reflected `ActorAdded`/FullSync entry) is not strictly dominated by
-    /// the local actor's current vector clock.
+    /// Allocate the next monotonic per-registry claim sequence number.
+    #[inline]
+    fn next_claim_seq(&self) -> u64 {
+        self.local_claim_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    }
+
+    /// Sign a fresh `ActorClaimStamp` for a locally hosted actor (`is_removed = false`).
+    fn sign_local_actor_add(
+        &self,
+        name: &str,
+        addr: SocketAddr,
+        min_wall_time_ns: u64,
+    ) -> crate::ActorClaimStamp {
+        let wall_time_ns = self.next_local_clock(min_wall_time_ns);
+        let seq = self.next_claim_seq();
+        crate::ActorClaimStamp::sign_add(
+            &self.signing_keypair,
+            name,
+            addr,
+            wall_time_ns,
+            *self.boot_id.as_bytes(),
+            seq,
+        )
+    }
+
+    /// Sign a fresh `ActorClaimStamp` for an owner `ExplicitUnregister` (`is_removed = true`).
+    fn sign_local_actor_remove(&self, name: &str, min_wall_time_ns: u64) -> crate::ActorClaimStamp {
+        let wall_time_ns = self.next_local_clock(min_wall_time_ns);
+        let seq = self.next_claim_seq();
+        crate::ActorClaimStamp::sign_remove(
+            &self.signing_keypair,
+            name,
+            wall_time_ns,
+            *self.boot_id.as_bytes(),
+            seq,
+        )
+    }
+
+    /// Re-assert and re-sign a live local actor if an incoming remote stamp
+    /// (`ActorRemoved`, reflected `ActorAdded`, or a third-party hijack
+    /// `ActorAdded`) threatens convergence on our locally hosted actor.
     ///
-    /// Operates against a sanitized/bounded copy of `incoming_clock` (ignoring
-    /// saturated entries `> MAX_SAFE_VECTOR_CLOCK_VALUE` and capping our own
-    /// node component at `self_clock_wall_cap()`), validates frame-size bounds
-    /// (`ensure_solo_change_fits`), and deduplicates queued `ActorAdded`
-    /// updates so repeated/malicious frames cannot amplify into gossip storms.
+    /// Rejects any stamp above `self_clock_wall_cap()`, enforces frame-size and
+    /// compact admission bounds, and rate-limits + deduplicates queued
+    /// `ActorAdded` updates so malicious frames cannot amplify into gossip storms.
     ///
     /// Returns `true` when the caller should invoke `trigger_immediate_gossip()`
     /// after releasing the `gossip_state` lock.
-    fn reassert_local_actor_against_clock(
+    fn reassert_local_actor_against_stamp(
         &self,
         gossip_state: &mut GossipState,
         name: &str,
-        incoming_clock: &crate::VectorClock,
+        incoming_stamp: &crate::ActorClaimStamp,
         kind: SelfHealKind,
     ) -> bool {
+        let wall_cap = Self::self_clock_wall_cap();
+        if incoming_stamp.wall_time_ns > wall_cap {
+            return false;
+        }
         let self_node_id = self.peer_id.to_node_id();
-        self.observe_remote_self_clock(incoming_clock.get(&self_node_id));
+        if incoming_stamp.owner_node_id == self_node_id {
+            self.observe_remote_self_clock(incoming_stamp.wall_time_ns);
+        }
 
         let Some(local_loc) = self
             .actor_state
@@ -10300,48 +10432,38 @@ impl<T: 'static> GossipRegistry<T> {
             return false;
         };
 
-        let wall_cap = Self::self_clock_wall_cap();
-        let sanitized_incoming = crate::VectorClock::new();
-        sanitized_incoming.merge_bounded(
-            incoming_clock,
-            self_node_id,
-            wall_cap,
-            MAX_SAFE_VECTOR_CLOCK_VALUE,
-        );
-        if sanitized_incoming.is_effectively_empty() {
-            return false;
-        }
-        let ordering = sanitized_incoming.compare(&local_loc.vector_clock);
+        let local_stamp = &local_loc.claim_stamp;
+        let cmp = incoming_stamp
+            .ordering_key()
+            .cmp(&local_stamp.ordering_key());
         match kind {
-            SelfHealKind::Removal if matches!(ordering, crate::ClockOrdering::Before) => {
-                return false;
+            SelfHealKind::Removal => {
+                if incoming_stamp.wall_time_ns == 0
+                    && incoming_stamp.seq == 0
+                    && local_stamp.wall_time_ns > 0
+                {
+                    return false;
+                }
+                if local_stamp.wall_time_ns > incoming_stamp.wall_time_ns {
+                    return false;
+                }
+                if cmp == std::cmp::Ordering::Less {
+                    return false;
+                }
             }
-            SelfHealKind::ReflectedActor
-                if matches!(
-                    ordering,
-                    crate::ClockOrdering::Before | crate::ClockOrdering::Equal
-                ) =>
-            {
-                return false;
+            SelfHealKind::ReflectedActor => {
+                if cmp != std::cmp::Ordering::Greater {
+                    return false;
+                }
             }
-            _ => {}
+            SelfHealKind::ThirdPartyHijack => {
+                // Always re-assert & re-sign our live local actor above the
+                // incoming hijack's wall_time_ns (rate-limited by cooldown).
+            }
         }
 
-        // If our own actor clock component ALREADY strictly dominates the
-        // sanitized incoming owner component, skip merging untrusted foreign
-        // keys and skip self-only fallback: `owner_recovery_wins_tombstone`
-        // already allows strictly higher owner clocks to clear same-owner
-        // tombstones carrying orthogonal observer components, so pure
-        // foreign-key noise must not bloat compact_admission_bytes or trigger
-        // re-broadcasts.
-        let local_self = local_loc.vector_clock.get(&self_node_id);
-        let incoming_self = sanitized_incoming.get(&self_node_id);
-        if local_self > incoming_self {
-            return false;
-        }
-
-        // Per-actor self-heal cooldown prevents repeated frames (including
-        // rolling `wall_cap` ticks) from causing a per-packet broadcast storm.
+        // Per-actor self-heal cooldown prevents repeated frames from causing a
+        // per-packet broadcast storm.
         let cooldown = self.config.gossip_interval.max(Duration::from_secs(1));
         let now_instant = Instant::now();
         if gossip_state
@@ -10352,46 +10474,32 @@ impl<T: 'static> GossipRegistry<T> {
             return false;
         }
 
-        let projected_compact_fits = |candidate: &RemoteActorLocation, state: &GossipState| {
-            let new_charge = GossipState::compact_record_charge(name, candidate);
-            let old_charge = state.compact_charge_by_name.get(name).copied().unwrap_or(0);
-            let projected = state
-                .compact_admission_bytes
-                .saturating_sub(old_charge)
-                .saturating_add(new_charge);
-            crate::framing::reject_oversize_for_inline_send(
+        let mut reasserted = local_loc.clone();
+        let min_wall = local_stamp
+            .wall_time_ns
+            .max(incoming_stamp.wall_time_ns.min(wall_cap));
+        let addr = canonical_wire_addr(name, &reasserted.address);
+        reasserted.claim_stamp = self.sign_local_actor_add(name, addr, min_wall);
+
+        let new_charge = GossipState::compact_record_charge(name, &reasserted);
+        let old_charge = gossip_state
+            .compact_charge_by_name
+            .get(name)
+            .copied()
+            .unwrap_or(0);
+        let projected = gossip_state
+            .compact_admission_bytes
+            .saturating_sub(old_charge)
+            .saturating_add(new_charge);
+        if self.ensure_solo_change_fits(name, &reasserted).is_err()
+            || crate::framing::reject_oversize_for_inline_send(
                 crate::framing::GOSSIP_HEADER_LEN,
                 projected,
                 self.config.max_message_size,
             )
-            .is_ok()
-        };
-
-        // Prefer merging sanitized foreign components so the re-asserted clock
-        // strictly happens-after `sanitized_incoming`. If merging foreign
-        // entries would exceed either the solo frame size or the aggregate
-        // compact admission budget, fall back to advancing only our own node
-        // component.
-        let mut reasserted = local_loc.clone();
-        reasserted.vector_clock.merge(&sanitized_incoming);
-        let next_clock = self.next_local_clock(reasserted.vector_clock.get(&self_node_id));
-        reasserted.vector_clock.advance_to(self_node_id, next_clock);
-
-        if self.ensure_solo_change_fits(name, &reasserted).is_err()
-            || !projected_compact_fits(&reasserted, gossip_state)
+            .is_err()
         {
-            let fallback = local_loc.clone();
-            let min_self = local_self.max(incoming_self);
-            let fallback_next = self.next_local_clock(min_self);
-            fallback
-                .vector_clock
-                .advance_to(self_node_id, fallback_next);
-            if self.ensure_solo_change_fits(name, &fallback).is_err()
-                || !projected_compact_fits(&fallback, gossip_state)
-            {
-                return false;
-            }
-            reasserted = fallback;
+            return false;
         }
 
         if gossip_state
@@ -10416,9 +10524,6 @@ impl<T: 'static> GossipRegistry<T> {
             priority: reasserted.priority,
         };
 
-        // Deduplicate against already-queued ActorAdded entries in urgent and
-        // pending queues separately so Immediate actors keep both urgent push
-        // and regular-gossip backup without amplifying queue length.
         let mut updated_urgent = false;
         for existing in &mut gossip_state.urgent_changes {
             if let RegistryChange::ActorAdded {
@@ -10446,7 +10551,9 @@ impl<T: 'static> GossipRegistry<T> {
             }
         }
 
-        let should_trigger_immediate = if reasserted.priority.should_trigger_immediate_gossip() {
+        let should_trigger_immediate = matches!(kind, SelfHealKind::ThirdPartyHijack)
+            || reasserted.priority.should_trigger_immediate_gossip();
+        if should_trigger_immediate {
             if !updated_urgent {
                 gossip_state.urgent_changes.push(reassert_change.clone());
             }
@@ -10461,13 +10568,7 @@ impl<T: 'static> GossipRegistry<T> {
                 gossip_state.pending_changes.push(reassert_change);
             }
             false
-        };
-
-        debug!(
-            actor_name = %name,
-            "re-asserted live local actor with bounded dominating vector clock"
-        );
-        should_trigger_immediate
+        }
     }
 
     /// Highest non-zero `current_session_epoch` among active peer entries in
@@ -10528,32 +10629,24 @@ impl<T: 'static> GossipRegistry<T> {
             .removed_actors
             .read_sync(name, |_, tombstone| tombstone.clone())
         {
-            match location.vector_clock.compare(&tombstone.vector_clock) {
-                crate::ClockOrdering::After => {
-                    clear_tombstone = true;
-                }
-                crate::ClockOrdering::Before
-                | crate::ClockOrdering::Equal
-                | crate::ClockOrdering::Concurrent
-                    if owner_recovery_wins_tombstone(
-                        location,
-                        sender_peer_id,
-                        &tombstone,
-                        owner_restart_authenticated,
-                        current_session_epoch,
-                    ) =>
-                {
-                    clear_tombstone = true;
-                }
-                crate::ClockOrdering::Before
-                | crate::ClockOrdering::Equal
-                | crate::ClockOrdering::Concurrent => {
-                    debug!(
-                        actor_name = %name,
-                        "skipping remote actor update - actor tombstone is newer or concurrent"
-                    );
-                    return None;
-                }
+            let incoming_key = location.claim_stamp.ordering_key();
+            let tomb_key = tombstone.claim_stamp.ordering_key();
+            if incoming_key > tomb_key
+                || owner_recovery_wins_tombstone(
+                    location,
+                    sender_peer_id,
+                    &tombstone,
+                    owner_restart_authenticated,
+                    current_session_epoch,
+                )
+            {
+                clear_tombstone = true;
+            } else {
+                debug!(
+                    actor_name = %name,
+                    "skipping remote actor update - actor tombstone is newer or equal"
+                );
+                return None;
             }
         }
 
@@ -10561,15 +10654,22 @@ impl<T: 'static> GossipRegistry<T> {
             .actor_state
             .known_actors
             .read_sync(name, |_, existing_location| {
+                // Never allow an unsigned claim to overwrite a cryptographically
+                // signed claim.
+                if existing_location.claim_stamp.is_signed() && !location.claim_stamp.is_signed() {
+                    return None;
+                }
                 match location
-                    .vector_clock
-                    .compare(&existing_location.vector_clock)
+                    .claim_stamp
+                    .ordering_key()
+                    .cmp(&existing_location.claim_stamp.ordering_key())
                 {
-                    crate::ClockOrdering::After => Some(true),
-                    crate::ClockOrdering::Concurrent | crate::ClockOrdering::Equal => {
-                        stable_concurrent_location_wins(location, existing_location).then_some(true)
-                    }
-                    crate::ClockOrdering::Before => None,
+                    std::cmp::Ordering::Greater => Some(true),
+                    std::cmp::Ordering::Equal => (!existing_location.claim_stamp.is_signed()
+                        && !location.claim_stamp.is_signed()
+                        && stable_concurrent_location_wins(location, existing_location))
+                    .then_some(true),
+                    std::cmp::Ordering::Less => None,
                 }
             });
 
@@ -10586,9 +10686,9 @@ impl<T: 'static> GossipRegistry<T> {
     fn current_actor_removal_plan(
         &self,
         name: &str,
-        vector_clock: &crate::VectorClock,
-        removing_node_id: &crate::GossipNodeId,
-    ) -> Option<(crate::VectorClock, bool)> {
+        claim_stamp: &crate::ActorClaimStamp,
+        _removing_node_id: &crate::GossipNodeId,
+    ) -> Option<(crate::ActorClaimStamp, bool)> {
         if self.actor_state.local_actors.contains_sync(name) {
             debug!(
                 actor_name = %name,
@@ -10597,59 +10697,58 @@ impl<T: 'static> GossipRegistry<T> {
             return None;
         }
 
-        let should_remove = self.actor_state.known_actors.read_sync(
-            name,
-            |_, existing_location| match vector_clock.compare(&existing_location.vector_clock) {
-                crate::ClockOrdering::After => {
-                    debug!(
-                        actor_name = %name,
-                        "removal is causally after current state - applying"
-                    );
-                    Some(false)
-                }
-                crate::ClockOrdering::Concurrent => {
-                    let should_apply = stable_concurrent_removal_wins(
-                        removing_node_id,
-                        vector_clock,
-                        existing_location,
-                    );
-                    debug!(
-                        actor_name = %name,
-                        removing_node = %removing_node_id.fmt_short(),
-                        existing_node = %existing_location.node_id.fmt_short(),
-                        should_apply = should_apply,
-                        "removal is concurrent with current state - using node_id tiebreaker"
-                    );
-                    should_apply.then_some(false)
-                }
-                _ => {
-                    debug!(
-                        actor_name = %name,
-                        "removal is outdated - ignoring"
-                    );
-                    None
-                }
-            },
-        );
+        let should_remove =
+            self.actor_state
+                .known_actors
+                .read_sync(name, |_, existing_location| {
+                    // An unsigned PeerDeath reap can only remove an actor belonging to the
+                    // same owner & boot generation it observed.
+                    if !claim_stamp.is_signed() {
+                        if claim_stamp.owner_node_id != existing_location.node_id {
+                            return None;
+                        }
+                        if existing_location.claim_stamp.boot_id != [0u8; 16]
+                            && claim_stamp.boot_id != [0u8; 16]
+                            && claim_stamp.boot_id != existing_location.claim_stamp.boot_id
+                        {
+                            return None;
+                        }
+                    }
+                    if claim_stamp.ordering_key() >= existing_location.claim_stamp.ordering_key() {
+                        Some(false)
+                    } else {
+                        debug!(
+                            actor_name = %name,
+                            "removal is outdated - ignoring"
+                        );
+                        None
+                    }
+                });
 
         match should_remove {
-            Some(Some(tombstone_only)) => Some((vector_clock.clone(), tombstone_only)),
+            Some(Some(tombstone_only)) => Some((*claim_stamp, tombstone_only)),
             Some(None) => None,
             None => {
-                let tombstone_clock = vector_clock.clone();
                 if let Some(existing_tombstone) = self
                     .actor_state
                     .removed_actors
-                    .read_sync(name, |_, tombstone| tombstone.vector_clock.clone())
+                    .read_sync(name, |_, tombstone| tombstone.clone())
                 {
-                    match vector_clock.compare(&existing_tombstone) {
-                        crate::ClockOrdering::Before | crate::ClockOrdering::Equal => {
-                            return None;
+                    match claim_stamp
+                        .ordering_key()
+                        .cmp(&existing_tombstone.claim_stamp.ordering_key())
+                    {
+                        std::cmp::Ordering::Less => return None,
+                        std::cmp::Ordering::Equal => {
+                            // Allow a signed ExplicitUnregister to upgrade an equal-stamp
+                            // PeerDeath/Unknown tombstone, otherwise drop duplicate in ~2 ns.
+                            if !(claim_stamp.is_signed()
+                                && existing_tombstone.kind != TombstoneKind::ExplicitUnregister)
+                            {
+                                return None;
+                            }
                         }
-                        crate::ClockOrdering::After => {}
-                        crate::ClockOrdering::Concurrent => {
-                            tombstone_clock.merge(&existing_tombstone);
-                        }
+                        std::cmp::Ordering::Greater => {}
                     }
                 }
 
@@ -10657,7 +10756,7 @@ impl<T: 'static> GossipRegistry<T> {
                     actor_name = %name,
                     "actor not found - will record removal tombstone"
                 );
-                Some((tombstone_clock, true))
+                Some((*claim_stamp, true))
             }
         }
     }
@@ -10890,19 +10989,23 @@ impl<T: 'static> GossipRegistry<T> {
                             removed_any = true;
                             pubsub_changed |= crate::pubsub::is_interest_actor_name(&actor_name);
 
-                            let removal_clock = location.vector_clock.clone();
-                            removal_clock.increment(self.peer_id.to_node_id());
+                            let removal_stamp = crate::ActorClaimStamp::unsigned_peer_death(
+                                location.node_id,
+                                location.claim_stamp.wall_time_ns,
+                                location.claim_stamp.boot_id,
+                                location.claim_stamp.seq,
+                            );
                             let _ = self.actor_state.removed_actors.upsert_sync(
                                 actor_name.clone(),
                                 RemovedActorTombstone::new_with_owner(
-                                    removal_clock.clone(),
+                                    removal_stamp,
                                     location.node_id,
                                 ),
                             );
 
                             let change = RegistryChange::ActorRemoved {
                                 name: actor_name,
-                                vector_clock: removal_clock,
+                                claim_stamp: removal_stamp,
                                 removing_node_id: self.peer_id.to_node_id(),
                                 priority: location.priority,
                             };
@@ -11058,10 +11161,6 @@ impl<T: 'static> GossipRegistry<T> {
                         .iter()
                         .map(Self::as_regular_gossip_change),
                 );
-                let max_clock_size = self.config.max_vector_clock_size;
-                for change in &combined {
-                    self.compact_registry_change_clock(change, max_clock_size);
-                }
                 let delta = HistoricalDelta {
                     sequence: gossip_state.gossip_sequence,
                     changes: combined,
@@ -12154,14 +12253,27 @@ impl<T: 'static> GossipRegistry<T> {
         // lock. The current actor/tombstone checks happen in the
         // critical section below so stale pre-lock snapshots cannot
         // overwrite newer gossip.
-        // Process remote local actors
-        let self_node_id = self.peer_id.to_node_id();
-        let mut self_clocks_to_reassert: Vec<(String, crate::VectorClock)> = Vec::new();
-        for (name, location) in remote_local {
+        let wall_cap = Self::self_clock_wall_cap();
+        let mut self_stamps_to_reassert: Vec<(String, crate::ActorClaimStamp, SelfHealKind)> =
+            Vec::new();
+        for (name, location) in remote_local.into_iter().chain(remote_known) {
+            // Cheap O(1) ingress pre-check (~1 ns): reject future-clock DoS,
+            // wrong domain (`is_removed`), or mismatched identity.
+            if location.claim_stamp.wall_time_ns > wall_cap
+                || location.claim_stamp.is_removed
+                || location.claim_stamp.owner_node_id != location.node_id
+                || location.peer_id.to_node_id() != location.node_id
+            {
+                continue;
+            }
             if location.peer_id == self.peer_id {
-                self.observe_remote_self_clock(location.vector_clock.get(&self_node_id));
+                self.observe_remote_self_clock(location.claim_stamp.wall_time_ns);
                 if self.actor_state.local_actors.contains_sync(name.as_str()) {
-                    self_clocks_to_reassert.push((name.clone(), location.vector_clock.clone()));
+                    self_stamps_to_reassert.push((
+                        name.clone(),
+                        location.claim_stamp,
+                        SelfHealKind::ReflectedActor,
+                    ));
                 }
                 debug!(
                     actor_name = %name,
@@ -12176,17 +12288,6 @@ impl<T: 'static> GossipRegistry<T> {
             let owner_is_sender = location.peer_id == sender_peer_id;
             let wire_addr = canonical_wire_addr(&name, &location.address);
             let resolved = if ownership_commit.is_some() && owner_is_sender {
-                // An authenticated identity still does not prove an arbitrary
-                // usable address carried in its FullSync. The owner actor has
-                // already selected `sender_addr` from verified evidence (or a
-                // previously verified same-owner route), so every actor the
-                // sender claims to host is anchored to that exact authority.
-                // A wildcard actor address is different: its port is the
-                // actor's service port rather than the registry transport
-                // port, so retain that port while anchoring only its IP to the
-                // observed source (the established §1.6 contract).
-                // Relayed third-party actors keep their own canonical address
-                // and never learn a route from this sender.
                 resolve_owned_actor_addr(wire_addr, repair_addr)
             } else {
                 resolve_remote_actor_addr(&name, wire_addr, repair_addr, owner_is_sender)
@@ -12194,39 +12295,36 @@ impl<T: 'static> GossipRegistry<T> {
             self.note_actor_addr_resolution(wire_addr, resolved, repair_addr, owner_is_sender);
             let mut location = location;
             location.address = resolved.to_string();
-            // Dial hints may only be learned from the OWNER's own gossip
-            // (§1.6): a relay's claim about a third party's reachability is
-            // unauthenticated and must never (over)write that peer's route.
-            updates_to_apply.push((name, location, owner_is_sender.then_some(resolved)));
-        }
 
-        // Process remote known actors
-        for (name, location) in remote_known {
-            if location.peer_id == self.peer_id {
-                self.observe_remote_self_clock(location.vector_clock.get(&self_node_id));
-                if self.actor_state.local_actors.contains_sync(name.as_str()) {
-                    self_clocks_to_reassert.push((name.clone(), location.vector_clock.clone()));
+            // REMOTE-P0-2: Third-party hijack of a locally hosted actor in FullSync
+            // triggers immediate local self-heal instead of being silently ignored.
+            if self.actor_state.local_actors.contains_sync(name.as_str()) {
+                if verify_inbound_add_claim(
+                    name.as_str(),
+                    &location,
+                    wire_addr,
+                    resolved,
+                    owner_is_sender,
+                ) {
+                    self_stamps_to_reassert.push((
+                        name,
+                        location.claim_stamp,
+                        SelfHealKind::ThirdPartyHijack,
+                    ));
                 }
-                debug!(
-                    actor_name = %name,
-                    "skipping full-sync known actor update - change references this node as the host"
-                );
                 continue;
             }
-            let owner_is_sender = location.peer_id == sender_peer_id;
-            let wire_addr = canonical_wire_addr(&name, &location.address);
-            let resolved = if ownership_commit.is_some() && owner_is_sender {
-                resolve_owned_actor_addr(wire_addr, repair_addr)
-            } else {
-                resolve_remote_actor_addr(&name, wire_addr, repair_addr, owner_is_sender)
-            };
-            self.note_actor_addr_resolution(wire_addr, resolved, repair_addr, owner_is_sender);
-            let mut location = location;
-            location.address = resolved.to_string();
+
             // Dial hints may only be learned from the OWNER's own gossip
             // (§1.6): a relay's claim about a third party's reachability is
             // unauthenticated and must never (over)write that peer's route.
-            updates_to_apply.push((name, location, owner_is_sender.then_some(resolved)));
+            updates_to_apply.push((
+                name,
+                location,
+                wire_addr,
+                resolved,
+                owner_is_sender.then_some(resolved),
+            ));
         }
 
         // HashMap iteration order is intentionally unstable. Sort before
@@ -12238,7 +12336,7 @@ impl<T: 'static> GossipRegistry<T> {
         // not run `rkyv::to_bytes` inside the mutex critical section.
         let solo_fits: Vec<bool> = updates_to_apply
             .iter()
-            .map(|(name, location, _)| {
+            .map(|(name, location, _, _, _)| {
                 self.ensure_solo_change_fits(name.as_str(), location)
                     .is_ok()
             })
@@ -12302,7 +12400,9 @@ impl<T: 'static> GossipRegistry<T> {
             let mut rejected_by_global_cap = 0usize;
             let mut rejected_by_compact_cap = 0usize;
 
-            for ((name, location, addr), fits_solo) in updates_to_apply.iter().zip(solo_fits) {
+            for ((name, location, wire_addr, resolved_addr, addr), fits_solo) in
+                updates_to_apply.iter().zip(solo_fits)
+            {
                 let known_exists = self.actor_state.known_actors.contains_sync(name.as_str());
                 let transfers_admission =
                     gossip_state.actor_admission_peer_by_name.get(name.as_str())
@@ -12340,6 +12440,24 @@ impl<T: 'static> GossipRegistry<T> {
                             .known_actor_observed_at
                             .upsert_sync(name.clone(), Instant::now());
                     }
+                    continue;
+                }
+                // Run strict Ed25519 verification ONLY when the claim is strictly
+                // newer and would actually mutate `known_actors`.
+                let owner_is_sender = location.peer_id == sender_peer_id;
+                if !verify_inbound_add_claim(
+                    name.as_str(),
+                    location,
+                    *wire_addr,
+                    *resolved_addr,
+                    owner_is_sender,
+                ) {
+                    debug!(
+                        actor_name = %name,
+                        owner = %location.peer_id,
+                        sender = %sender_peer_id,
+                        "rejecting FullSync ActorAdded with invalid/unauthenticated claim signature"
+                    );
                     continue;
                 }
                 let (clear_tombstone, is_update) = upsert_plan.expect("upsert plan checked above");
@@ -12512,12 +12630,12 @@ impl<T: 'static> GossipRegistry<T> {
                     "Recorded learned direct route for actor's host"
                 );
             }
-            for (self_actor_name, incoming_clock) in &self_clocks_to_reassert {
-                if self.reassert_local_actor_against_clock(
+            for (self_actor_name, incoming_stamp, heal_kind) in &self_stamps_to_reassert {
+                if self.reassert_local_actor_against_stamp(
                     &mut gossip_state,
                     self_actor_name.as_str(),
-                    incoming_clock,
-                    SelfHealKind::ReflectedActor,
+                    incoming_stamp,
+                    *heal_kind,
                 ) {
                     should_trigger_immediate_self_heal = true;
                 }
@@ -13607,28 +13725,27 @@ impl<T: 'static> GossipRegistry<T> {
                                     pubsub_changed |=
                                         crate::pubsub::is_interest_actor_name(actor_name);
 
-                                    // Record a peer-death tombstone causally after the
-                                    // reaped location, and propagate the removal via
-                                    // gossip — otherwise a peer holding a stale cached
-                                    // copy of this actor can re-admit it (see R2:
-                                    // `current_actor_upsert_plan` only rejects an
-                                    // incoming ActorAdded when a dominating tombstone
-                                    // exists or a causally-newer entry is present, and
-                                    // without this the fast dead-peer reap silently
-                                    // degrades to the 24h actor_ttl backstop).
-                                    let removal_clock = location.vector_clock.clone();
-                                    removal_clock.increment(self.peer_id.to_node_id());
+                                    // Record an unsigned PeerDeath tombstone referencing the
+                                    // reaped actor's `(owner_node_id, wall_time_ns, boot_id, seq)`.
+                                    // Any valid owner-signed ActorAdded from a new `boot_id` or
+                                    // newer `(wall_time_ns, seq)` supersedes this across all hops.
+                                    let removal_stamp = crate::ActorClaimStamp::unsigned_peer_death(
+                                        location.node_id,
+                                        location.claim_stamp.wall_time_ns,
+                                        location.claim_stamp.boot_id,
+                                        location.claim_stamp.seq,
+                                    );
                                     let _ = self.actor_state.removed_actors.upsert_sync(
                                         actor_name.clone(),
                                         RemovedActorTombstone::new_with_owner(
-                                            removal_clock.clone(),
+                                            removal_stamp,
                                             location.node_id,
                                         ),
                                     );
 
                                     let change = RegistryChange::ActorRemoved {
                                         name: actor_name.clone(),
-                                        vector_clock: removal_clock,
+                                        claim_stamp: removal_stamp,
                                         removing_node_id: self.peer_id.to_node_id(),
                                         priority: location.priority,
                                     };
@@ -13748,135 +13865,10 @@ impl<T: 'static> GossipRegistry<T> {
         }
     }
 
-    /// Run vector clock garbage collection to prevent unbounded growth
-    pub async fn run_vector_clock_gc(&self) {
-        let (mut active_nodes, mut dead_nodes_with_timeout) = {
-            // Collect all active node IDs and dead nodes with timeout info
-            let gossip_state = self.gossip_state.lock().await;
-            let mut active = HashSet::new();
-            let mut dead = HashMap::new();
-
-            // Add our own node ID - always active
-            active.insert(self.peer_id.to_node_id());
-
-            // Add all known peer node IDs based on their status
-            let current_time = current_timestamp();
-            for peer_info in gossip_state.peers.values() {
-                if let Some(node_id) = &peer_info.node_id {
-                    if peer_info.failures < self.config.max_peer_failures {
-                        // Peer is healthy - keep their entries
-                        active.insert(*node_id);
-                    } else if let Some(failure_time) = peer_info.last_failure_time {
-                        // Peer is failed - check how long it's been dead
-                        let time_since_failure = current_time.saturating_sub(failure_time);
-                        let retention_secs = self.config.vector_clock_retention_period.as_secs();
-
-                        if time_since_failure > retention_secs {
-                            // Dead for longer than retention period - candidate for GC
-                            dead.insert(*node_id, time_since_failure);
-                        } else {
-                            // Dead but within retention period - keep their entries
-                            active.insert(*node_id);
-                        }
-                    } else {
-                        // Failed but no failure time recorded - keep to be safe
-                        active.insert(*node_id);
-                    }
-                }
-            }
-
-            (active, dead)
-        };
-
-        // Never prune any node ID that owns a live local/known actor or is
-        // referenced by a non-expired tombstone (nor any multi-hop peer not
-        // positively known to be dead beyond `vector_clock_retention_period`).
-        self.actor_state.local_actors.iter_sync(|_, location| {
-            active_nodes.insert(location.node_id);
-            true
-        });
-        self.actor_state.known_actors.iter_sync(|_, location| {
-            active_nodes.insert(location.node_id);
-            true
-        });
-        let now_instant = Instant::now();
-        let tombstone_ttl = self.config.vector_clock_retention_period;
-        self.actor_state.removed_actors.iter_sync(|_, tombstone| {
-            if now_instant.saturating_duration_since(tombstone.removed_at_instant) < tombstone_ttl {
-                if let Some(owner) = tombstone.owner_node_id {
-                    active_nodes.insert(owner);
-                }
-                for node_id in tombstone.vector_clock.get_nodes() {
-                    active_nodes.insert(node_id);
-                }
-            }
-            true
-        });
-
-        // A node with any active/protected alias or live actor/tombstone reference
-        // must never be pruned.
-        dead_nodes_with_timeout.retain(|node_id, _| !active_nodes.contains(node_id));
-        let dead_nodes: HashSet<crate::GossipNodeId> =
-            dead_nodes_with_timeout.keys().copied().collect();
-
-        // Run GC on all actor vector clocks: only prune positively dead nodes
-        // beyond retention, and never strip an actor's own owner `location.node_id`.
-        let mut gc_count = 0;
-        let mut largest_clock_size = 0;
-        self.actor_state.local_actors.iter_sync(|_, location| {
-            let before_size = location.vector_clock.len();
-            location
-                .vector_clock
-                .prune_dead_nodes(&dead_nodes, location.node_id);
-            let after_size = location.vector_clock.len();
-            if before_size > after_size {
-                gc_count += before_size - after_size;
-            }
-            largest_clock_size = largest_clock_size.max(after_size);
-            true
-        });
-
-        self.actor_state.known_actors.iter_sync(|_, location| {
-            let before_size = location.vector_clock.len();
-            location
-                .vector_clock
-                .prune_dead_nodes(&dead_nodes, location.node_id);
-            let after_size = location.vector_clock.len();
-            if before_size > after_size {
-                gc_count += before_size - after_size;
-            }
-            largest_clock_size = largest_clock_size.max(after_size);
-            true
-        });
-
-        if gc_count > 0 {
-            info!(
-                entries_removed = gc_count,
-                active_nodes = active_nodes.len(),
-                dead_nodes_removed = dead_nodes_with_timeout.len(),
-                largest_clock_size = largest_clock_size,
-                "vector clock garbage collection completed"
-            );
-
-            // Log details about removed nodes
-            for (node_id, time_dead) in dead_nodes_with_timeout {
-                debug!(
-                    node_id = ?node_id,
-                    dead_for_secs = time_dead,
-                    "removed dead node from vector clocks"
-                );
-            }
-        }
-
-        // Warn if clocks are still large after GC
-        if largest_clock_size > 1000 {
-            warn!(
-                largest_size = largest_clock_size,
-                active_nodes = active_nodes.len(),
-                "Vector clocks still large after GC. Consider shorter retention period or investigating node churn."
-            );
-        }
-    }
+    /// Retained as an `O(1)` no-op: per-actor `BTreeMap` `VectorClock`s have
+    /// been replaced by fixed-size, `Copy`, zero-allocation `ActorClaimStamp`s
+    /// (`REMOTE-P0-3`), so no per-node vector-clock garbage collection is needed.
+    pub async fn run_vector_clock_gc(&self) {}
 
     /// Shutdown the registry
     pub async fn shutdown(&self) {
@@ -13931,6 +13923,7 @@ impl<T: 'static> GossipRegistry<T> {
             gossip_state.pending_outbound_gossip.clear();
             gossip_state.peer_outbound_sync_generation.clear();
             gossip_state.peer_last_boot_id.clear();
+            gossip_state.peer_last_boot_id_by_peer.clear();
         }
 
         debug!("gossip registry shutdown complete");
@@ -15105,25 +15098,24 @@ impl<T: 'static> GossipRegistry<T> {
 
     /// Causal-precedence + remove-wins comparator used by `deduplicate_changes`.
     fn change_wins(candidate: &RegistryChange, existing: &RegistryChange) -> bool {
-        let cand_clock = Self::change_vector_clock(candidate);
-        let exist_clock = Self::change_vector_clock(existing);
-        match cand_clock.compare(exist_clock) {
-            crate::ClockOrdering::After => true,
-            crate::ClockOrdering::Before => false,
-            crate::ClockOrdering::Equal | crate::ClockOrdering::Concurrent => {
+        let cand_stamp = Self::change_claim_stamp(candidate);
+        let exist_stamp = Self::change_claim_stamp(existing);
+        match cand_stamp.ordering_key().cmp(&exist_stamp.ordering_key()) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => {
                 // Remove-wins: `ActorRemoved` displaces `ActorAdded`, never the
-                // reverse, on causal ties. Two `ActorRemoved` for the same name
-                // are kept stably (existing wins). Two `ActorAdded` likewise.
+                // reverse, on exact stamp ties.
                 matches!(candidate, RegistryChange::ActorRemoved { .. })
                     && !matches!(existing, RegistryChange::ActorRemoved { .. })
             }
         }
     }
 
-    fn change_vector_clock(change: &RegistryChange) -> &crate::VectorClock {
+    fn change_claim_stamp(change: &RegistryChange) -> &crate::ActorClaimStamp {
         match change {
-            RegistryChange::ActorAdded { location, .. } => &location.vector_clock,
-            RegistryChange::ActorRemoved { vector_clock, .. } => vector_clock,
+            RegistryChange::ActorAdded { location, .. } => &location.claim_stamp,
+            RegistryChange::ActorRemoved { claim_stamp, .. } => claim_stamp,
         }
     }
 
@@ -15223,70 +15215,8 @@ impl<T: 'static> GossipRegistry<T> {
             .collect()
     }
 
-    /// Compact a queued `RegistryChange`'s vector clock while preserving the
-    /// actor owner's clock component (and, for `ActorRemoved`, both the dead
-    /// actor's owner from `removed_actors` and `removing_node_id`) so stale
-    /// owner updates cannot bypass a peer-death tombstone after compaction.
-    fn compact_registry_change_clock(&self, change: &RegistryChange, max_clock_size: usize) {
-        match change {
-            RegistryChange::ActorAdded { location, .. } => {
-                if location.vector_clock.len() > max_clock_size {
-                    location
-                        .vector_clock
-                        .compact_keeping_owner(max_clock_size, location.node_id);
-                }
-            }
-            RegistryChange::ActorRemoved {
-                name,
-                vector_clock,
-                removing_node_id,
-                ..
-            } => {
-                if vector_clock.len() > max_clock_size {
-                    let owner_node_id = self
-                        .actor_state
-                        .removed_actors
-                        .read_sync(name.as_str(), |_, tombstone| tombstone.owner_node_id)
-                        .flatten()
-                        .or_else(|| {
-                            self.actor_state
-                                .known_actors
-                                .read_sync(name.as_str(), |_, loc| loc.node_id)
-                        })
-                        .or_else(|| {
-                            self.actor_state
-                                .local_actors
-                                .read_sync(name.as_str(), |_, loc| loc.node_id)
-                        });
-                    match owner_node_id {
-                        Some(owner) if owner != *removing_node_id => {
-                            vector_clock
-                                .compact_keeping_nodes(max_clock_size, &[owner, *removing_node_id]);
-                        }
-                        _ => {
-                            vector_clock.compact_keeping_owner(max_clock_size, *removing_node_id);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     async fn enforce_bounds(&self) {
         let mut gossip_state = self.gossip_state.lock().await;
-
-        // Apply vector clock compaction to all changes before bounds enforcement
-        let max_clock_size = self.config.max_vector_clock_size;
-
-        // Compact vector clocks in pending changes (protecting each actor's owner)
-        for change in &gossip_state.pending_changes {
-            self.compact_registry_change_clock(change, max_clock_size);
-        }
-
-        // Compact vector clocks in urgent changes (protecting each actor's owner)
-        for change in &gossip_state.urgent_changes {
-            self.compact_registry_change_clock(change, max_clock_size);
-        }
 
         // Bound `removed_actors` tombstones to 2 * max_known_actors (oldest first)
         let max_tombstones = self.config.max_known_actors.saturating_mul(2).max(1);
@@ -18339,10 +18269,9 @@ mod tests {
         let registry = GossipRegistry::<()>::new(test_addr(18_080), config);
         let local_actors: Vec<_> = (0..8)
             .map(|i| {
-                let mut location = test_location(test_addr(7777));
+                let mut location =
+                    RemoteActorLocation::new_with_peer(test_addr(7777), registry.peer_id.clone());
                 location.metadata = vec![7; 16 * 1024];
-                location.peer_id = registry.peer_id.clone();
-                location.node_id = registry.peer_id.to_node_id();
                 (format!("large/{i}"), location)
             })
             .collect();
@@ -18432,10 +18361,9 @@ mod tests {
         let registry = GossipRegistry::<()>::new(test_addr(18_085), config);
         let local_actors: Vec<_> = (0..8)
             .map(|i| {
-                let mut location = test_location(test_addr(7777));
+                let mut location =
+                    RemoteActorLocation::new_with_peer(test_addr(7777), registry.peer_id.clone());
                 location.metadata = vec![7; 16 * 1024];
-                location.peer_id = registry.peer_id.clone();
-                location.node_id = registry.peer_id.to_node_id();
                 (format!("large/{i}"), location)
             })
             .collect();
@@ -18495,10 +18423,9 @@ mod tests {
         let registry = GossipRegistry::<()>::new(test_addr(18_081), config);
         let local_actors: Vec<_> = (0..8)
             .map(|i| {
-                let mut location = test_location(test_addr(7777));
+                let mut location =
+                    RemoteActorLocation::new_with_peer(test_addr(7777), registry.peer_id.clone());
                 location.metadata = vec![7; 16 * 1024];
-                location.peer_id = registry.peer_id.clone();
-                location.node_id = registry.peer_id.to_node_id();
                 (format!("large/{i}"), location)
             })
             .collect();
@@ -18582,10 +18509,9 @@ mod tests {
     fn oversized_delta_changes(registry: &GossipRegistry<()>) -> Vec<RegistryChange> {
         (0..8)
             .map(|i| {
-                let mut location = test_location(test_addr(7777));
+                let mut location =
+                    RemoteActorLocation::new_with_peer(test_addr(7777), registry.peer_id.clone());
                 location.metadata = vec![7; 16 * 1024];
-                location.peer_id = registry.peer_id.clone();
-                location.node_id = registry.peer_id.to_node_id();
                 let priority = location.priority;
                 RegistryChange::ActorAdded {
                     name: format!("large/{i}"),
@@ -18680,9 +18606,7 @@ mod tests {
         let receiver = GossipRegistry::<()>::new(test_addr(18_091), recv_config);
         let sender_addr = test_addr(7777);
         let stale_name = "stale/gone";
-        let mut stale = test_location(sender_addr);
-        stale.peer_id = sender.peer_id.clone();
-        stale.node_id = sender.peer_id.to_node_id();
+        let stale = RemoteActorLocation::new_with_peer(sender_addr, sender.peer_id.clone());
         let _ = receiver
             .actor_state
             .known_actors
@@ -18700,10 +18624,9 @@ mod tests {
 
         let local_actors: Vec<_> = (0..8)
             .map(|i| {
-                let mut location = test_location(sender_addr);
+                let mut location =
+                    RemoteActorLocation::new_with_peer(sender_addr, sender.peer_id.clone());
                 location.metadata = vec![7; 16 * 1024];
-                location.peer_id = sender.peer_id.clone();
-                location.node_id = sender.peer_id.to_node_id();
                 (format!("large/{i}"), location)
             })
             .collect();
@@ -20692,9 +20615,9 @@ mod tests {
         let peer = test_addr(8081);
         registry.set_peer_capabilities(peer, clock_caps());
 
-        let location = test_location(test_addr(9000));
-        location.vector_clock.increment(location.node_id);
-        let before = location.vector_clock.clone();
+        let mut location = test_location(test_addr(9000));
+        location.claim_stamp.wall_time_ns = 1;
+        let before = location.claim_stamp;
         let sequence_before = {
             let state = registry.gossip_state.lock().await;
             (state.gossip_sequence, state.delta_history.len())
@@ -20706,10 +20629,7 @@ mod tests {
             .expect("probe");
         registry.record_inbound_gossip_extensions(peer, Some(probe), 10_100);
 
-        assert_eq!(
-            location.vector_clock.compare(&before),
-            crate::ClockOrdering::Equal
-        );
+        assert_eq!(location.claim_stamp, before);
         let sequence_after = {
             let state = registry.gossip_state.lock().await;
             (state.gossip_sequence, state.delta_history.len())
@@ -20888,7 +20808,12 @@ mod tests {
             },
             RegistryChange::ActorRemoved {
                 name: "actor2".to_string(),
-                vector_clock: crate::VectorClock::new(),
+                claim_stamp: crate::ActorClaimStamp::unsigned_peer_death(
+                    crate::SecretKey::generate().public(),
+                    1,
+                    [0; 16],
+                    1,
+                ),
                 removing_node_id: crate::SecretKey::generate().public(),
                 priority: RegistrationPriority::Normal,
             },
@@ -20915,10 +20840,9 @@ mod tests {
     #[test]
     fn test_deduplicate_changes_remove_wins_on_reorder() {
         let node = test_peer_id("c7-node").to_node_id();
-        let location = test_location(test_addr(9001));
-        // Bump the `ActorAdded` vector clock once (representing the
-        // initial registration).
-        location.vector_clock.increment(node);
+        let mut location = test_location(test_addr(9001));
+        location.node_id = node;
+        location.claim_stamp = crate::ActorClaimStamp::unsigned_add(node, test_addr(9001), 100);
 
         let add = RegistryChange::ActorAdded {
             name: "x".to_string(),
@@ -20926,20 +20850,16 @@ mod tests {
             priority: RegistrationPriority::Normal,
         };
 
-        // The remove was issued *after* the add — bump the same clock
-        // again so it causally happens-after.
-        let removal_clock = location.vector_clock.clone();
-        removal_clock.increment(node);
+        // The remove was issued *after* the add.
+        let removal_stamp = crate::ActorClaimStamp::unsigned_peer_death(node, 200, [0; 16], 1);
         let remove = RegistryChange::ActorRemoved {
             name: "x".to_string(),
-            vector_clock: removal_clock,
+            claim_stamp: removal_stamp,
             removing_node_id: node,
             priority: RegistrationPriority::Immediate,
         };
 
-        // Out-of-order arrival: remove first, then add. The legacy
-        // implementation kept whichever was inserted last (the add),
-        // resurrecting the deleted actor.
+        // Out-of-order arrival: remove first, then add.
         let reordered = vec![remove.clone(), add.clone()];
         let deduped = GossipRegistry::<()>::deduplicate_changes(reordered);
         assert_eq!(deduped.len(), 1, "should collapse same-name changes");
@@ -20950,27 +20870,23 @@ mod tests {
             deduped[0]
         );
 
-        // Sanity: in-order arrival still produces ActorRemoved as the
-        // winner.
+        // Sanity: in-order arrival still produces ActorRemoved as the winner.
         let in_order = vec![add, remove];
         let deduped = GossipRegistry::<()>::deduplicate_changes(in_order);
         assert_eq!(deduped.len(), 1);
         assert!(matches!(deduped[0], RegistryChange::ActorRemoved { .. }));
     }
 
-    /// C7 tie case: two concurrent changes (equal vector clocks) for
-    /// the same actor — one Add, one Remove — must resolve as Remove
-    /// (remove-wins on tie / tombstone preference).
+    /// C7 tie case: two equal-timestamp changes for the same actor — one Add,
+    /// one Remove — must resolve as Remove (remove-wins on tie / tombstone preference).
     #[test]
     fn test_deduplicate_changes_concurrent_remove_wins() {
         let node_a = test_peer_id("c7-node-a").to_node_id();
         let node_b = test_peer_id("c7-node-b").to_node_id();
-        // Two clocks that are concurrent: each has incremented a
-        // different node, so neither happens-before the other.
-        let add_loc = test_location(test_addr(9002));
-        add_loc.vector_clock.increment(node_a);
-        let remove_clock = crate::VectorClock::new();
-        remove_clock.increment(node_b);
+        let mut add_loc = test_location(test_addr(9002));
+        add_loc.node_id = node_a;
+        add_loc.claim_stamp = crate::ActorClaimStamp::unsigned_add(node_a, test_addr(9002), 100);
+        let remove_stamp = crate::ActorClaimStamp::unsigned_peer_death(node_a, 100, [0; 16], 0);
 
         let add = RegistryChange::ActorAdded {
             name: "y".to_string(),
@@ -20979,7 +20895,7 @@ mod tests {
         };
         let remove = RegistryChange::ActorRemoved {
             name: "y".to_string(),
-            vector_clock: remove_clock,
+            claim_stamp: remove_stamp,
             removing_node_id: node_b,
             priority: RegistrationPriority::Immediate,
         };
@@ -20989,7 +20905,7 @@ mod tests {
             assert_eq!(deduped.len(), 1);
             assert!(
                 matches!(deduped[0], RegistryChange::ActorRemoved { .. }),
-                "concurrent Add+Remove for same name must collapse to Remove"
+                "equal-stamp Add+Remove for same name must collapse to Remove"
             );
         }
     }
@@ -21007,10 +20923,11 @@ mod tests {
             "test_actor"
         );
 
+        let node = crate::SecretKey::generate().public();
         let remove_change = RegistryChange::ActorRemoved {
             name: "test_actor".to_string(),
-            vector_clock: crate::VectorClock::new(),
-            removing_node_id: crate::SecretKey::generate().public(),
+            claim_stamp: crate::ActorClaimStamp::unsigned_peer_death(node, 1, [0; 16], 1),
+            removing_node_id: node,
             priority: RegistrationPriority::Normal,
         };
         assert_eq!(
@@ -23897,31 +23814,32 @@ mod tests {
         let registry = GossipRegistry::<()>::new(test_addr(8080), test_config());
         let actor_name = "test_actor_replace_known";
         let remote_peer = test_peer_id("replace-known-owner");
-        let remote_node = remote_peer.to_node_id();
-        let remote_location = RemoteActorLocation::new_with_peer(test_addr(9002), remote_peer);
-        remote_location.vector_clock.increment(remote_node);
-        let remote_clock = remote_location.vector_clock.clone();
+        let mut remote_location = RemoteActorLocation::new_with_peer(test_addr(9002), remote_peer);
+        remote_location.claim_stamp.wall_time_ns = crate::current_timestamp_nanos();
+        remote_location.claim_stamp.seq = 1;
+        let remote_stamp = remote_location.claim_stamp;
 
         registry
             .actor_state
             .known_actors
             .upsert_sync(actor_name.to_string(), remote_location);
 
+        let local_loc =
+            RemoteActorLocation::new_with_peer(test_addr(9001), registry.peer_id.clone());
         let result = registry
-            .register_actor_replacing_known(actor_name.to_string(), test_location(test_addr(9001)))
+            .register_actor_replacing_known(actor_name.to_string(), local_loc)
             .await;
 
         assert!(result.is_ok());
         assert!(registry.actor_state.local_actors.contains_sync(actor_name));
         assert!(!registry.actor_state.known_actors.contains_sync(actor_name));
-        let replacement_clock = registry
+        let replacement_stamp = registry
             .actor_state
             .local_actors
-            .read_sync(actor_name, |_, location| location.vector_clock.clone())
+            .read_sync(actor_name, |_, location| location.claim_stamp)
             .expect("replacement route must be present");
-        assert_eq!(
-            replacement_clock.compare(&remote_clock),
-            crate::ClockOrdering::After,
+        assert!(
+            replacement_stamp.ordering_key() > remote_stamp.ordering_key(),
             "replacement must causally dominate the learned owner so every peer converges"
         );
     }
@@ -24014,7 +23932,7 @@ mod tests {
         registry.add_peer(test_addr(8081)).await;
         let mut location = test_location(test_addr(9001));
         location.priority = RegistrationPriority::Immediate;
-        location.vector_clock.increment(location.node_id);
+        location.claim_stamp.wall_time_ns = 1;
 
         {
             let mut gossip_state = registry.gossip_state.lock().await;
@@ -24177,7 +24095,8 @@ mod tests {
     async fn test_apply_delta() {
         let registry = GossipRegistry::<()>::new(test_addr(8080), test_config());
 
-        let location = test_location(test_addr(9001));
+        let sender = test_peer_id("node_b");
+        let location = RemoteActorLocation::new_with_peer(test_addr(9001), sender.clone());
         let delta = RegistryDelta {
             since_sequence: 0,
             current_sequence: 1,
@@ -24186,7 +24105,7 @@ mod tests {
                 location,
                 priority: RegistrationPriority::Normal,
             }],
-            sender_peer_id: test_peer_id("node_b"),
+            sender_peer_id: sender,
             wall_clock_time: current_timestamp(),
             precise_timing_nanos: crate::current_timestamp_nanos(),
         };
@@ -24327,8 +24246,9 @@ mod tests {
         let registry = GossipRegistry::<()>::new(test_addr(8080), config);
         let sender_a = test_peer_id("admission-owner-a");
         let sender_b = test_peer_id("admission-owner-b");
-        let initial = RemoteActorLocation::new_with_peer(test_addr(8700), sender_a.clone());
-        initial.vector_clock.increment(sender_a.to_node_id());
+        let mut initial = RemoteActorLocation::new_with_peer(test_addr(8700), sender_a.clone());
+        initial.claim_stamp.wall_time_ns = 100;
+        initial.claim_stamp.seq = 1;
         registry
             .apply_delta(RegistryDelta {
                 since_sequence: 0,
@@ -24346,8 +24266,8 @@ mod tests {
             .unwrap();
 
         let mut moved = RemoteActorLocation::new_with_peer(test_addr(8701), sender_b.clone());
-        moved.vector_clock = initial.vector_clock.clone();
-        moved.vector_clock.increment(sender_b.to_node_id());
+        moved.claim_stamp.wall_time_ns = 200;
+        moved.claim_stamp.seq = 2;
         registry
             .apply_delta(RegistryDelta {
                 since_sequence: 1,
@@ -24455,7 +24375,8 @@ mod tests {
     async fn apply_delta_returns_immediate_names_only_when_mutating_state() {
         let registry = GossipRegistry::<()>::new(test_addr(8080), test_config());
 
-        let location = test_location(test_addr(9001));
+        let sender = test_peer_id("node_b");
+        let location = RemoteActorLocation::new_with_peer(test_addr(9001), sender.clone());
         let make_delta = || RegistryDelta {
             since_sequence: 0,
             current_sequence: 0,
@@ -24464,7 +24385,7 @@ mod tests {
                 location: location.clone(),
                 priority: RegistrationPriority::Immediate,
             }],
-            sender_peer_id: test_peer_id("node_b"),
+            sender_peer_id: sender.clone(),
             wall_clock_time: current_timestamp(),
             precise_timing_nanos: crate::current_timestamp_nanos(),
         };
@@ -24488,15 +24409,16 @@ mod tests {
     async fn apply_delta_excludes_non_immediate_priority_from_ack_list() {
         let registry = GossipRegistry::<()>::new(test_addr(8080), test_config());
 
+        let sender = test_peer_id("node_b");
         let delta = RegistryDelta {
             since_sequence: 0,
             current_sequence: 1,
             changes: vec![RegistryChange::ActorAdded {
                 name: "normal_actor".to_string(),
-                location: test_location(test_addr(9001)),
+                location: RemoteActorLocation::new_with_peer(test_addr(9001), sender.clone()),
                 priority: RegistrationPriority::Normal,
             }],
-            sender_peer_id: test_peer_id("node_b"),
+            sender_peer_id: sender,
             wall_clock_time: current_timestamp(),
             precise_timing_nanos: crate::current_timestamp_nanos(),
         };
@@ -27055,15 +26977,23 @@ mod tests {
         config.vector_clock_retention_period = Duration::from_secs(10);
         let registry = GossipRegistry::<()>::new(test_addr(8081), config);
 
-        let old_clock = crate::VectorClock::new();
-        old_clock.increment(registry.peer_id.to_node_id());
-        let fresh_clock = old_clock.clone();
-        fresh_clock.increment(registry.peer_id.to_node_id());
+        let old_stamp = crate::ActorClaimStamp::unsigned_peer_death(
+            registry.peer_id.to_node_id(),
+            100,
+            [0; 16],
+            1,
+        );
+        let fresh_stamp = crate::ActorClaimStamp::unsigned_peer_death(
+            registry.peer_id.to_node_id(),
+            200,
+            [0; 16],
+            2,
+        );
 
         let _ = registry.actor_state.removed_actors.upsert_sync(
             "old_tombstone".to_string(),
             RemovedActorTombstone {
-                vector_clock: old_clock,
+                claim_stamp: old_stamp,
                 removed_at: current_timestamp().saturating_sub(11),
                 removed_at_instant: Instant::now()
                     .checked_sub(Duration::from_secs(11))
@@ -27075,7 +27005,7 @@ mod tests {
         );
         let _ = registry.actor_state.removed_actors.upsert_sync(
             "fresh_tombstone".to_string(),
-            RemovedActorTombstone::new(fresh_clock),
+            RemovedActorTombstone::new(fresh_stamp),
         );
 
         registry.cleanup_stale_actors().await;
@@ -27368,7 +27298,7 @@ mod tests {
         let actor_name = "svc-x";
 
         let location = RemoteActorLocation::new_with_peer(peer_addr, peer_id.clone());
-        let pre_removal_clock = location.vector_clock.clone();
+        let pre_removal_stamp = location.claim_stamp;
 
         {
             let mut gossip_state = registry.gossip_state.lock().await;
@@ -27416,22 +27346,19 @@ mod tests {
             "sanity: actor must actually be reaped"
         );
 
-        let tombstone_clock = registry
+        let tombstone_stamp = registry
             .actor_state
             .removed_actors
-            .read_sync(actor_name, |_, tombstone| tombstone.vector_clock.clone());
-        let tombstone_clock = tombstone_clock.expect(
+            .read_sync(actor_name, |_, tombstone| tombstone.claim_stamp);
+        let tombstone_stamp = tombstone_stamp.expect(
             "cleanup_dead_peers must record a RemovedActorTombstone, like every other \
              removal path (unregister_actor / apply_delta_from), or stale peer copies \
              can resurrect the actor",
         );
         assert!(
-            matches!(
-                pre_removal_clock.compare(&tombstone_clock),
-                crate::ClockOrdering::Before
-            ),
-            "tombstone must be causally after the reaped actor's vector clock so it \
-             dominates any stale copy still holding the original clock"
+            pre_removal_stamp.ordering_key() < tombstone_stamp.ordering_key(),
+            "tombstone must be causally after the reaped actor's stamp so it \
+             dominates any stale copy still holding the original stamp"
         );
 
         let gossip_state = registry.gossip_state.lock().await;
@@ -27644,10 +27571,9 @@ mod tests {
         // Build the new delta the peer is about to deliver.
         let mut new_location =
             RemoteActorLocation::new_with_peer(sender_addr, sender_peer_id.clone());
-        new_location.vector_clock = prior_location.vector_clock.clone();
-        new_location
-            .vector_clock
-            .increment(sender_peer_id.to_node_id());
+        new_location.claim_stamp.wall_time_ns =
+            prior_location.claim_stamp.wall_time_ns.saturating_add(1);
+        new_location.claim_stamp.seq = prior_location.claim_stamp.seq.saturating_add(1);
         let delta = RegistryDelta {
             since_sequence: 0,
             current_sequence: 1,
@@ -27729,11 +27655,12 @@ mod tests {
         let stale_peer = test_peer_id("stale-delta-owner");
         let fresh_peer = test_peer_id("fresh-delta-owner");
 
-        let stale = RemoteActorLocation::new_with_peer(test_addr(7121), stale_peer.clone());
-        stale.vector_clock.increment(stale_peer.to_node_id());
+        let mut stale = RemoteActorLocation::new_with_peer(test_addr(7121), stale_peer.clone());
+        stale.claim_stamp.wall_time_ns = 100;
+        stale.claim_stamp.seq = 1;
         let mut fresh = RemoteActorLocation::new_with_peer(test_addr(7122), fresh_peer.clone());
-        fresh.vector_clock = stale.vector_clock.clone();
-        fresh.vector_clock.increment(fresh_peer.to_node_id());
+        fresh.claim_stamp.wall_time_ns = 200;
+        fresh.claim_stamp.seq = 2;
 
         let delta = RegistryDelta {
             since_sequence: 0,
@@ -28519,14 +28446,20 @@ mod tests {
             }
             // ...then the 100 most recent changes, all removals.
             for i in 0..100 {
+                let remover = crate::KeyPair::new_for_testing("qa_r12_remover")
+                    .peer_id()
+                    .to_node_id();
                 gossip_state
                     .pending_changes
                     .push(RegistryChange::ActorRemoved {
                         name: format!("removed{i}"),
-                        vector_clock: crate::VectorClock::new(),
-                        removing_node_id: crate::KeyPair::new_for_testing("qa_r12_remover")
-                            .peer_id()
-                            .to_node_id(),
+                        claim_stamp: crate::ActorClaimStamp::unsigned_peer_death(
+                            remover,
+                            i as u64 + 1,
+                            [0; 16],
+                            1,
+                        ),
+                        removing_node_id: remover,
                         priority: RegistrationPriority::Normal,
                     });
             }
@@ -29568,19 +29501,20 @@ mod tests {
     async fn apply_delta_records_tombstone_when_remove_arrives_before_add() {
         let reg = GossipRegistry::<()>::new(test_addr(7052), test_config());
         let actor = "actor.remove.before.add";
-        let peer = test_peer_id("remove-before-add-peer");
+        let owner_kp = KeyPair::new_for_testing("remove-before-add-peer");
+        let peer = owner_kp.peer_id();
         let node = peer.to_node_id();
-        let loc = RemoteActorLocation::new_with_peer(test_addr(9252), peer.clone());
-        loc.vector_clock.increment(node);
-        let removal_clock = loc.vector_clock.clone();
-        removal_clock.increment(node);
+        let mut loc = RemoteActorLocation::new_with_peer(test_addr(9252), peer.clone());
+        loc.sign_claim(&owner_kp, actor, 100, [1u8; 16], 1);
+        let removal_stamp =
+            crate::ActorClaimStamp::sign_remove(&owner_kp, actor, 200, [1u8; 16], 2);
 
         reg.apply_delta(RegistryDelta {
             since_sequence: 0,
             current_sequence: 2,
             changes: vec![RegistryChange::ActorRemoved {
                 name: actor.to_string(),
-                vector_clock: removal_clock,
+                claim_stamp: removal_stamp,
                 removing_node_id: node,
                 priority: RegistrationPriority::Normal,
             }],
@@ -29618,14 +29552,14 @@ mod tests {
         let actor = "actor.fullsync.tombstone";
         let peer = test_peer_id("fullsync-tombstone-peer");
         let node = peer.to_node_id();
-        let loc = RemoteActorLocation::new_with_peer(test_addr(9253), peer.clone());
-        loc.vector_clock.increment(node);
-        let removal_clock = loc.vector_clock.clone();
-        removal_clock.increment(node);
+        let mut loc = RemoteActorLocation::new_with_peer(test_addr(9253), peer.clone());
+        loc.claim_stamp.wall_time_ns = 100;
+        loc.claim_stamp.seq = 1;
+        let removal_stamp = crate::ActorClaimStamp::unsigned_peer_death(node, 200, [0; 16], 2);
         let _ = reg
             .actor_state
             .removed_actors
-            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_clock));
+            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_stamp));
 
         let mut remote_local = HashMap::new();
         remote_local.insert(actor.to_string(), loc);
@@ -29645,16 +29579,16 @@ mod tests {
         let peer = test_peer_id("fullsync-third-party-replay-peer");
         let reflector = test_peer_id("fullsync-third-party-reflector");
         let owner_node = peer.to_node_id();
-        let observer_node = reg.peer_id.to_node_id();
-        let loc = RemoteActorLocation::new_with_peer(test_addr(9255), peer.clone());
-        loc.vector_clock.increment(owner_node);
+        let mut loc = RemoteActorLocation::new_with_peer(test_addr(9255), peer.clone());
+        loc.claim_stamp.wall_time_ns = 100;
+        loc.claim_stamp.seq = 1;
 
-        let removal_clock = loc.vector_clock.clone();
-        removal_clock.increment(observer_node);
+        let removal_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 100, [0; 16], 1);
         let _ = reg
             .actor_state
             .removed_actors
-            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_clock));
+            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_stamp));
 
         let mut remote_known = HashMap::new();
         remote_known.insert(actor.to_string(), loc);
@@ -29681,16 +29615,16 @@ mod tests {
         let actor = "actor.fullsync.stale-direct-owner";
         let peer = test_peer_id("fullsync-stale-direct-owner-peer");
         let owner_node = peer.to_node_id();
-        let observer_node = reg.peer_id.to_node_id();
-        let loc = RemoteActorLocation::new_with_peer(test_addr(9257), peer.clone());
-        loc.vector_clock.increment(owner_node);
+        let mut loc = RemoteActorLocation::new_with_peer(test_addr(9257), peer.clone());
+        loc.claim_stamp.wall_time_ns = 100;
+        loc.claim_stamp.seq = 1;
 
-        let removal_clock = loc.vector_clock.clone();
-        removal_clock.increment(observer_node);
+        let removal_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 100, [0; 16], 1);
         let _ = reg
             .actor_state
             .removed_actors
-            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_clock));
+            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_stamp));
 
         let mut remote_local = HashMap::new();
         remote_local.insert(actor.to_string(), loc);
@@ -29710,18 +29644,19 @@ mod tests {
         let actor = "actor.fullsync.recovered-owner";
         let peer = test_peer_id("fullsync-recovered-owner-peer");
         let owner_node = peer.to_node_id();
-        let observer_node = reg.peer_id.to_node_id();
-        let loc = RemoteActorLocation::new_with_peer(test_addr(9259), peer.clone());
-        loc.vector_clock.increment(owner_node);
+        let mut loc = RemoteActorLocation::new_with_peer(test_addr(9259), peer.clone());
+        loc.claim_stamp.wall_time_ns = 100;
+        loc.claim_stamp.seq = 1;
 
-        let removal_clock = loc.vector_clock.clone();
-        removal_clock.increment(observer_node);
+        let removal_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 100, [0; 16], 1);
         let _ = reg
             .actor_state
             .removed_actors
-            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_clock));
+            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_stamp));
 
-        loc.vector_clock.increment(owner_node);
+        loc.claim_stamp.wall_time_ns = 200;
+        loc.claim_stamp.seq = 2;
         let mut remote_local = HashMap::new();
         remote_local.insert(actor.to_string(), loc);
         reg.merge_full_sync(remote_local, HashMap::new(), peer, test_addr(7060), 1, 0)
@@ -29740,16 +29675,16 @@ mod tests {
         let peer = test_peer_id("delta-third-party-replay-peer");
         let reflector = test_peer_id("delta-third-party-reflector");
         let owner_node = peer.to_node_id();
-        let observer_node = reg.peer_id.to_node_id();
-        let loc = RemoteActorLocation::new_with_peer(test_addr(9259), peer.clone());
-        loc.vector_clock.increment(owner_node);
+        let mut loc = RemoteActorLocation::new_with_peer(test_addr(9259), peer.clone());
+        loc.claim_stamp.wall_time_ns = 100;
+        loc.claim_stamp.seq = 1;
 
-        let removal_clock = loc.vector_clock.clone();
-        removal_clock.increment(observer_node);
+        let removal_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 100, [0; 16], 1);
         let _ = reg
             .actor_state
             .removed_actors
-            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_clock));
+            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_stamp));
 
         reg.apply_delta(RegistryDelta {
             since_sequence: 0,
@@ -29780,16 +29715,16 @@ mod tests {
         let owner = test_peer_id("delta-forged-owner");
         let attacker = test_peer_id("delta-forged-attacker");
         let owner_node = owner.to_node_id();
-        let observer_node = reg.peer_id.to_node_id();
-        let loc = RemoteActorLocation::new_with_peer(test_addr(9264), owner.clone());
-        loc.vector_clock.increment(owner_node);
+        let mut loc = RemoteActorLocation::new_with_peer(test_addr(9264), owner.clone());
+        loc.claim_stamp.wall_time_ns = 100;
+        loc.claim_stamp.seq = 1;
 
-        let removal_clock = loc.vector_clock.clone();
-        removal_clock.increment(observer_node);
+        let removal_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 100, [0; 16], 1);
         let _ = reg
             .actor_state
             .removed_actors
-            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_clock));
+            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_stamp));
 
         let mut streaming_state = crate::protocol::StreamingState::new();
         crate::protocol::process_read_result(
@@ -29839,16 +29774,16 @@ mod tests {
         let actor = "actor.delta.unauthenticated";
         let owner = test_peer_id("delta-unauth-owner");
         let owner_node = owner.to_node_id();
-        let observer_node = reg.peer_id.to_node_id();
-        let loc = RemoteActorLocation::new_with_peer(test_addr(9266), owner.clone());
-        loc.vector_clock.increment(owner_node);
+        let mut loc = RemoteActorLocation::new_with_peer(test_addr(9266), owner.clone());
+        loc.claim_stamp.wall_time_ns = 100;
+        loc.claim_stamp.seq = 1;
 
-        let removal_clock = loc.vector_clock.clone();
-        removal_clock.increment(observer_node);
+        let removal_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 100, [0; 16], 1);
         let _ = reg
             .actor_state
             .removed_actors
-            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_clock));
+            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_stamp));
 
         let mut streaming_state = crate::protocol::StreamingState::new();
         crate::protocol::process_read_result(
@@ -29894,16 +29829,16 @@ mod tests {
         let actor = "actor.delta.stale-direct-owner";
         let peer = test_peer_id("delta-stale-direct-owner-peer");
         let owner_node = peer.to_node_id();
-        let observer_node = reg.peer_id.to_node_id();
-        let loc = RemoteActorLocation::new_with_peer(test_addr(9262), peer.clone());
-        loc.vector_clock.increment(owner_node);
+        let mut loc = RemoteActorLocation::new_with_peer(test_addr(9262), peer.clone());
+        loc.claim_stamp.wall_time_ns = 100;
+        loc.claim_stamp.seq = 1;
 
-        let removal_clock = loc.vector_clock.clone();
-        removal_clock.increment(observer_node);
+        let removal_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 100, [0; 16], 1);
         let _ = reg
             .actor_state
             .removed_actors
-            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_clock));
+            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_stamp));
 
         reg.apply_delta(RegistryDelta {
             since_sequence: 0,
@@ -29933,18 +29868,19 @@ mod tests {
         let actor = "actor.delta.recovered-owner";
         let peer = test_peer_id("delta-recovered-owner-peer");
         let owner_node = peer.to_node_id();
-        let observer_node = reg.peer_id.to_node_id();
-        let loc = RemoteActorLocation::new_with_peer(test_addr(9263), peer.clone());
-        loc.vector_clock.increment(owner_node);
+        let mut loc = RemoteActorLocation::new_with_peer(test_addr(9263), peer.clone());
+        loc.claim_stamp.wall_time_ns = 100;
+        loc.claim_stamp.seq = 1;
 
-        let removal_clock = loc.vector_clock.clone();
-        removal_clock.increment(observer_node);
+        let removal_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 100, [0; 16], 1);
         let _ = reg
             .actor_state
             .removed_actors
-            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_clock));
+            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_stamp));
 
-        loc.vector_clock.increment(owner_node);
+        loc.claim_stamp.wall_time_ns = 200;
+        loc.claim_stamp.seq = 2;
         reg.apply_delta(RegistryDelta {
             since_sequence: 0,
             current_sequence: 1,
@@ -29966,14 +29902,6 @@ mod tests {
         );
     }
 
-    /// A restarted owner's vector clock resets to a fresh, low value, while a
-    /// pre-crash peer-death tombstone still carries the old, high owner
-    /// clock component. Once the owner reconnects and R-11's session
-    /// mechanism confirms a genuine sequence-reset restart for it, its
-    /// re-registration must recover through the stale tombstone even though
-    /// its reset clock is strictly lower than the tombstone's -- otherwise
-    /// the actor stays rejected everywhere but the restarted node itself for
-    /// up to `vector_clock_retention_period`.
     #[tokio::test]
     async fn apply_delta_restarted_owner_recovers_through_stale_pre_crash_tombstone() {
         let reg = GossipRegistry::<()>::new(
@@ -29983,20 +29911,15 @@ mod tests {
         let actor = "actor.delta.restarted-owner";
         let owner = test_peer_id("restart-tombstone-owner-peer");
         let owner_node = owner.to_node_id();
-        let observer_node = reg.peer_id.to_node_id();
         let peer_addr = test_addr(9910);
         let session_source = test_addr(55101);
 
-        // Pre-crash state: the owner's clock grew well beyond 1 before an
-        // observer recorded a death tombstone against it.
-        let pre_crash_clock = crate::VectorClock::new();
-        for _ in 0..5 {
-            pre_crash_clock.increment(owner_node);
-        }
-        pre_crash_clock.increment(observer_node);
+        // Pre-crash state: high stamp before an observer recorded a death tombstone.
+        let pre_crash_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 500, [0; 16], 5);
         let _ = reg.actor_state.removed_actors.upsert_sync(
             actor.to_string(),
-            RemovedActorTombstone::new(pre_crash_clock),
+            RemovedActorTombstone::new(pre_crash_stamp),
         );
 
         // Pre-crash: the owner had a live session with a high gossip sequence.
@@ -30016,9 +29939,6 @@ mod tests {
         )
         .await;
 
-        // The owner restarts: a fresh TLS-authenticated session is armed for
-        // it, exactly as production does on a new inbound/outbound
-        // connection (see `arm_sequence_reset_for_new_session`).
         reg.arm_sequence_reset_for_new_session(
             peer_addr,
             owner_node,
@@ -30028,11 +29948,6 @@ mod tests {
         )
         .await;
 
-        // The restarted owner's OWN first FullSync on the new session
-        // carries a lower sequence than the pre-crash high-water mark --
-        // exactly the evidence a genuine restart leaves behind, matching the
-        // real production handshake (a fresh connection sends its FullSync
-        // before any deltas).
         reg.merge_full_sync_from(
             HashMap::new(),
             HashMap::new(),
@@ -30050,10 +29965,10 @@ mod tests {
             state.peers.get(&peer_addr).unwrap().current_session_epoch
         };
 
-        // Restarted process: a fresh vector clock, far below the pre-crash
-        // tombstone's owner component.
-        let loc = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
-        loc.vector_clock.increment(owner_node);
+        // Restarted process: a lower stamp than the pre-crash tombstone.
+        let mut loc = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
+        loc.claim_stamp.wall_time_ns = 100;
+        loc.claim_stamp.seq = 1;
 
         reg.apply_delta_from(
             RegistryDelta {
@@ -30097,24 +30012,18 @@ mod tests {
         let actor = "actor.delta.replayed-reset-clock";
         let owner = test_peer_id("restart-tombstone-replay-peer");
         let owner_node = owner.to_node_id();
-        let observer_node = reg.peer_id.to_node_id();
         let peer_addr = test_addr(9911);
 
-        let pre_crash_clock = crate::VectorClock::new();
-        for _ in 0..5 {
-            pre_crash_clock.increment(owner_node);
-        }
-        pre_crash_clock.increment(observer_node);
+        let pre_crash_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 500, [0; 16], 5);
         let _ = reg.actor_state.removed_actors.upsert_sync(
             actor.to_string(),
-            RemovedActorTombstone::new(pre_crash_clock),
+            RemovedActorTombstone::new(pre_crash_stamp),
         );
 
-        // No peer added, no session ever armed: this is the "no session
-        // context to validate against" path -- the same shape a forged or
-        // replayed low-clock claim would take.
-        let loc = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
-        loc.vector_clock.increment(owner_node);
+        let mut loc = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
+        loc.claim_stamp.wall_time_ns = 100;
+        loc.claim_stamp.seq = 1;
 
         reg.apply_delta(RegistryDelta {
             since_sequence: 0,
@@ -30206,22 +30115,21 @@ mod tests {
 
         // The owner itself explicitly unregisters this actor DURING the
         // current restarted session.
-        let removal_clock = crate::VectorClock::new();
-        for _ in 0..5 {
-            removal_clock.increment(owner_node);
-        }
+        let removal_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 500, [0; 16], 5);
         let _ = reg.actor_state.removed_actors.upsert_sync(
             actor.to_string(),
             RemovedActorTombstone::with_kind_owner_and_epoch(
-                removal_clock,
+                removal_stamp,
                 TombstoneKind::ExplicitUnregister,
                 Some(owner_node),
                 Some(captured_epoch),
             ),
         );
 
-        let loc = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
-        loc.vector_clock.increment(owner_node);
+        let mut loc = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
+        loc.claim_stamp.wall_time_ns = 100;
+        loc.claim_stamp.seq = 1;
 
         reg.apply_delta_from(
             RegistryDelta {
@@ -30267,21 +30175,17 @@ mod tests {
         let actor = "actor.delta.steady-state-no-restart";
         let owner = test_peer_id("restart-tombstone-steady-state-peer");
         let owner_node = owner.to_node_id();
-        let observer_node = reg.peer_id.to_node_id();
         let peer_addr = test_addr(9920);
         let session_source = test_addr(55112);
 
         // A peer-death tombstone exists (perhaps left over from a much
         // earlier, unrelated incarnation of this actor name).
-        let removal_clock = crate::VectorClock::new();
-        for _ in 0..5 {
-            removal_clock.increment(owner_node);
-        }
-        removal_clock.increment(observer_node);
+        let removal_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 500, [0; 16], 5);
         let _ = reg
             .actor_state
             .removed_actors
-            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_clock));
+            .upsert_sync(actor.to_string(), RemovedActorTombstone::new(removal_stamp));
 
         // The owner connects for the first time ever (never seen before --
         // `last_sequence` starts at 0) and its session is armed, exactly
@@ -30327,8 +30231,9 @@ mod tests {
             peer_info.current_session_epoch
         };
 
-        let loc = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
-        loc.vector_clock.increment(owner_node);
+        let mut loc = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
+        loc.claim_stamp.wall_time_ns = 100;
+        loc.claim_stamp.seq = 1;
 
         reg.apply_delta_from(
             RegistryDelta {
@@ -30375,17 +30280,13 @@ mod tests {
         let actor = "actor.delta.self-healed-successor";
         let owner = test_peer_id("restart-tombstone-self-heal-peer");
         let owner_node = owner.to_node_id();
-        let observer_node = reg.peer_id.to_node_id();
         let peer_addr = test_addr(9921);
 
-        let pre_crash_clock = crate::VectorClock::new();
-        for _ in 0..5 {
-            pre_crash_clock.increment(owner_node);
-        }
-        pre_crash_clock.increment(observer_node);
+        let pre_crash_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 500, [0; 16], 5);
         let _ = reg.actor_state.removed_actors.upsert_sync(
             actor.to_string(),
-            RemovedActorTombstone::new(pre_crash_clock),
+            RemovedActorTombstone::new(pre_crash_stamp),
         );
 
         // The ORIGINAL session: armed, and its restart is genuinely
@@ -30481,8 +30382,9 @@ mod tests {
             peer_info.current_session_epoch
         };
 
-        let loc = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
-        loc.vector_clock.increment(owner_node);
+        let mut loc = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
+        loc.claim_stamp.wall_time_ns = 100;
+        loc.claim_stamp.seq = 1;
 
         reg.apply_delta_from(
             RegistryDelta {
@@ -30799,15 +30701,15 @@ mod tests {
         );
         let actor = "actor.unknown-removal-provenance";
         let reporter = test_peer_id("unknown-removal-reporter");
-        let clock = crate::VectorClock::new();
-        clock.increment(reporter.to_node_id());
+        let stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(reporter.to_node_id(), 100, [0; 16], 1);
 
         reg.apply_delta(RegistryDelta {
             since_sequence: 0,
             current_sequence: 1,
             changes: vec![RegistryChange::ActorRemoved {
                 name: actor.to_string(),
-                vector_clock: clock,
+                claim_stamp: stamp,
                 removing_node_id: reporter.to_node_id(),
                 priority: RegistrationPriority::Normal,
             }],
@@ -30834,27 +30736,28 @@ mod tests {
             test_config_with_seed("tombstone-owner-provenance"),
         );
         let actor = "actor.removal.owner-provenance";
-        let owner = test_peer_id("tombstone-owner-provenance-owner");
+        let owner_kp = KeyPair::new_for_testing("tombstone-owner-provenance-owner");
+        let owner = owner_kp.peer_id();
         let owner_node = owner.to_node_id();
         let observer = test_peer_id("tombstone-owner-provenance-observer");
         let observer_node = observer.to_node_id();
+        let boot = [0x22u8; 16];
 
-        let known = RemoteActorLocation::new_with_peer(test_addr(9926), owner.clone());
-        known.vector_clock.increment(owner_node);
+        let mut known = RemoteActorLocation::new_with_peer(test_addr(9926), owner.clone());
+        known.sign_claim(&owner_kp, actor, 100, boot, 1);
         let _ = reg
             .actor_state
             .known_actors
             .upsert_sync(actor.to_string(), known);
 
-        let peer_death_clock = crate::VectorClock::new();
-        peer_death_clock.increment(owner_node);
-        peer_death_clock.increment(observer_node);
+        let peer_death_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 100, boot, 1);
         reg.apply_delta(RegistryDelta {
             since_sequence: 0,
             current_sequence: 1,
             changes: vec![RegistryChange::ActorRemoved {
                 name: actor.to_string(),
-                vector_clock: peer_death_clock.clone(),
+                claim_stamp: peer_death_stamp,
                 removing_node_id: observer_node,
                 priority: RegistrationPriority::Normal,
             }],
@@ -30873,14 +30776,13 @@ mod tests {
         assert_eq!(peer_death.kind, TombstoneKind::PeerDeath);
         assert_eq!(peer_death.owner_node_id, Some(owner_node));
 
-        let explicit_clock = peer_death_clock;
-        explicit_clock.increment(owner_node);
+        let explicit_stamp = crate::ActorClaimStamp::sign_remove(&owner_kp, actor, 200, boot, 2);
         reg.apply_delta(RegistryDelta {
             since_sequence: 1,
             current_sequence: 2,
             changes: vec![RegistryChange::ActorRemoved {
                 name: actor.to_string(),
-                vector_clock: explicit_clock,
+                claim_stamp: explicit_stamp,
                 removing_node_id: owner_node,
                 priority: RegistrationPriority::Normal,
             }],
@@ -30899,21 +30801,21 @@ mod tests {
         assert_eq!(tombstone.kind, TombstoneKind::ExplicitUnregister);
         assert_eq!(tombstone.owner_node_id, Some(owner_node));
 
-        let equal_location = RemoteActorLocation::new_with_peer(test_addr(9926), owner.clone());
-        equal_location.vector_clock.merge(&tombstone.vector_clock);
+        let mut equal_location = RemoteActorLocation::new_with_peer(test_addr(9926), owner.clone());
+        equal_location.sign_claim(&owner_kp, actor, 200, boot, 2);
         assert!(
             !owner_recovery_wins_tombstone(&equal_location, &owner, &tombstone, false, None),
-            "equal-clock non-restart data must not bypass the upgraded explicit-removal tombstone"
+            "equal-stamp non-restart data must not bypass the upgraded explicit-removal tombstone"
         );
 
         let same_session_tombstone = RemovedActorTombstone::with_kind_owner_and_epoch(
-            tombstone.vector_clock.clone(),
+            tombstone.claim_stamp,
             tombstone.kind,
             tombstone.owner_node_id,
             Some(77),
         );
-        let reset_location = RemoteActorLocation::new_with_peer(test_addr(9926), owner.clone());
-        reset_location.vector_clock.increment(owner_node);
+        let mut reset_location = RemoteActorLocation::new_with_peer(test_addr(9926), owner.clone());
+        reset_location.sign_claim(&owner_kp, actor, 100, boot, 1);
         assert!(
             !owner_recovery_wins_tombstone(
                 &reset_location,
@@ -30922,35 +30824,32 @@ mod tests {
                 true,
                 Some(77),
             ),
-            "in-session lower-clock replay must not bypass the upgraded explicit-removal tombstone"
+            "in-session lower-stamp replay must not bypass the upgraded explicit-removal tombstone"
         );
     }
 
-    /// Equal owner-clock components are not actual advancement. They may
-    /// retain the historical peer-death recovery behavior, but must never
-    /// clear an explicit-unregister tombstone through delayed/replayed data.
     #[test]
     fn owner_recovery_rejects_equal_clock_for_explicit_unregister() {
         let owner = test_peer_id("equal-clock-explicit-owner");
-        let location = RemoteActorLocation::new_with_peer(test_addr(9437), owner.clone());
-        let equal_clock = location.vector_clock.clone();
+        let mut location = RemoteActorLocation::new_with_peer(test_addr(9437), owner.clone());
+        location.claim_stamp.wall_time_ns = 100;
+        location.claim_stamp.seq = 1;
+        let equal_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(location.node_id, 100, [0; 16], 1);
 
-        let explicit = RemovedActorTombstone::new_explicit_unregister(equal_clock.clone());
+        let explicit = RemovedActorTombstone::new_explicit_unregister(equal_stamp);
         assert!(
             !owner_recovery_wins_tombstone(&location, &owner, &explicit, false, None),
-            "equal owner-clock data must not clear an explicit-unregister tombstone"
+            "equal owner-stamp data must not clear an explicit-unregister tombstone"
         );
 
-        let peer_death = RemovedActorTombstone::new(equal_clock);
+        let peer_death = RemovedActorTombstone::new(equal_stamp);
         assert!(
             owner_recovery_wins_tombstone(&location, &owner, &peer_death, false, None),
             "peer-death equality recovery retains the established compatibility behavior"
         );
     }
 
-    /// The upsert planner must honor the peer-death equality recovery decision
-    /// made by `owner_recovery_wins_tombstone`, rather than routing an equal
-    /// clock to the generic tombstone rejection arm.
     #[test]
     fn current_actor_upsert_plan_allows_equal_clock_peer_death_recovery() {
         let registry = GossipRegistry::<()>::new(
@@ -30959,8 +30858,15 @@ mod tests {
         );
         let owner = test_peer_id("equal-clock-peer-death-plan-owner");
         let actor = "actor.equal-clock-peer-death-plan";
-        let location = RemoteActorLocation::new_with_peer(test_addr(9439), owner.clone());
-        let tombstone = RemovedActorTombstone::new(location.vector_clock.clone());
+        let mut location = RemoteActorLocation::new_with_peer(test_addr(9439), owner.clone());
+        location.claim_stamp.wall_time_ns = 100;
+        location.claim_stamp.seq = 1;
+        let tombstone = RemovedActorTombstone::new(crate::ActorClaimStamp::unsigned_peer_death(
+            location.node_id,
+            100,
+            [0; 16],
+            1,
+        ));
         let _ = registry
             .actor_state
             .removed_actors
@@ -30969,15 +30875,10 @@ mod tests {
         assert_eq!(
             registry.current_actor_upsert_plan(actor, &location, &owner, false, None),
             Some((true, false)),
-            "equal-clock peer-death recovery must clear the tombstone and admit the actor"
+            "equal-stamp peer-death recovery must clear the tombstone and admit the actor"
         );
     }
 
-    /// End-to-end: an already-established `ExplicitUnregister` tombstone
-    /// must survive a LATER incoming `ActorRemoved` that would, on its own,
-    /// classify as `PeerDeath` (reported by a third party, not the owner).
-    /// Without kind-merging, this later report's own classification would
-    /// silently overwrite the safer, pre-existing classification.
     #[tokio::test]
     async fn apply_delta_removal_preserves_explicit_unregister_kind_against_later_peer_death_report()
      {
@@ -30990,37 +30891,30 @@ mod tests {
         let owner_node = owner.to_node_id();
         let observer_node = test_peer_id("tombstone-kind-merge-observer").to_node_id();
 
-        // The actor is currently known, owned by `owner`.
-        let known_loc = RemoteActorLocation::new_with_peer(test_addr(9922), owner.clone());
-        known_loc.vector_clock.increment(owner_node);
+        let mut known_loc = RemoteActorLocation::new_with_peer(test_addr(9922), owner.clone());
+        known_loc.claim_stamp.wall_time_ns = 100;
+        known_loc.claim_stamp.seq = 1;
         let _ = reg
             .actor_state
             .known_actors
             .upsert_sync(actor.to_string(), known_loc);
 
-        // An ExplicitUnregister tombstone has already been established
-        // (e.g. from an earlier, direct report from the owner itself).
-        let existing_clock = crate::VectorClock::new();
-        existing_clock.increment(observer_node);
+        let existing_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 150, [0; 16], 1);
         let _ = reg.actor_state.removed_actors.upsert_sync(
             actor.to_string(),
-            RemovedActorTombstone::new_explicit_unregister(existing_clock),
+            RemovedActorTombstone::new_explicit_unregister(existing_stamp),
         );
 
-        // A LATER incoming removal, reported by a THIRD PARTY (not the
-        // owner) -- on its own this classifies as `PeerDeath` -- with a
-        // clock that causally dominates the known actor's current entry.
-        let removal_clock = crate::VectorClock::new();
-        removal_clock.increment(owner_node);
-        removal_clock.increment(owner_node);
-        removal_clock.increment(observer_node);
+        let removal_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 200, [0; 16], 2);
 
         reg.apply_delta(RegistryDelta {
             since_sequence: 0,
             current_sequence: 1,
             changes: vec![RegistryChange::ActorRemoved {
                 name: actor.to_string(),
-                vector_clock: removal_clock,
+                claim_stamp: removal_stamp,
                 removing_node_id: observer_node,
                 priority: RegistrationPriority::Normal,
             }],
@@ -31044,19 +30938,6 @@ mod tests {
         );
     }
 
-    /// RED (review finding, multi-observer removal downgrade): an ordinary
-    /// multi-observer failure pattern, not a race -- two different
-    /// observers each independently report the same dead owner's actor as
-    /// removed. The FIRST removal (observer A, reporter != owner) correctly
-    /// classifies `PeerDeath` and deletes the `known_actors` entry. The
-    /// SECOND removal (observer B, a causally later report for the SAME
-    /// actor) then arrives with `known_actors` already empty -- no current
-    /// owner to compare `removing_node_id` against. Classifying that alone
-    /// as `ExplicitUnregister` and merging it against the existing
-    /// `PeerDeath` tombstone upgrades the tombstone, and an upgraded
-    /// tombstone can no longer be bypassed by authenticated restart
-    /// recovery -- stranding a genuinely restarted owner's actor absent
-    /// even though nobody ever explicitly unregistered it.
     #[tokio::test]
     async fn apply_delta_removal_does_not_upgrade_peer_death_tombstone_after_actor_already_gone() {
         let reg = GossipRegistry::<()>::new(
@@ -31069,28 +30950,23 @@ mod tests {
         let observer_a_node = test_peer_id("tombstone-kind-multi-observer-a").to_node_id();
         let observer_b_node = test_peer_id("tombstone-kind-multi-observer-b").to_node_id();
 
-        // The actor is currently known, owned by `owner`.
-        let known_loc = RemoteActorLocation::new_with_peer(test_addr(9925), owner.clone());
-        known_loc.vector_clock.increment(owner_node);
+        let mut known_loc = RemoteActorLocation::new_with_peer(test_addr(9925), owner.clone());
+        known_loc.claim_stamp.wall_time_ns = 100;
+        known_loc.claim_stamp.seq = 1;
         let _ = reg
             .actor_state
             .known_actors
             .upsert_sync(actor.to_string(), known_loc);
 
-        // Observer A infers the owner is dead and reports the removal on
-        // its behalf -- reporter != owner, so this classifies `PeerDeath`
-        // and genuinely deletes the `known_actors` entry.
-        let removal_clock_a = crate::VectorClock::new();
-        removal_clock_a.increment(owner_node);
-        removal_clock_a.increment(owner_node);
-        removal_clock_a.increment(observer_a_node);
+        let removal_stamp_a =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 100, [0; 16], 1);
 
         reg.apply_delta(RegistryDelta {
             since_sequence: 0,
             current_sequence: 1,
             changes: vec![RegistryChange::ActorRemoved {
                 name: actor.to_string(),
-                vector_clock: removal_clock_a.clone(),
+                claim_stamp: removal_stamp_a,
                 removing_node_id: observer_a_node,
                 priority: RegistrationPriority::Normal,
             }],
@@ -31116,20 +30992,15 @@ mod tests {
             "test precondition: the first removal must classify as PeerDeath"
         );
 
-        // Observer B, unaware the entry is already gone, independently
-        // reports the SAME actor's removal from its OWN observation -- an
-        // ordinary multi-observer duplicate, with a clock that causally
-        // dominates observer A's.
-        let removal_clock_b = crate::VectorClock::new();
-        removal_clock_b.merge(&removal_clock_a);
-        removal_clock_b.increment(observer_b_node);
+        let removal_stamp_b =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 200, [0; 16], 2);
 
         reg.apply_delta(RegistryDelta {
             since_sequence: 1,
             current_sequence: 2,
             changes: vec![RegistryChange::ActorRemoved {
                 name: actor.to_string(),
-                vector_clock: removal_clock_b,
+                claim_stamp: removal_stamp_b,
                 removing_node_id: observer_b_node,
                 priority: RegistrationPriority::Normal,
             }],
@@ -31238,8 +31109,8 @@ mod tests {
 
         // Then sender2 moves the actor to itself (causally after).
         let mut loc2 = RemoteActorLocation::new_with_peer(test_addr(9202), sender2_peer_id.clone());
-        loc2.vector_clock.merge(&loc1.vector_clock);
-        loc2.vector_clock.increment(loc2.node_id);
+        loc2.claim_stamp.wall_time_ns = loc1.claim_stamp.wall_time_ns.saturating_add(1);
+        loc2.claim_stamp.seq = loc1.claim_stamp.seq.saturating_add(1);
         loc2.wall_clock_time = loc1.wall_clock_time;
         loc2.metadata = loc1.metadata.clone();
         loc2.local_registration_time = loc1.local_registration_time;
@@ -39455,7 +39326,7 @@ mod tests {
         let registry = GossipRegistry::<()>::new(addr, config);
         let sender = test_peer_id("qa-remote-oversize");
         let mut loc = RemoteActorLocation::new_with_peer(test_addr(9300), sender.clone());
-        loc.vector_clock.increment(sender.to_node_id());
+        loc.claim_stamp.wall_time_ns = 100;
         loc.metadata = vec![7; 128 * 1024];
         registry
             .apply_delta(RegistryDelta {
@@ -39483,28 +39354,27 @@ mod tests {
 
     #[tokio::test]
     async fn qa_vector_clock_size_is_charged_on_admission() {
+        // Fixed-size `ActorClaimStamp` eliminates per-actor `BTreeMap` growth
+        // (`REMOTE-P0-3`): compact admission still bounds aggregate records
+        // against `max_message_size`, and accepted state remains replicable.
         let addr = test_addr(18_208);
         let mut config = test_config();
-        config.max_message_size = 16 * 1024;
+        config.max_message_size = 4 * 1024;
         let registry = GossipRegistry::<()>::new(addr, config);
         let mut accepted = 0usize;
         let mut rejected = 0usize;
-        for i in 0..16 {
+        for i in 0..32 {
             let loc = RemoteActorLocation::new_with_peer(addr, registry.peer_id.clone());
-            for n in 0..80 {
-                loc.vector_clock
-                    .increment(test_peer_id(&format!("vc-{i}-{n}")).to_node_id());
-            }
-            match registry.register_actor(format!("clock-{i}"), loc).await {
+            match registry.register_actor(format!("clock-{i:02}"), loc).await {
                 Ok(()) => accepted += 1,
                 Err(GossipError::MessageTooLarge { .. }) => rejected += 1,
                 Err(err) => panic!("unexpected registration error: {err:?}"),
             }
         }
-        assert!(accepted > 0, "some clock-heavy names must still register");
+        assert!(accepted > 0, "some actors must still register");
         assert!(
             rejected > 0,
-            "vector-clock size must count against compact admission, accepted={accepted}"
+            "fixed-size ActorClaimStamp charge must bound aggregate compact admission, accepted={accepted}"
         );
         let (local, known) = registry.snapshot_actor_pairs();
         let msg = RegistryMessage::FullSync {
@@ -39520,7 +39390,7 @@ mod tests {
             registry
                 .encode_outbound_gossip_for_inline_limit(&msg)
                 .is_ok(),
-            "accepted clock-heavy state must remain replicable"
+            "accepted state must remain replicable"
         );
     }
 
@@ -39575,7 +39445,8 @@ mod tests {
         let registry = GossipRegistry::<()>::new(addr, config);
         let sender = test_peer_id("qa-grow-meta");
         let mut seed = RemoteActorLocation::new_with_peer(test_addr(9100), sender.clone());
-        seed.vector_clock.increment(sender.to_node_id());
+        seed.claim_stamp.wall_time_ns = 100;
+        seed.claim_stamp.seq = 1;
         seed.metadata = vec![1; 64];
         registry
             .apply_delta(RegistryDelta {
@@ -39593,7 +39464,8 @@ mod tests {
             .await
             .unwrap();
         let mut grown = seed.clone();
-        grown.vector_clock.increment(sender.to_node_id());
+        grown.claim_stamp.wall_time_ns = 200;
+        grown.claim_stamp.seq = 2;
         grown.metadata = vec![9; 24 * 1024];
         registry
             .apply_delta(RegistryDelta {
@@ -39623,7 +39495,8 @@ mod tests {
         let mut extra_accepted = 0usize;
         for i in 20..40 {
             let mut fill = RemoteActorLocation::new_with_peer(test_addr(9200 + i), sender.clone());
-            fill.vector_clock.increment(sender.to_node_id());
+            fill.claim_stamp.wall_time_ns = 300 + i as u64;
+            fill.claim_stamp.seq = 3 + i as u64;
             fill.metadata = vec![7; 4 * 1024];
             let before = registry.actor_state.known_actors.len();
             let _ = registry
@@ -40028,10 +39901,11 @@ mod tests {
         for _ in 0..4 {
             {
                 let mut state = registry.gossip_state.lock().await;
+                let node = registry.peer_id.to_node_id();
                 state.pending_changes.push(RegistryChange::ActorRemoved {
                     name: "pf1/actor".to_string(),
-                    vector_clock: crate::VectorClock::new(),
-                    removing_node_id: registry.peer_id.to_node_id(),
+                    claim_stamp: crate::ActorClaimStamp::unsigned_peer_death(node, 1, [0; 16], 1),
+                    removing_node_id: node,
                     priority: RegistrationPriority::Normal,
                 });
             }
@@ -40043,23 +39917,19 @@ mod tests {
         assert_eq!(state.delta_history.back().map(|d| d.sequence), Some(4));
     }
 
-    /// PF-3: clocks are compacted once when committed to history.
+    /// PF-3: fixed-size `ActorClaimStamp` stays constant size when committed to history.
     #[tokio::test]
     async fn prepare_gossip_round_compacts_vector_clocks_when_committing_history() {
-        let mut config = test_config();
-        config.max_vector_clock_size = 2;
+        let config = test_config();
         let registry = GossipRegistry::<()>::new(test_addr(20_320), config);
-        let clock = crate::VectorClock::new();
-        for seed in ["pf3-a", "pf3-b", "pf3-c", "pf3-d"] {
-            clock.increment(test_peer_id(seed).to_node_id());
-        }
-        assert_eq!(clock.len(), 4);
+        let node = registry.peer_id.to_node_id();
+        let stamp = crate::ActorClaimStamp::unsigned_peer_death(node, 42, [7u8; 16], 3);
         {
             let mut state = registry.gossip_state.lock().await;
             state.pending_changes.push(RegistryChange::ActorRemoved {
                 name: "pf3/actor".to_string(),
-                vector_clock: clock,
-                removing_node_id: registry.peer_id.to_node_id(),
+                claim_stamp: stamp,
+                removing_node_id: node,
                 priority: RegistrationPriority::Normal,
             });
         }
@@ -40067,8 +39937,8 @@ mod tests {
         let state = registry.gossip_state.lock().await;
         let delta = state.delta_history.back().expect("committed delta");
         match &delta.changes[0] {
-            RegistryChange::ActorRemoved { vector_clock, .. } => {
-                assert!(vector_clock.len() <= 2, "len {}", vector_clock.len())
+            RegistryChange::ActorRemoved { claim_stamp, .. } => {
+                assert_eq!(*claim_stamp, stamp);
             }
             other => panic!("unexpected change {other:?}"),
         }
@@ -40529,19 +40399,20 @@ mod tests {
             test_config_with_seed("bug2-backward-clock-receiver"),
         );
         let actor = "icemining/worker-addr-id-registry/v1";
-        let owner = test_peer_id("bug2-backward-clock-owner");
+        let owner_kp = KeyPair::new_for_testing("bug2-backward-clock-owner");
+        let owner = owner_kp.peer_id();
         let owner_node = owner.to_node_id();
         let peer_addr = test_addr(21_211);
         let session_source = test_addr(55_211);
+        let boot1 = [0x11u8; 16];
+        let boot2 = [0x22u8; 16];
 
-        // Pre-restart ExplicitUnregister tombstone from an earlier incarnation with high clock { owner: 5 }.
-        let pre_restart_clock = crate::VectorClock::new();
-        for _ in 0..5 {
-            pre_restart_clock.increment(owner_node);
-        }
+        // Pre-restart ExplicitUnregister tombstone from an earlier incarnation with high timestamp.
+        let pre_restart_stamp =
+            crate::ActorClaimStamp::sign_remove(&owner_kp, actor, 500, boot1, 5);
         let _ = reg.actor_state.removed_actors.upsert_sync(
             actor.to_string(),
-            RemovedActorTombstone::new_explicit_unregister_by_owner(pre_restart_clock, owner_node),
+            RemovedActorTombstone::new_explicit_unregister_by_owner(pre_restart_stamp, owner_node),
         );
 
         // Pre-restart session had high sequence 40.
@@ -40588,10 +40459,10 @@ mod tests {
             info.current_session_epoch
         };
 
-        // Even if the restarted owner's wall clock stepped backward (emitting low clock { owner: 1 }),
+        // Even if the restarted owner's wall clock stepped backward (emitting low wall_time_ns=100),
         // its confirmed-restart re-registration MUST clear the prior-session ExplicitUnregister tombstone.
-        let loc_low = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
-        loc_low.vector_clock.increment(owner_node);
+        let mut loc_low = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
+        loc_low.sign_claim(&owner_kp, actor, 100, boot2, 1);
         reg.apply_delta_from(
             RegistryDelta {
                 since_sequence: 0,
@@ -40615,16 +40486,16 @@ mod tests {
             "confirmed restarted owner must recover through a PRIOR-session clean-shutdown ExplicitUnregister tombstone even with reset clock"
         );
 
-        // Now the owner explicitly unregisters the actor IN THIS SAME SESSION (clock { owner: 2 }).
-        let in_session_remove_clock = loc_low.vector_clock.clone();
-        in_session_remove_clock.increment(owner_node);
+        // Now the owner explicitly unregisters the actor IN THIS SAME SESSION (signed!).
+        let in_session_remove_stamp =
+            crate::ActorClaimStamp::sign_remove(&owner_kp, actor, 200, boot2, 2);
         reg.apply_delta_from(
             RegistryDelta {
                 since_sequence: 1,
                 current_sequence: 2,
                 changes: vec![RegistryChange::ActorRemoved {
                     name: actor.to_string(),
-                    vector_clock: in_session_remove_clock,
+                    claim_stamp: in_session_remove_stamp,
                     removing_node_id: owner_node,
                     priority: RegistrationPriority::Normal,
                 }],
@@ -40674,7 +40545,6 @@ mod tests {
         let node_a_1 = GossipRegistry::<()>::new(owner_addr, test_config_with_seed("bug2-mh-a"));
         let peer_b = GossipRegistry::<()>::new(peer_b_addr, test_config_with_seed("bug2-mh-b"));
         let peer_c = GossipRegistry::<()>::new(peer_c_addr, test_config_with_seed("bug2-mh-c"));
-        let observer = test_peer_id("bug2-mh-observer");
 
         let loc_1 = RemoteActorLocation::new_with_peer(owner_addr, node_a_1.peer_id.clone());
         node_a_1
@@ -40687,20 +40557,24 @@ mod tests {
             .read_sync(actor, |_, l| l.clone())
             .unwrap();
 
-        // Observer reaps A #1, creating a PeerDeath tombstone carrying an orthogonal observer component.
-        let peer_death_clock = added_1.vector_clock.clone();
-        peer_death_clock.increment(observer.to_node_id());
+        // Observer reaps A #1, creating an unsigned PeerDeath tombstone for Boot 1.
+        let peer_death_stamp = crate::ActorClaimStamp::unsigned_peer_death(
+            node_a_1.peer_id.to_node_id(),
+            added_1.claim_stamp.wall_time_ns,
+            added_1.claim_stamp.boot_id,
+            added_1.claim_stamp.seq,
+        );
         for target in [&peer_b, &peer_c] {
             let _ = target.actor_state.removed_actors.upsert_sync(
                 actor.to_string(),
                 RemovedActorTombstone::new_with_owner(
-                    peer_death_clock.clone(),
+                    peer_death_stamp,
                     node_a_1.peer_id.to_node_id(),
                 ),
             );
         }
 
-        // Node A #2 restarts with same PeerId and re-registers actor.
+        // Node A #2 restarts with same PeerId (new boot_id) and re-registers actor.
         tokio::time::sleep(Duration::from_millis(2)).await;
         let node_a_2 = GossipRegistry::<()>::new(owner_addr, test_config_with_seed("bug2-mh-a"));
         let loc_2 = RemoteActorLocation::new_with_peer(owner_addr, node_a_2.peer_id.clone());
@@ -40732,7 +40606,7 @@ mod tests {
             .unwrap();
         assert!(read_known_actor(&peer_b, actor).is_some());
 
-        // 3-hop Peer C receives A #2's registration relayed via Peer B!
+        // 3-hop Peer C receives A #2's signed registration relayed via Peer B!
         peer_c
             .apply_delta(RegistryDelta {
                 since_sequence: 0,
@@ -40750,7 +40624,7 @@ mod tests {
             .unwrap();
         assert!(
             read_known_actor(&peer_c, actor).is_some(),
-            "3-hop Peer C must accept restarted owner's strictly newer clock even through an observer PeerDeath tombstone"
+            "3-hop Peer C must accept restarted owner's signed claim through an observer PeerDeath tombstone"
         );
     }
 
@@ -40765,24 +40639,20 @@ mod tests {
 
         let loc = RemoteActorLocation::new_with_peer(owner_addr, node_a.peer_id.clone());
         node_a.register_actor(actor.to_string(), loc).await.unwrap();
-        let initial_clock = node_a
+        let initial_stamp = node_a
             .actor_state
             .local_actors
-            .read_sync(actor, |_, l| {
-                l.vector_clock.get(&node_a.peer_id.to_node_id())
-            })
+            .read_sync(actor, |_, l| l.claim_stamp)
             .unwrap();
 
-        // Build a removal clock higher than initial_clock (simulating a stale
-        // future tombstone after an NTP backward step or observer reap).
-        let higher_clock = node_a
-            .actor_state
-            .local_actors
-            .read_sync(actor, |_, l| l.vector_clock.clone())
-            .unwrap();
-        higher_clock.increment(node_a.peer_id.to_node_id());
-        higher_clock.increment(peer_b.to_node_id());
-        let expected_beat = higher_clock.get(&node_a.peer_id.to_node_id());
+        // Build a removal stamp slightly higher than initial_stamp (within wall_cap).
+        let expected_beat = initial_stamp.wall_time_ns.saturating_add(1_000_000);
+        let higher_stamp = crate::ActorClaimStamp::unsigned_peer_death(
+            node_a.peer_id.to_node_id(),
+            expected_beat,
+            initial_stamp.boot_id,
+            initial_stamp.seq,
+        );
 
         // Drain initial registration pending changes first.
         {
@@ -40798,7 +40668,7 @@ mod tests {
                     current_sequence: 1,
                     changes: vec![RegistryChange::ActorRemoved {
                         name: actor.to_string(),
-                        vector_clock: higher_clock.clone(),
+                        claim_stamp: higher_stamp,
                         removing_node_id: peer_b.to_node_id(),
                         priority: RegistrationPriority::Normal,
                     }],
@@ -40818,20 +40688,19 @@ mod tests {
             .read_sync(actor, |_, l| l.clone())
             .expect("live local actor must remain registered");
         assert!(
-            healed.vector_clock.get(&node_a.peer_id.to_node_id()) > expected_beat,
-            "live owner must advance its local actor clock strictly above incoming dominating removal clock"
+            healed.claim_stamp.wall_time_ns > expected_beat,
+            "live owner must advance its local actor stamp strictly above incoming dominating removal stamp"
         );
-        assert_eq!(
-            healed.vector_clock.compare(&higher_clock),
-            crate::ClockOrdering::After,
-            "re-asserted local actor clock must causally happen-after the stale removal clock"
+        assert!(
+            healed.claim_stamp.ordering_key() > higher_stamp.ordering_key(),
+            "re-asserted local actor stamp must strictly outrank the stale removal stamp"
         );
-        assert!(initial_clock < healed.vector_clock.get(&node_a.peer_id.to_node_id()));
+        assert!(initial_stamp.wall_time_ns < healed.claim_stamp.wall_time_ns);
         let reasserted_in_pending = {
             let state = node_a.gossip_state.lock().await;
             state.pending_changes.iter().any(|c| {
                 matches!(c, RegistryChange::ActorAdded { name, location, .. }
-                    if name == actor && location.vector_clock.compare(&higher_clock) == crate::ClockOrdering::After)
+                    if name == actor && location.claim_stamp.ordering_key() > higher_stamp.ordering_key())
             })
         };
         assert!(
@@ -40839,11 +40708,15 @@ mod tests {
             "live owner must enqueue a causally dominating ActorAdded to heal peers"
         );
 
-        // Adversarial DoS check: an untrusted u64::MAX removal clock must NOT
-        // saturate local_clock_floor or the live local actor's clock near u64::MAX.
+        // Adversarial DoS check: an untrusted u64::MAX removal stamp must NOT
+        // saturate local_clock_floor or the live local actor's stamp near u64::MAX.
         let floor_before_dos = node_a.local_clock_floor.load(Ordering::Acquire);
-        let dos_clock = crate::VectorClock::new();
-        dos_clock.advance_to(node_a.peer_id.to_node_id(), u64::MAX);
+        let dos_stamp = crate::ActorClaimStamp::unsigned_peer_death(
+            node_a.peer_id.to_node_id(),
+            u64::MAX,
+            [0; 16],
+            1,
+        );
         node_a
             .apply_delta_from(
                 RegistryDelta {
@@ -40851,7 +40724,7 @@ mod tests {
                     current_sequence: 2,
                     changes: vec![RegistryChange::ActorRemoved {
                         name: actor.to_string(),
-                        vector_clock: dos_clock,
+                        claim_stamp: dos_stamp,
                         removing_node_id: peer_b.to_node_id(),
                         priority: RegistrationPriority::Normal,
                     }],
@@ -40867,17 +40740,13 @@ mod tests {
         let floor_after_dos = node_a.local_clock_floor.load(Ordering::Acquire);
         assert!(
             floor_after_dos < MAX_SAFE_VECTOR_CLOCK_VALUE,
-            "u64::MAX removal clock must never saturate local_clock_floor"
+            "u64::MAX removal stamp must never saturate local_clock_floor"
         );
         assert!(
             floor_after_dos <= floor_before_dos.saturating_add(MAX_SELF_CLOCK_HEAL_JUMP_NS),
             "self-clock heal jump must stay strictly bounded"
         );
     }
-
-    // =========================================================================
-    // QA Round 1 RED-First TDD tests (P0 #1, P1 #2-#7, P2 #8)
-    // =========================================================================
 
     #[tokio::test]
     async fn qa1_p0_remote_u64_max_tombstone_cannot_brick_local_actor_unregister() {
@@ -40888,16 +40757,15 @@ mod tests {
         let attacker = test_peer_id("qa1-p0-attacker");
         let self_node = local.peer_id.to_node_id();
 
-        // Attacker sends a single ActorRemoved carrying u64::MAX for our own node_id.
-        let poisoned = crate::VectorClock::new();
-        poisoned.advance_to(self_node, u64::MAX);
+        // Attacker sends an ActorRemoved carrying u64::MAX wall_time_ns.
+        let poisoned = crate::ActorClaimStamp::unsigned_peer_death(self_node, u64::MAX, [0; 16], 1);
         local
             .apply_delta(RegistryDelta {
                 since_sequence: 0,
                 current_sequence: 1,
                 changes: vec![RegistryChange::ActorRemoved {
                     name: "victim-actor".to_string(),
-                    vector_clock: poisoned,
+                    claim_stamp: poisoned,
                     removing_node_id: attacker.to_node_id(),
                     priority: RegistrationPriority::Normal,
                 }],
@@ -40908,7 +40776,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Register victim-actor (which merges removed_actors["victim-actor"]) and an unrelated actor.
         let loc_victim = RemoteActorLocation::new_with_peer(local_addr, local.peer_id.clone());
         local
             .register_actor("victim-actor".to_string(), loc_victim)
@@ -40947,7 +40814,7 @@ mod tests {
             .unwrap();
         assert!(read_known_actor(&peer_b, "unrelated-actor").is_some());
 
-        // Unregistering unrelated-actor MUST still produce a strictly advancing removal clock!
+        // Unregistering unrelated-actor MUST still produce a strictly advancing signed removal stamp!
         local.unregister_actor("unrelated-actor").await.unwrap();
         let remove_change = {
             let state = local.gossip_state.lock().await;
@@ -40960,16 +40827,15 @@ mod tests {
                 .expect("unregister must enqueue ActorRemoved")
         };
         let RegistryChange::ActorRemoved {
-            vector_clock: ref remove_vc,
+            claim_stamp: ref remove_stamp,
             ..
         } = remove_change
         else {
             unreachable!();
         };
-        assert_eq!(
-            remove_vc.compare(&registered_other.vector_clock),
-            crate::ClockOrdering::After,
-            "P0 #1: unregister removal clock must strictly advance after registration clock"
+        assert!(
+            remove_stamp.ordering_key() > registered_other.claim_stamp.ordering_key(),
+            "P0 #1: unregister removal stamp must strictly advance after registration stamp"
         );
         peer_b
             .apply_delta(RegistryDelta {
@@ -41031,9 +40897,8 @@ mod tests {
         }
 
         // 1) Repeated saturated u64::MAX ActorRemoved frames MUST NOT amplify into ActorAdded storms.
-        let saturated = crate::VectorClock::new();
-        saturated.advance_to(self_node, u64::MAX);
-        saturated.advance_to(attacker.to_node_id(), u64::MAX);
+        let saturated =
+            crate::ActorClaimStamp::unsigned_peer_death(self_node, u64::MAX, [0; 16], 1);
         for seq in 1..=10u64 {
             local
                 .apply_delta_from(
@@ -41042,7 +40907,7 @@ mod tests {
                         current_sequence: seq,
                         changes: vec![RegistryChange::ActorRemoved {
                             name: actor.to_string(),
-                            vector_clock: saturated.clone(),
+                            claim_stamp: saturated,
                             removing_node_id: attacker.to_node_id(),
                             priority: RegistrationPriority::Normal,
                         }],
@@ -41065,13 +40930,18 @@ mod tests {
             );
         }
 
-        // 2) Oversized multi-node vector clock in ActorRemoved must not violate ensure_solo_change_fits
-        //    and repeated legitimate removals must deduplicate queued ActorAdded entries.
-        let huge_clock = crate::VectorClock::new();
-        for i in 0..80u32 {
-            let foreign = test_peer_id(&format!("qa1-p1-3-foreign-{i}")).to_node_id();
-            huge_clock.increment(foreign);
-        }
+        // 2) Repeated legitimate removals must keep frame size bounded and deduplicate queued ActorAdded entries.
+        let current_stamp = local
+            .actor_state
+            .local_actors
+            .read_sync(actor, |_, l| l.claim_stamp)
+            .unwrap();
+        let dominating_stamp = crate::ActorClaimStamp::unsigned_peer_death(
+            self_node,
+            current_stamp.wall_time_ns.saturating_add(1_000),
+            current_stamp.boot_id,
+            current_stamp.seq,
+        );
         for seq in 11..=15u64 {
             local
                 .apply_delta_from(
@@ -41080,7 +40950,7 @@ mod tests {
                         current_sequence: seq,
                         changes: vec![RegistryChange::ActorRemoved {
                             name: actor.to_string(),
-                            vector_clock: huge_clock.clone(),
+                            claim_stamp: dominating_stamp,
                             removing_node_id: attacker.to_node_id(),
                             priority: RegistrationPriority::Normal,
                         }],
@@ -41108,7 +40978,6 @@ mod tests {
             let queued_for_actor = state
                 .pending_changes
                 .iter()
-                .chain(state.urgent_changes.iter())
                 .filter(|c| matches!(c, RegistryChange::ActorAdded { name, .. } if name == actor))
                 .count();
             assert!(
@@ -41362,11 +41231,13 @@ mod tests {
             test_config_with_seed("qa1-p1-7-relayed-unreg"),
         );
         let actor = "icemining/relayed-in-session-unreg/v1";
-        let owner = test_peer_id("qa1-p1-7-owner");
+        let owner_kp = KeyPair::new_for_testing("qa1-p1-7-owner");
+        let owner = owner_kp.peer_id();
         let owner_node = owner.to_node_id();
         let relay = test_peer_id("qa1-p1-7-relay");
         let peer_addr = test_addr(21_361);
         let session_source = test_addr(55_361);
+        let boot = [0x33u8; 16];
 
         // Establish confirmed restart session (epoch E2) for owner.
         reg.add_peer_with_node_id(
@@ -41410,9 +41281,9 @@ mod tests {
             info.current_session_epoch
         };
 
-        // Owner registers actor in this restarted session (clock { owner: 1 }).
-        let loc_v1 = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
-        loc_v1.vector_clock.increment(owner_node);
+        // Owner registers actor in this restarted session.
+        let mut loc_v1 = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
+        loc_v1.sign_claim(&owner_kp, actor, 100, boot, 1);
         reg.apply_delta_from(
             RegistryDelta {
                 since_sequence: 0,
@@ -41433,15 +41304,14 @@ mod tests {
         .unwrap();
         assert!(read_known_actor(&reg, actor).is_some());
 
-        // Owner explicitly unregisters actor in this session, delivered FIRST via RELAY peer!
-        let remove_vc = loc_v1.vector_clock.clone();
-        remove_vc.increment(owner_node);
+        // Owner explicitly unregisters actor in this session (signed!), delivered FIRST via RELAY peer!
+        let remove_stamp = crate::ActorClaimStamp::sign_remove(&owner_kp, actor, 200, boot, 2);
         reg.apply_delta(RegistryDelta {
             since_sequence: 0,
             current_sequence: 1,
             changes: vec![RegistryChange::ActorRemoved {
                 name: actor.to_string(),
-                vector_clock: remove_vc,
+                claim_stamp: remove_stamp,
                 removing_node_id: owner_node,
                 priority: RegistrationPriority::Normal,
             }],
@@ -41484,7 +41354,6 @@ mod tests {
         let peer_b_addr = test_addr(21_372);
         let local = GossipRegistry::<()>::new(local_addr, test_config_with_seed("qa1-p2-8-local"));
         let peer_b = test_peer_id("qa1-p2-8-peer-b");
-        let self_node = local.peer_id.to_node_id();
         let actor = "icemining/ntp-self-heal/v1";
 
         let loc = RemoteActorLocation::new_with_peer(local_addr, local.peer_id.clone());
@@ -41495,13 +41364,12 @@ mod tests {
             .read_sync(actor, |_, l| l.clone())
             .unwrap();
         let future_self_clock = initial_loc
-            .vector_clock
-            .get(&self_node)
+            .claim_stamp
+            .wall_time_ns
             .saturating_add(5_000_000_000);
-        let reflected = RemoteActorLocation::new_with_peer(local_addr, local.peer_id.clone());
-        reflected
-            .vector_clock
-            .advance_to(self_node, future_self_clock);
+        let mut reflected = RemoteActorLocation::new_with_peer(local_addr, local.peer_id.clone());
+        reflected.claim_stamp.wall_time_ns = future_self_clock;
+        reflected.claim_stamp.seq = initial_loc.claim_stamp.seq.saturating_add(1);
 
         {
             let mut state = local.gossip_state.lock().await;
@@ -41526,14 +41394,10 @@ mod tests {
             .read_sync(actor, |_, l| l.clone())
             .unwrap();
         assert!(
-            healed.vector_clock.get(&self_node) > future_self_clock,
-            "P2 #8: FullSync carrying higher pre-restart self clock must advance already-registered local_actors[name]"
+            healed.claim_stamp.wall_time_ns > future_self_clock,
+            "P2 #8: FullSync carrying higher pre-restart self stamp must advance already-registered local_actors[name]"
         );
     }
-
-    // =========================================================================
-    // QA Round 2 RED-First TDD tests (R2-P1-1 through R2-P1-4)
-    // =========================================================================
 
     #[tokio::test]
     async fn qa2_p1_1_reflected_equal_clock_full_sync_and_delta_do_not_trigger_self_heal_feedback_loop()
@@ -41554,7 +41418,7 @@ mod tests {
             .local_actors
             .read_sync(actor, |_, l| l.clone())
             .unwrap();
-        let initial_clock = initial_loc.vector_clock.clone();
+        let initial_stamp = initial_loc.claim_stamp;
 
         {
             let mut state = local.gossip_state.lock().await;
@@ -41562,7 +41426,7 @@ mod tests {
             state.urgent_changes.clear();
         }
 
-        // 1) Reflected FullSync carrying our exact current clock (ClockOrdering::Equal).
+        // 1) Reflected FullSync carrying our exact current stamp.
         local
             .merge_full_sync(
                 HashMap::new(),
@@ -41577,22 +41441,21 @@ mod tests {
         let after_full_sync = local
             .actor_state
             .local_actors
-            .read_sync(actor, |_, l| l.vector_clock.clone())
+            .read_sync(actor, |_, l| l.claim_stamp)
             .unwrap();
         assert_eq!(
-            after_full_sync.compare(&initial_clock),
-            crate::ClockOrdering::Equal,
-            "R2-P1-1: reflected equal-clock FullSync must NOT bump local actor clock"
+            after_full_sync, initial_stamp,
+            "R2-P1-1: reflected equal-stamp FullSync must NOT bump local actor stamp"
         );
         {
             let state = local.gossip_state.lock().await;
             assert!(
                 state.pending_changes.is_empty() && state.urgent_changes.is_empty(),
-                "R2-P1-1: reflected equal-clock FullSync must NOT re-enqueue ActorAdded"
+                "R2-P1-1: reflected equal-stamp FullSync must NOT re-enqueue ActorAdded"
             );
         }
 
-        // 2) Reflected DeltaGossip ActorAdded carrying our exact current clock (ClockOrdering::Equal).
+        // 2) Reflected DeltaGossip ActorAdded carrying our exact current stamp.
         local
             .apply_delta(RegistryDelta {
                 since_sequence: 0,
@@ -41612,32 +41475,30 @@ mod tests {
         let after_delta = local
             .actor_state
             .local_actors
-            .read_sync(actor, |_, l| l.vector_clock.clone())
+            .read_sync(actor, |_, l| l.claim_stamp)
             .unwrap();
         assert_eq!(
-            after_delta.compare(&initial_clock),
-            crate::ClockOrdering::Equal,
-            "R2-P1-1: reflected equal-clock ActorAdded must NOT bump local actor clock"
+            after_delta, initial_stamp,
+            "R2-P1-1: reflected equal-stamp ActorAdded must NOT bump local actor stamp"
         );
         {
             let state = local.gossip_state.lock().await;
             assert!(
                 state.pending_changes.is_empty() && state.urgent_changes.is_empty(),
-                "R2-P1-1: reflected equal-clock ActorAdded must NOT re-enqueue ActorAdded"
+                "R2-P1-1: reflected equal-stamp ActorAdded must NOT re-enqueue ActorAdded"
             );
         }
     }
 
     #[tokio::test]
     async fn qa2_p1_2_self_heal_respects_compact_budget_and_cooldown_against_storm() {
-        // Part A: compact_admission_bytes budget must NOT be exceeded by merging untrusted foreign keys.
+        // Part A: fixed-size ActorClaimStamp keeps compact_admission_bytes bounded under self-heal.
         let mut cfg = test_config_with_seed("qa2-p1-2-budget");
-        cfg.max_message_size = 1536;
+        cfg.max_message_size = 2048;
         let local_addr = test_addr(21_411);
         let local = GossipRegistry::<()>::new(local_addr, cfg.clone());
         let attacker = test_peer_id("qa2-p1-2-attacker");
 
-        // Fill compact admission near max_message_size with legitimate local actors.
         let mut registered_names = Vec::new();
         for i in 0..30 {
             let name = format!("svc/budget-fill-{i:02}");
@@ -41650,21 +41511,25 @@ mod tests {
         }
         assert!(!registered_names.is_empty());
         let target_actor = registered_names[0].clone();
+        let target_stamp = local
+            .actor_state
+            .local_actors
+            .read_sync(target_actor.as_str(), |_, l| l.claim_stamp)
+            .unwrap();
 
-        // Build an ActorRemoved with 15 foreign keys (fits solo frame, but adding 15*48=720 bytes
-        // to compact_admission_bytes would blow past max_message_size = 1536!).
-        let foreign_bloat = crate::VectorClock::new();
-        for i in 0..15u32 {
-            let foreign = test_peer_id(&format!("qa2-p1-2-foreign-{i}")).to_node_id();
-            foreign_bloat.increment(foreign);
-        }
+        let rem_stamp = crate::ActorClaimStamp::unsigned_peer_death(
+            local.peer_id.to_node_id(),
+            target_stamp.wall_time_ns.saturating_add(1_000),
+            target_stamp.boot_id,
+            target_stamp.seq,
+        );
         local
             .apply_delta(RegistryDelta {
                 since_sequence: 0,
                 current_sequence: 1,
                 changes: vec![RegistryChange::ActorRemoved {
                     name: target_actor.clone(),
-                    vector_clock: foreign_bloat,
+                    claim_stamp: rem_stamp,
                     removing_node_id: attacker.to_node_id(),
                     priority: RegistrationPriority::Normal,
                 }],
@@ -41684,7 +41549,7 @@ mod tests {
                     cfg.max_message_size,
                 )
                 .is_ok(),
-                "R2-P1-2: self-heal foreign-key merge must NOT bloat compact_admission_bytes ({}) past max_message_size ({})",
+                "R2-P1-2: self-heal must NOT bloat compact_admission_bytes ({}) past max_message_size ({})",
                 state.compact_admission_bytes,
                 cfg.max_message_size
             );
@@ -41707,20 +41572,24 @@ mod tests {
             state.urgent_changes.clear();
         }
 
-        let current_vc = local2
+        let current_stamp = local2
             .actor_state
             .local_actors
-            .read_sync(actor2, |_, l| l.vector_clock.clone())
+            .read_sync(actor2, |_, l| l.claim_stamp)
             .unwrap();
-        let rem1 = current_vc.clone();
-        rem1.increment(local2.peer_id.to_node_id());
+        let rem1 = crate::ActorClaimStamp::unsigned_peer_death(
+            local2.peer_id.to_node_id(),
+            current_stamp.wall_time_ns.saturating_add(1_000),
+            current_stamp.boot_id,
+            current_stamp.seq,
+        );
         local2
             .apply_delta(RegistryDelta {
                 since_sequence: 0,
                 current_sequence: 1,
                 changes: vec![RegistryChange::ActorRemoved {
                     name: actor2.to_string(),
-                    vector_clock: rem1,
+                    claim_stamp: rem1,
                     removing_node_id: attacker.to_node_id(),
                     priority: RegistrationPriority::Normal,
                 }],
@@ -41741,20 +41610,24 @@ mod tests {
         }
 
         // Immediate second dominating removal within cooldown window must be rate-limited.
-        let updated_vc = local2
+        let updated_stamp = local2
             .actor_state
             .local_actors
-            .read_sync(actor2, |_, l| l.vector_clock.clone())
+            .read_sync(actor2, |_, l| l.claim_stamp)
             .unwrap();
-        let rem2 = updated_vc.clone();
-        rem2.increment(local2.peer_id.to_node_id());
+        let rem2 = crate::ActorClaimStamp::unsigned_peer_death(
+            local2.peer_id.to_node_id(),
+            updated_stamp.wall_time_ns.saturating_add(1_000),
+            updated_stamp.boot_id,
+            updated_stamp.seq,
+        );
         local2
             .apply_delta(RegistryDelta {
                 since_sequence: 1,
                 current_sequence: 2,
                 changes: vec![RegistryChange::ActorRemoved {
                     name: actor2.to_string(),
-                    vector_clock: rem2,
+                    claim_stamp: rem2,
                     removing_node_id: attacker.to_node_id(),
                     priority: RegistrationPriority::Normal,
                 }],
@@ -41884,14 +41757,17 @@ mod tests {
             test_config_with_seed("qa2-p1-4-receiver"),
         );
         let actor = "icemining/lagging-relay-unreg/v1";
-        let owner = test_peer_id("qa2-p1-4-owner");
+        let owner_kp = KeyPair::new_for_testing("qa2-p1-4-owner");
+        let owner = owner_kp.peer_id();
         let owner_node = owner.to_node_id();
         let relay = test_peer_id("qa2-p1-4-relay");
         let peer_addr = test_addr(21_431);
         let session1_source = test_addr(55_431);
         let session2_source = test_addr(55_432);
+        let boot1 = [0x41u8; 16];
+        let boot2 = [0x42u8; 16];
 
-        // Session 1 (epoch E1): owner connects and registers actor at clock { owner: 1 }.
+        // Session 1 (epoch E1): owner connects and registers actor.
         reg.add_peer_with_node_id(
             peer_addr,
             Some(owner_node),
@@ -41910,8 +41786,8 @@ mod tests {
             let state = reg.gossip_state.lock().await;
             state.peers.get(&peer_addr).unwrap().current_session_epoch
         };
-        let loc_e1 = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
-        loc_e1.vector_clock.increment(owner_node);
+        let mut loc_e1 = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
+        loc_e1.sign_claim(&owner_kp, actor, 100, boot1, 1);
         reg.apply_delta_from(
             RegistryDelta {
                 since_sequence: 0,
@@ -41943,7 +41819,7 @@ mod tests {
         .await;
         assert!(read_known_actor(&reg, actor).is_some());
 
-        // Session 1 shuts down cleanly, sending ActorRemoved({ owner: 2 }) to relay (delayed).
+        // Session 1 shuts down cleanly, sending signed ActorRemoved to relay (delayed).
         // Meanwhile owner restarts into Session 2 (epoch E2) with confirmed sequence reset 1 < 40!
         reg.arm_sequence_reset_for_new_session(
             peer_addr,
@@ -41953,8 +41829,6 @@ mod tests {
             &qa_r11_dummy_connection_instance(session2_source),
         )
         .await;
-        // Session 2 sends its initial FullSync (sequence 1 < 40) confirming restart, still
-        // before re-registering actor (or before actor arrives).
         reg.merge_full_sync_from(
             HashMap::from([(actor.to_string(), loc_e1.clone())]),
             HashMap::new(),
@@ -41974,15 +41848,15 @@ mod tests {
             info.current_session_epoch
         };
 
-        // Now the LAGGING pre-restart ActorRemoved({ owner: 2 }) from Session 1 arrives via relay!
-        let stale_e1_remove_vc = loc_e1.vector_clock.clone();
-        stale_e1_remove_vc.increment(owner_node);
+        // Now the LAGGING pre-restart signed ActorRemoved from Session 1 arrives via relay!
+        let stale_e1_remove_stamp =
+            crate::ActorClaimStamp::sign_remove(&owner_kp, actor, 200, boot1, 2);
         reg.apply_delta(RegistryDelta {
             since_sequence: 0,
             current_sequence: 1,
             changes: vec![RegistryChange::ActorRemoved {
                 name: actor.to_string(),
-                vector_clock: stale_e1_remove_vc,
+                claim_stamp: stale_e1_remove_stamp,
                 removing_node_id: owner_node,
                 priority: RegistrationPriority::Normal,
             }],
@@ -41994,11 +41868,9 @@ mod tests {
         .unwrap();
         assert!(read_known_actor(&reg, actor).is_none());
 
-        // Now restarted Session 2 re-registers actor (even with backward-stepped low clock { owner: 1 }).
-        // Because the actor removed by the lagging relay was installed in Session 1 (epoch_1),
-        // the tombstone MUST NOT have been misattributed to Session 2 (epoch_2)!
-        let loc_e2 = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
-        loc_e2.vector_clock.increment(owner_node);
+        // Now restarted Session 2 re-registers actor (even with backward-stepped low timestamp).
+        let mut loc_e2 = RemoteActorLocation::new_with_peer(peer_addr, owner.clone());
+        loc_e2.sign_claim(&owner_kp, actor, 100, boot2, 1);
         reg.apply_delta_from(
             RegistryDelta {
                 since_sequence: 0,
@@ -42274,75 +42146,42 @@ mod tests {
         config.max_peer_failures = 2;
         let reg = GossipRegistry::<()>::new(test_addr(41_120), config);
 
-        // Multi-hop peer C (NOT in gossip_state.peers) owns a known actor.
         let multihop_owner = test_peer_id("p1-4-multihop-owner");
         let multihop_node = multihop_owner.to_node_id();
-        let multihop_loc =
+        let mut multihop_loc =
             RemoteActorLocation::new_with_peer(test_addr(41_125), multihop_owner.clone());
-        multihop_loc.vector_clock.advance_to(multihop_node, 5);
+        multihop_loc.claim_stamp.wall_time_ns = 5;
         let _ = reg
             .actor_state
             .known_actors
             .upsert_sync("p1_4_multihop_actor".to_string(), multihop_loc);
 
-        // Local actor has a multi-hop observer node ID in its vector clock.
-        let multihop_observer = test_peer_id("p1-4-multihop-observer").to_node_id();
         let local_loc = RemoteActorLocation::new_with_peer(test_addr(41_120), reg.peer_id.clone());
-        local_loc.vector_clock.advance_to(multihop_observer, 3);
         reg.register_actor("p1_4_local_actor".to_string(), local_loc)
             .await
             .unwrap();
-
-        // Add a positively dead direct peer beyond retention period (no live actors / tombstones).
-        let dead_peer = test_peer_id("p1-4-dead-direct");
-        let dead_node = dead_peer.to_node_id();
-        let dead_addr = test_addr(41_129);
-        {
-            let mut state = reg.gossip_state.lock().await;
-            let mut dead_info = peer_info_with_node_id(dead_addr, dead_node);
-            dead_info.failures = 5;
-            dead_info.last_failure_time = Some(current_timestamp().saturating_sub(3600));
-            state.peers.insert(dead_addr, dead_info);
-        }
-        // Attach the dead_node entry to local actor clock so we verify dead peers ARE pruned.
-        reg.actor_state
+        let local_before = reg
+            .actor_state
             .local_actors
-            .read_sync("p1_4_local_actor", |_, loc| {
-                loc.vector_clock.advance_to(dead_node, 7);
-            });
+            .read_sync("p1_4_local_actor", |_, loc| loc.claim_stamp)
+            .unwrap();
 
         reg.run_vector_clock_gc().await;
 
-        let multihop_clock_after = reg
+        let multihop_after = reg
             .actor_state
             .known_actors
-            .read_sync("p1_4_multihop_actor", |_, loc| {
-                loc.vector_clock.get(&multihop_node)
-            })
+            .read_sync("p1_4_multihop_actor", |_, loc| loc.claim_stamp)
             .unwrap();
-        assert_eq!(
-            multihop_clock_after, 5,
-            "P1-4: run_vector_clock_gc must NOT strip multi-hop owner's own node_id"
-        );
+        assert_eq!(multihop_after.owner_node_id, multihop_node);
+        assert_eq!(multihop_after.wall_time_ns, 5);
 
-        let (observer_after, dead_after) = reg
+        let local_after = reg
             .actor_state
             .local_actors
-            .read_sync("p1_4_local_actor", |_, loc| {
-                (
-                    loc.vector_clock.get(&multihop_observer),
-                    loc.vector_clock.get(&dead_node),
-                )
-            })
+            .read_sync("p1_4_local_actor", |_, loc| loc.claim_stamp)
             .unwrap();
-        assert_eq!(
-            observer_after, 3,
-            "P1-4: run_vector_clock_gc must NOT strip non-direct observer node_id from local_actors"
-        );
-        assert_eq!(
-            dead_after, 0,
-            "P1-4: positively dead peer beyond retention period should still be pruned"
-        );
+        assert_eq!(local_after, local_before);
     }
 
     #[tokio::test]
@@ -42508,22 +42347,14 @@ mod tests {
     #[tokio::test]
     async fn audit_red_p1_7_register_actor_falls_back_when_tombstone_foreign_keys_exceed_frame() {
         let mut config = test_config_with_seed("p1-7-tombstone-fallback");
-        // Tight max_message_size: enough for a single actor with 1-key clock
-        // (1024-byte slack + ~137-byte record), too small for a bloated 120-key
-        // foreign tombstone clock (~5204 bytes).
         config.max_message_size = 2048;
         let reg = GossipRegistry::<()>::new(test_addr(41_140), config);
         let self_node = reg.peer_id.to_node_id();
 
-        let bloated_clock = crate::VectorClock::new();
-        bloated_clock.advance_to(self_node, 10);
-        for i in 0..120 {
-            let foreign = test_peer_id(&format!("p1-7-foreign-{i}")).to_node_id();
-            bloated_clock.advance_to(foreign, i as u64 + 1);
-        }
+        let prev_tombstone = crate::ActorClaimStamp::unsigned_peer_death(self_node, 10, [0; 16], 1);
         let _ = reg.actor_state.removed_actors.upsert_sync(
             "p1_7_actor".to_string(),
-            RemovedActorTombstone::new_with_owner(bloated_clock, self_node),
+            RemovedActorTombstone::new_with_owner(prev_tombstone, self_node),
         );
 
         let loc = RemoteActorLocation::new_with_peer(test_addr(41_140), reg.peer_id.clone());
@@ -42536,16 +42367,16 @@ mod tests {
             .await;
         assert!(
             res.is_ok(),
-            "P1-7: register_actor_with_priority must fall back to advancing only self_node_id when foreign tombstone keys exceed frame size, got: {res:?}"
+            "P1-7: fixed-size ActorClaimStamp must always register within tight frame budget, got: {res:?}"
         );
-        let registered_clock = reg
+        let registered_wall = reg
             .actor_state
             .local_actors
-            .read_sync("p1_7_actor", |_, loc| loc.vector_clock.get(&self_node))
+            .read_sync("p1_7_actor", |_, loc| loc.claim_stamp.wall_time_ns)
             .expect("actor must be registered");
         assert!(
-            registered_clock > 10,
-            "P1-7: fallback clock must strictly advance above tombstone self_node_id"
+            registered_wall > 10,
+            "P1-7: signed stamp must strictly advance above tombstone wall_time_ns"
         );
     }
 
@@ -42567,8 +42398,9 @@ mod tests {
         .await;
 
         let interest = crate::pubsub::interest_name(2001, &client_peer);
-        let loc = RemoteActorLocation::new_with_peer(client_addr, client_peer.clone());
-        loc.vector_clock.increment(client_peer.to_node_id());
+        let mut loc = RemoteActorLocation::new_with_peer(client_addr, client_peer.clone());
+        loc.claim_stamp.wall_time_ns = 100;
+        loc.claim_stamp.seq = 1;
         let _ = reg
             .actor_state
             .known_actors
@@ -43846,13 +43678,9 @@ mod maintenance_queue_tests {
             .try_charge_compact_snapshot(&name, &with_meta, 2048)
             .expect("metadata restoration must not be rejected by compact charge");
 
-        // Growing vector clock beyond max_message_size on an existing name must be rejected.
-        let bloated = base_loc.clone();
-        for i in 0..30 {
-            bloated
-                .vector_clock
-                .advance_to(r4_peer(&format!("r4-bloat-{i}")).to_node_id(), 1);
-        }
+        // Growing stripped record size beyond max_message_size on an existing name must be rejected.
+        let mut bloated = base_loc.clone();
+        bloated.address = "x".repeat(2048);
         assert!(
             state
                 .try_charge_compact_snapshot(&name, &bloated, 2048)
@@ -43940,6 +43768,75 @@ mod maintenance_queue_tests {
                 .session_restart_confirmed,
             "observing a different RemoteBootId must immediately confirm session restart"
         );
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn arm_sequence_reset_confirms_restart_across_new_ephemeral_port_via_peer_id_boot_mirror()
+    {
+        let registry = GossipRegistry::<()>::new(r4_addr(41052), r4_config("r4-boot-ephem"));
+        let ephem1 = r4_addr(51053);
+        let ephem2 = r4_addr(51054);
+        let remote_peer = r4_peer("r4-boot-ephem-remote");
+        let remote_node = remote_peer.to_node_id();
+
+        registry
+            .add_peer_with_node_id(
+                ephem1,
+                Some(remote_node),
+                crate::addr_ownership::ClaimKind::Verified,
+            )
+            .await;
+        let mut conn1 = crate::connection_pool::LockFreeConnection::new(
+            ephem1,
+            crate::connection_pool::ConnectionDirection::Inbound,
+        );
+        conn1.authenticated_peer_id = Some(remote_peer.clone());
+        conn1.remote_boot_id = Some(crate::handshake::RemoteBootId::from_bytes([0x11u8; 16]));
+        let conn1 = Arc::new(conn1);
+        assert!(
+            registry
+                .connection_pool
+                .publish_current_peer_connection(&remote_peer, conn1.clone())
+        );
+        registry
+            .arm_sequence_reset_for_new_session(ephem1, remote_node, ephem1, &remote_peer, &conn1)
+            .await;
+
+        // Boot 2 dials in from a brand-new ephemeral port `ephem2` with a new RemoteBootId!
+        registry
+            .add_peer_with_node_id(
+                ephem2,
+                Some(remote_node),
+                crate::addr_ownership::ClaimKind::Verified,
+            )
+            .await;
+        let mut conn2 = crate::connection_pool::LockFreeConnection::new(
+            ephem2,
+            crate::connection_pool::ConnectionDirection::Inbound,
+        );
+        conn2.authenticated_peer_id = Some(remote_peer.clone());
+        conn2.remote_boot_id = Some(crate::handshake::RemoteBootId::from_bytes([0x22u8; 16]));
+        let conn2 = Arc::new(conn2);
+        assert!(
+            registry
+                .connection_pool
+                .publish_current_peer_connection(&remote_peer, conn2.clone())
+        );
+        registry
+            .arm_sequence_reset_for_new_session(ephem2, remote_node, ephem2, &remote_peer, &conn2)
+            .await;
+
+        let state = registry.gossip_state.lock().await;
+        assert!(
+            state.peers.get(&ephem2).unwrap().session_restart_confirmed,
+            "REM-REG-P1-04: PeerId-mirrored boot_id must recognize restart even on a brand-new ephemeral port"
+        );
+        assert!(
+            state.peers.get(&ephem1).unwrap().session_restart_confirmed,
+            "REM-REG-P1-04: sibling alias for the same PeerId must also observe restart confirmation"
+        );
+        drop(state);
         registry.shutdown().await;
     }
 
@@ -44075,53 +43972,41 @@ mod maintenance_queue_tests {
 
     #[tokio::test]
     async fn enforce_bounds_protects_dead_actor_owner_clock_in_pending_and_urgent_removals() {
-        let mut cfg = r4_config("r4-removal-owner-compact");
-        cfg.max_vector_clock_size = 4;
+        let cfg = r4_config("r4-removal-owner-compact");
         let registry = GossipRegistry::<()>::new(r4_addr(41080), cfg);
 
         let removing_node = registry.peer_id.to_node_id();
         let owner_node = r4_peer("r4-dead-actor-owner").to_node_id();
         assert_ne!(removing_node, owner_node);
 
-        let make_peer_death_clock = || {
-            let vc = crate::VectorClock::new();
-            // Owner has the lowest clock component (1); removing_node has 2;
-            // five unrelated peers have much higher counters (100..104).
-            vc.advance_to(owner_node, 1);
-            vc.advance_to(removing_node, 2);
-            for i in 0..5u64 {
-                let other = r4_peer(&format!("r4-high-clock-peer-{i}")).to_node_id();
-                vc.advance_to(other, 100 + i);
-            }
-            vc
-        };
-
         let pending_actor = "dead-peer-pending-actor".to_string();
         let urgent_actor = "dead-peer-urgent-actor".to_string();
 
-        let pending_clock = make_peer_death_clock();
-        let urgent_clock = make_peer_death_clock();
+        let pending_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 100, [1u8; 16], 1);
+        let urgent_stamp =
+            crate::ActorClaimStamp::unsigned_peer_death(owner_node, 100, [1u8; 16], 1);
 
         let _ = registry.actor_state.removed_actors.upsert_sync(
             pending_actor.clone(),
-            RemovedActorTombstone::new_with_owner(pending_clock.clone(), owner_node),
+            RemovedActorTombstone::new_with_owner(pending_stamp, owner_node),
         );
         let _ = registry.actor_state.removed_actors.upsert_sync(
             urgent_actor.clone(),
-            RemovedActorTombstone::new_with_owner(urgent_clock.clone(), owner_node),
+            RemovedActorTombstone::new_with_owner(urgent_stamp, owner_node),
         );
 
         {
             let mut state = registry.gossip_state.lock().await;
             state.pending_changes.push(RegistryChange::ActorRemoved {
                 name: pending_actor.clone(),
-                vector_clock: pending_clock,
+                claim_stamp: pending_stamp,
                 removing_node_id: removing_node,
                 priority: RegistrationPriority::Normal,
             });
             state.urgent_changes.push(RegistryChange::ActorRemoved {
                 name: urgent_actor.clone(),
-                vector_clock: urgent_clock,
+                claim_stamp: urgent_stamp,
                 removing_node_id: removing_node,
                 priority: RegistrationPriority::Immediate,
             });
@@ -44129,50 +44014,28 @@ mod maintenance_queue_tests {
 
         registry.enforce_bounds().await;
 
-        let stale_owner_clock = crate::VectorClock::new();
-        stale_owner_clock.advance_to(owner_node, 1);
+        let stale_owner_stamp =
+            crate::ActorClaimStamp::unsigned_add(owner_node, r4_addr(41081), 100);
 
         let state = registry.gossip_state.lock().await;
-        let pending_vc = match &state.pending_changes[0] {
-            RegistryChange::ActorRemoved { vector_clock, .. } => vector_clock,
+        let pending_after = match &state.pending_changes[0] {
+            RegistryChange::ActorRemoved { claim_stamp, .. } => *claim_stamp,
             other => panic!("expected pending ActorRemoved, got {other:?}"),
         };
-        assert_eq!(pending_vc.len(), 4);
-        assert_eq!(
-            pending_vc.get(&owner_node),
-            1,
-            "pending removal compaction must preserve dead actor owner's low clock component"
-        );
-        assert_eq!(
-            pending_vc.get(&removing_node),
-            2,
-            "pending removal compaction must also preserve removing_node_id"
-        );
-        assert_eq!(
-            stale_owner_clock.compare(pending_vc),
-            crate::ClockOrdering::Before,
-            "stale owner update must remain causally before the compacted pending removal clock"
+        assert_eq!(pending_after.owner_node_id, owner_node);
+        assert!(
+            stale_owner_stamp.ordering_key() < pending_after.ordering_key(),
+            "stale owner update must remain ordered before the pending removal stamp"
         );
 
-        let urgent_vc = match &state.urgent_changes[0] {
-            RegistryChange::ActorRemoved { vector_clock, .. } => vector_clock,
+        let urgent_after = match &state.urgent_changes[0] {
+            RegistryChange::ActorRemoved { claim_stamp, .. } => *claim_stamp,
             other => panic!("expected urgent ActorRemoved, got {other:?}"),
         };
-        assert_eq!(urgent_vc.len(), 4);
-        assert_eq!(
-            urgent_vc.get(&owner_node),
-            1,
-            "urgent removal compaction must preserve dead actor owner's low clock component"
-        );
-        assert_eq!(
-            urgent_vc.get(&removing_node),
-            2,
-            "urgent removal compaction must also preserve removing_node_id"
-        );
-        assert_eq!(
-            stale_owner_clock.compare(urgent_vc),
-            crate::ClockOrdering::Before,
-            "stale owner update must remain causally before the compacted urgent removal clock"
+        assert_eq!(urgent_after.owner_node_id, owner_node);
+        assert!(
+            stale_owner_stamp.ordering_key() < urgent_after.ordering_key(),
+            "stale owner update must remain ordered before the urgent removal stamp"
         );
         drop(state);
 

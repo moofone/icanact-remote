@@ -88,12 +88,14 @@ pub use lifecycle::{
 };
 pub use priority::RegistrationPriority;
 pub use pubsub::{
-    PubSubDeliveryMode, PubSubDeliveryPolicy, PubSubFrameMetadata, PubSubIngressHandler,
-    PubSubIngressStats, PubSubPublishStats, PubSubRouteProvider, PubSubScope, PubSubSubscription,
-    RoutedPubSub, topic_key,
+    MAX_PUBSUB_HOPS, PubSubDeliveryMode, PubSubDeliveryPolicy, PubSubFrameMetadata,
+    PubSubIngressHandler, PubSubIngressStats, PubSubPublishStats, PubSubRouteProvider, PubSubScope,
+    PubSubSubscription, RoutedPubSub, topic_key,
 };
 pub use registry::{ClockEchoV1, ClockProbeV1, GossipExtensionsV1, PeerClockSnapshot};
-pub use remote_actor_location::RemoteActorLocation;
+pub use remote_actor_location::{
+    ActorClaimStamp, RemoteActorLocation, SIGNED_IP_KIND_NONE, SIGNED_IP_KIND_V4, SIGNED_IP_KIND_V6,
+};
 pub use remote_actor_ref::{RemoteActorRef, RemoteConnection};
 mod session_receipt;
 pub use reply_lease::{ReplyDeliveryBudget, ReplyLease, ReplyLeaseAdmissionError, ReplyPayload};
@@ -499,38 +501,6 @@ impl VectorClock {
 
             let mut next = (**current).clone();
             next.retain(|node_id, _| active_nodes.contains(node_id));
-
-            let swapped = self.clocks.compare_and_swap(&*current, Arc::new(next));
-            if Arc::ptr_eq(&swapped, &current) {
-                break;
-            }
-        }
-    }
-
-    /// Prune only node IDs positively known to be dead, while unconditionally
-    /// preserving `protected_owner` (and every non-dead / multi-hop node ID).
-    pub(crate) fn prune_dead_nodes(
-        &self,
-        dead_nodes: &std::collections::HashSet<GossipNodeId>,
-        protected_owner: GossipNodeId,
-    ) {
-        if dead_nodes.is_empty() {
-            return;
-        }
-        loop {
-            let current = self.clocks.load();
-            if current.is_empty() {
-                break;
-            }
-            if !current
-                .keys()
-                .any(|node_id| *node_id != protected_owner && dead_nodes.contains(node_id))
-            {
-                break;
-            }
-
-            let mut next = (**current).clone();
-            next.retain(|node_id, _| *node_id == protected_owner || !dead_nodes.contains(node_id));
 
             let swapped = self.clocks.compare_and_swap(&*current, Arc::new(next));
             if Arc::ptr_eq(&swapped, &current) {

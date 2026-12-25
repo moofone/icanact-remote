@@ -17,6 +17,10 @@ use crate::{GossipError, PeerId, RegistrationPriority, RemoteActorLocation, Resu
 
 const CONTROL_PLANE_FALLBACK_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_TTL: u8 = 8;
+/// Hard ingress upper bound on `hops_remaining` for multi-hop PSF1 frames
+/// (`REM-REG-P1-06`). Prevents crafted `hops_remaining = 255` frames from
+/// traversing or amplifying beyond bounded mesh depth.
+pub const MAX_PUBSUB_HOPS: u8 = 16;
 const SEEN_MESSAGE_CAPACITY: usize = 16_384;
 const SEEN_MESSAGE_SHARDS: usize = 16;
 const SEEN_MESSAGE_SHARD_CAPACITY: usize = SEEN_MESSAGE_CAPACITY / SEEN_MESSAGE_SHARDS;
@@ -2042,6 +2046,7 @@ impl RoutedPubSub {
             self.counters.ttl_drops.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let clamped_hops = decoded.hops_remaining.min(MAX_PUBSUB_HOPS);
         if decoded.source_peer_id != *authenticated_source_peer_id.as_bytes() {
             self.counters
                 .reflection_drops
@@ -2089,7 +2094,7 @@ impl RoutedPubSub {
                 .fetch_add(delivered as u64, Ordering::Relaxed);
         }
 
-        if decoded.hops_remaining <= 1 || !has_remaining {
+        if clamped_hops <= 1 || !has_remaining {
             return Ok(());
         }
 
@@ -2113,6 +2118,7 @@ impl RoutedPubSub {
         // MAX_FAST_FRAME_DESTINATIONS`, and `remaining` is deduplicated. Never
         // rewrite `decoded.msg_id` on relays (a rewritten ID could collide with
         // a future message from `origin_peer_id`).
+        let forwarded_hops = clamped_hops.saturating_sub(1);
         let forward_to_conn = |conn: &crate::RemoteConnection, peers: &[PeerId]| {
             let Some((encoded, prefix, payload_len)) = encode_fast_frame_pooled(
                 decoded.topic_key,
@@ -2120,7 +2126,7 @@ impl RoutedPubSub {
                 decoded.msg_id,
                 &origin_peer_id,
                 &self.local_peer_id,
-                decoded.hops_remaining.saturating_sub(1),
+                forwarded_hops,
                 decoded.mode,
                 decoded.metadata,
                 peers,
@@ -2178,7 +2184,23 @@ impl RoutedPubSub {
                 forward_to_conn(&conn, &deduped);
             }
         } else {
+            // REM-REG-P1-06: When no explicit `PubSubRouteProvider` is installed,
+            // never act as a blind 1-to-1024 open relay — only forward to peers
+            // with known interest in `decoded.topic_key`.
+            let known_routes = self.route_groups.load();
+            let Some(topic_routes) = known_routes.get(&decoded.topic_key) else {
+                self.counters
+                    .route_miss_drops
+                    .fetch_add(remaining.len() as u64, Ordering::Relaxed);
+                return Ok(());
+            };
             for peer in remaining {
+                if !topic_routes.contains_key(&peer) {
+                    self.counters
+                        .route_miss_drops
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 let Ok(conn) = self.lookup_next_hop_conn(&peer) else {
                     continue;
                 };
@@ -4270,10 +4292,10 @@ mod tests {
     async fn audit_red_p1_6_drive_interest_dispatch_retries_after_transient_error() {
         let mut config = crate::GossipConfig::default();
         config.key_pair = Some(crate::KeyPair::new_for_testing("p1-6-retry-interest"));
-        // Budget large enough for one actor (~1411B with snapshot envelope)
-        // but too small for a blocker plus the interest actor, causing a
-        // transient MessageTooLarge error.
-        config.max_message_size = 1600;
+        // Budget large enough for one actor (~1871B with signed claim snapshot
+        // envelope) but too small for a blocker plus the interest actor,
+        // causing a transient MessageTooLarge error.
+        config.max_message_size = 2000;
         let registry = Arc::new(crate::registry::GossipRegistry::<()>::new(
             "127.0.0.1:0".parse().unwrap(),
             config,
