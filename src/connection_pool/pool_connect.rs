@@ -3806,29 +3806,34 @@ impl<T> ConnectionPool<T> {
     /// Choose the least-recently-used connection eligible for eviction when
     /// the pool is at capacity.
     ///
-    /// Connections belonging to a configured/required peer (one we hold a
-    /// stable dial address for) are never selected: evicting a live cluster
-    /// member to admit a new — often transient or discovered — dial would
-    /// disconnect the cluster. When every connection is a configured peer this
-    /// returns `None` and the soft pool cap is allowed to flex rather than
-    /// dropping a required link.
+    /// A connected session that is its peer's current one is never selected,
+    /// and neither is any connection of a configured/required peer. Closing a
+    /// healthy session to admit a new dial fails its in-flight asks, and the
+    /// closed peer is soon dialed again, which would evict the next one. Only
+    /// superseded, dead or unidentified connections are candidates. When there
+    /// is none this returns `None` and the soft pool cap flexes. Peers learned
+    /// through gossip are bounded by `GossipConfig::max_peers`.
     fn select_lru_eviction_victim_instance(&self) -> Option<(SocketAddr, Arc<LockFreeConnection>)> {
         let mut oldest: Option<(SocketAddr, Arc<LockFreeConnection>, usize)> = None;
         self.connections_by_addr.iter_sync(|addr, conn| {
-            let is_required = conn
-                .authenticated_peer_id
-                .as_ref()
-                .is_some_and(|pid| self.is_required_peer(pid))
-                || conn
-                    .embedded_peer_id
-                    .as_ref()
-                    .is_some_and(|pid| self.is_required_peer(pid))
+            let must_keep = |pid: &crate::PeerId| {
+                self.peer_sessions
+                    .read_sync(pid, |_, session| {
+                        session.is_required_peer()
+                            || (conn.is_connected()
+                                && session
+                                    .current_connection()
+                                    .is_some_and(|current| Arc::ptr_eq(&current, conn)))
+                    })
+                    .unwrap_or(false)
+            };
+            if conn.authenticated_peer_id.as_ref().is_some_and(must_keep)
+                || conn.embedded_peer_id.as_ref().is_some_and(must_keep)
                 || self
                     .addr_to_peer_id
-                    .read_sync(addr, |_, pid| self.is_required_peer(pid))
-                    .unwrap_or(false);
-            if is_required {
-                // Required cluster peer — not an eviction candidate.
+                    .read_sync(addr, |_, pid| must_keep(pid))
+                    .unwrap_or(false)
+            {
                 return true;
             }
             let last_used = conn.last_used.load(Ordering::Acquire);

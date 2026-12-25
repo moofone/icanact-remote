@@ -7902,6 +7902,27 @@ fn lru_eviction_spares_configured_peers() {
     );
 }
 
+/// A dial beyond the pool cap must not close another peer's healthy session:
+/// that peer is dialed again, which evicts the next one, without end.
+#[test]
+fn lru_eviction_spares_live_sessions_of_discovered_peers() {
+    let pool = ConnectionPool::<()>::new(1, Duration::from_secs(5));
+    let peer = crate::KeyPair::new_for_testing("lru_live").peer_id();
+    let addr: SocketAddr = "127.0.0.1:7205".parse().unwrap();
+    let conn = Arc::new(LockFreeConnection::new(addr, ConnectionDirection::Inbound));
+    conn.set_state(ConnectionState::Connected);
+    assert!(pool.add_connection_by_peer_id(peer, addr, conn.clone()));
+
+    assert_eq!(pool.select_lru_eviction_victim(), None);
+
+    conn.set_state(ConnectionState::Disconnected);
+    assert_eq!(
+        pool.select_lru_eviction_victim(),
+        Some(addr),
+        "control: a dead session still makes room"
+    );
+}
+
 /// Learned/discovered routes are useful for peer-id lookup and direct dials,
 /// but they are not operator-configured required peers. The supervisor must
 /// only monitor explicit `configure_peer` entries.
