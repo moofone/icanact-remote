@@ -1,8 +1,19 @@
+#[cfg(any(target_os = "android", target_os = "linux"))]
+use std::time::Duration;
+
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 use tracing::warn;
 
 use crate::GossipConfig;
+
+/// How long sent data may stay unacknowledged before the kernel closes the connection.
+///
+/// Linux sends no keepalive probes while data is unacknowledged and otherwise retries it for 13 to
+/// 30 minutes (`tcp_retries2`), so a silently cut path would look connected all that time. The limit
+/// also applies to a peer that stops reading, so it equals the writer's own stuck-write limit.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+const UNACKNOWLEDGED_DATA_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) fn apply_tcp_keepalive(stream: &TcpStream, config: &GossipConfig) {
     let Some(keepalive) = config.tcp_keepalive.as_ref() else {
@@ -36,6 +47,20 @@ pub(crate) fn apply_tcp_keepalive(stream: &TcpStream, config: &GossipConfig) {
 
     if let Err(e) = sock.set_tcp_keepalive(&ka) {
         warn!(error = %e, "failed to set TCP keepalive");
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        // This timeout replaces the keepalive retry count, so it must not undercut a longer
+        // keepalive. 9 is the kernel's default count.
+        let keepalive_limit = keepalive
+            .interval
+            .saturating_mul(keepalive.retries.unwrap_or(9))
+            .saturating_add(keepalive.idle);
+        let timeout = UNACKNOWLEDGED_DATA_TIMEOUT.max(keepalive_limit);
+        if let Err(e) = sock.set_tcp_user_timeout(Some(timeout)) {
+            warn!(error = %e, "failed to set TCP user timeout");
+        }
     }
 }
 
@@ -145,5 +170,31 @@ mod tests {
         // Not supported on all targets; this test module is gated to targets
         // where socket2 exposes the getter.
         assert_eq!(sock.keepalive_retries().unwrap(), 2);
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[tokio::test]
+    async fn apply_limits_how_long_data_may_stay_unacknowledged() {
+        let (client, _server) = connected_pair().await;
+        let sock = SockRef::from(&client);
+
+        let mut cfg = GossipConfig::default();
+        apply_tcp_keepalive(&client, &cfg);
+        assert_eq!(
+            sock.tcp_user_timeout().unwrap(),
+            Some(UNACKNOWLEDGED_DATA_TIMEOUT)
+        );
+
+        cfg.tcp_keepalive = Some(TcpKeepaliveConfig {
+            idle: Duration::from_secs(60),
+            interval: Duration::from_secs(10),
+            retries: Some(3),
+        });
+        apply_tcp_keepalive(&client, &cfg);
+        assert_eq!(
+            sock.tcp_user_timeout().unwrap(),
+            Some(Duration::from_secs(90)),
+            "a longer keepalive must not be cut short"
+        );
     }
 }

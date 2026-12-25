@@ -94,7 +94,9 @@ pub struct TcpKeepaliveConfig {
     pub idle: Duration,
     /// Interval between keepalive probes
     pub interval: Duration,
-    /// Number of failed probes before declaring the socket dead (platform dependent)
+    /// Number of failed probes before declaring the socket dead (platform dependent).
+    /// Linux and Android also need a limit for unacknowledged data, which replaces this count:
+    /// there a dead peer is noticed after 30 seconds, or after `idle + interval * retries` if longer.
     pub retries: Option<u32>,
 }
 
@@ -200,7 +202,10 @@ pub struct GossipConfig {
     pub max_delta_history: usize,
     /// Force full sync after this many delta exchanges
     pub full_sync_interval: u64,
-    /// Maximum number of pooled connections
+    /// Number of pooled connections above which a new inbound peer is refused
+    /// (unless it is configured or allowlisted) and a new outbound dial first
+    /// retires a dead or superseded connection. Live sessions are never closed
+    /// to make room, so outbound dials can exceed it.
     pub max_pooled_connections: usize,
     /// How often to run vector clock garbage collection
     pub vector_clock_gc_frequency: Duration,
@@ -371,8 +376,8 @@ impl Default for GossipConfig {
             peer_sweep_dial_concurrency: DEFAULT_PEER_SWEEP_DIAL_CONCURRENCY,
             preferred_inbound_wait: Duration::from_millis(DEFAULT_PREFERRED_INBOUND_WAIT_MS),
             max_delta_history: 100,
-            full_sync_interval: 50,     // Force full sync every 50 deltas
-            max_pooled_connections: 20, // Allow up to 20 pooled connections
+            full_sync_interval: 50,      // Force full sync every 50 deltas
+            max_pooled_connections: 128, // Room for `max_peers` plus some clients
             vector_clock_gc_frequency: Duration::from_secs(300), // 5 minutes
             vector_clock_retention_period: Duration::from_secs(7200), // 2 hours (was 1 hour)
             max_vector_clock_size: 1000, // Compact after 1000 entries
@@ -550,7 +555,10 @@ mod tests {
         );
         assert_eq!(config.max_delta_history, 100);
         assert_eq!(config.full_sync_interval, 50);
-        assert_eq!(config.max_pooled_connections, 20);
+        assert!(
+            config.max_pooled_connections > config.max_peers,
+            "a full mesh of `max_peers` must leave room for inbound peers"
+        );
         assert_eq!(config.vector_clock_gc_frequency, Duration::from_secs(300));
         assert_eq!(
             config.vector_clock_retention_period,
