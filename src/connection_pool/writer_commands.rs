@@ -1209,8 +1209,13 @@ impl OutboundStreamTracker {
         pending_stream_id: Option<u32>,
     ) -> std::result::Result<bool, SuppressionTableOverflow> {
         self.absorb_with_queue(aborted, streaming_queue)?;
-        self.prune_retired(streaming_queue, pending_stream_id);
+        // Check the freshly popped command against `suppressed`/`pending_aborts`
+        // BEFORE pruning retired entries: if this command is the exact item
+        // whose pop advanced `popped_count` to `retire_at_pop_count`, pruning
+        // first would drop the abort record and let an aborted chunk leak onto
+        // the wire.
         let Some(meta) = inspect_outbound_v5_chunk(command) else {
+            self.prune_retired(streaming_queue, pending_stream_id);
             return Ok(false);
         };
         match meta {
@@ -1243,6 +1248,7 @@ impl OutboundStreamTracker {
                     self.prune_retired(streaming_queue, pending_stream_id);
                     return Ok(true);
                 }
+                self.prune_retired(streaming_queue, pending_stream_id);
                 Ok(false)
             }
             OutboundV5ChunkMeta::Data {
@@ -1279,6 +1285,7 @@ impl OutboundStreamTracker {
                     self.prune_retired(streaming_queue, pending_stream_id);
                     return Ok(true);
                 }
+                self.prune_retired(streaming_queue, pending_stream_id);
                 Ok(false)
             }
         }
@@ -1584,5 +1591,49 @@ mod normalize_streaming_payload_tests {
         assert_eq!(&out[..], &vec![9u8; LEN][..]);
         assert_eq!(retained_bytes, LEN);
         assert_ne!(out.as_ptr() as usize, ptr_before);
+    }
+
+    #[test]
+    fn should_skip_queued_command_checks_before_pruning_at_retire_pop_count() {
+        let queue = StreamingQueue::new(4, "127.0.0.1:41999".parse().unwrap());
+        let aborted = AbortedStreams::new();
+        let mut tracker = OutboundStreamTracker::new();
+
+        let stream_id = 77u32;
+        let payload = bytes::Bytes::from_static(b"aborted");
+        let start_hdr = crate::framing::try_write_stream_request_start_header(
+            stream_id,
+            0,
+            payload.len() as u32,
+            42,
+            1,
+            payload.len(),
+        )
+        .expect("start header");
+        let cmd = StreamingCommand::VectoredWrite(VectoredSendItem {
+            header: InlineFrameHeader::from_array(start_hdr),
+            payload,
+        });
+        assert!(queue.try_push(cmd).is_ok());
+
+        // Abort while the single command sits at queue position 1 (`retire_at_pop_count = Some(1)`).
+        aborted.record(stream_id, 1);
+        tracker
+            .absorb_with_queue(&aborted, Some(&queue))
+            .expect("absorb abort");
+
+        // Popping command #1 advances `popped_count` to 1 == `retire_at_pop_count`.
+        // `should_skip_queued_command_with_queue` MUST still skip command #1 instead
+        // of pruning the abort entry first and leaking the aborted frame onto the wire.
+        let popped = queue.pop().expect("command must pop");
+        assert_eq!(queue.popped_count(), 1);
+        let skip = tracker
+            .should_skip_queued_command_with_queue(&aborted, &popped, Some(&queue), None)
+            .expect("should_skip must succeed");
+        assert!(skip, "aborted chunk at retire_at_pop_count must be skipped");
+        assert!(
+            tracker.pending_aborts.is_empty() && tracker.suppressed.is_empty(),
+            "retired abort metadata must be pruned after inspecting the popped command"
+        );
     }
 }

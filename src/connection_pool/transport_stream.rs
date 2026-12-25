@@ -360,7 +360,9 @@ impl<T> ConnectionPool<T> {
         // that is safe to drop. Configured/required peers are never chosen, so
         // a new (often transient/discovered) dial cannot disconnect a live
         // cluster member to fit under the pool cap.
-        if self.connections_by_addr.len() >= max_connections {
+        if self.connections_by_addr.len() >= max_connections
+            && self.distinct_live_session_count() >= max_connections
+        {
             if let Some((oldest_addr, oldest_conn)) = self.select_lru_eviction_victim_instance() {
                 if self.evict_lru_victim_instance(oldest_addr, &oldest_conn) {
                     warn!(addr = %oldest_addr, "removed oldest connection to make room");
@@ -465,47 +467,65 @@ impl<T> ConnectionPool<T> {
                             "Existing connection missing writer handle",
                         )));
                     }
-                    info!(
-                        target: "icanact_remote_lifecycle",
-                        attempt_id,
-                        remote = %remote_peer_id,
-                        addr = %existing_conn.addr,
-                        existing_direction = ?existing_conn.direction,
-                        "outbound_tiebreak_evict_wrong_direction"
-                    );
-                    crate::lifecycle::record_transport_event(
-                        crate::lifecycle::TransportLifecycleEvent::WrongDirectionEvicted {
-                            peer: remote_peer_id.clone(),
-                            addr: existing_conn.addr,
-                            direction: match existing_conn.direction {
-                                ConnectionDirection::Inbound => {
-                                    crate::lifecycle::TransportDirection::Inbound
-                                }
-                                ConnectionDirection::Outbound => {
-                                    crate::lifecycle::TransportDirection::Outbound
-                                }
+                    if existing_conn.direction == ConnectionDirection::Inbound && keep_outbound_dial
+                    {
+                        // Replace-on-success: keep the working wrong-direction
+                        // inbound session live until the outbound replacement
+                        // handshake actually succeeds and publishes over it.
+                        // Evicting eagerly before dialing causes asymmetric
+                        // allowlists / one-way NATs to thrash to 0 connectivity.
+                        info!(
+                            target: "icanact_remote_lifecycle",
+                            attempt_id,
+                            remote = %remote_peer_id,
+                            addr = %existing_conn.addr,
+                            existing_direction = ?existing_conn.direction,
+                            "outbound_tiebreak_replace_wrong_direction_on_success"
+                        );
+                    } else {
+                        info!(
+                            target: "icanact_remote_lifecycle",
+                            attempt_id,
+                            remote = %remote_peer_id,
+                            addr = %existing_conn.addr,
+                            existing_direction = ?existing_conn.direction,
+                            "outbound_tiebreak_evict_wrong_direction"
+                        );
+                        crate::lifecycle::record_transport_event(
+                            crate::lifecycle::TransportLifecycleEvent::WrongDirectionEvicted {
+                                peer: remote_peer_id.clone(),
+                                addr: existing_conn.addr,
+                                direction: match existing_conn.direction {
+                                    ConnectionDirection::Inbound => {
+                                        crate::lifecycle::TransportDirection::Inbound
+                                    }
+                                    ConnectionDirection::Outbound => {
+                                        crate::lifecycle::TransportDirection::Outbound
+                                    }
+                                },
                             },
-                        },
-                    );
-                    // Instance-scoped, never peer-wide: `keep_existing` was
-                    // computed against this specific `existing_conn`, but a
-                    // fresh preferred inbound can be published/reindexed for
-                    // this peer between that decision and this eviction
-                    // (e.g. a concurrent inbound accept winning the tie-break
-                    // first). A plain `disconnect_connection_by_peer_id`
-                    // tears down "whatever is currently indexed" for the
-                    // peer — which would be that fresh session, not the
-                    // wrong-direction instance actually being retired here.
-                    // `disconnect_connection_instance` re-validates by `Arc`
-                    // identity immediately before acting and is a no-op if
-                    // `existing_conn` has already been superseded.
-                    let _ = self.disconnect_connection_instance(&remote_peer_id, &existing_conn);
-                    // Arm the storm-prevention cooldown: this is a direct,
-                    // local observation of a duplicate-connection conflict
-                    // (not a generic socket failure), so it is safe and
-                    // narrow to gate this peer's *next* reconnect attempt on
-                    // it — see `GossipRegistry::note_tie_break_eviction`.
-                    registry_arc.note_tie_break_eviction(&remote_peer_id);
+                        );
+                        // Instance-scoped, never peer-wide: `keep_existing` was
+                        // computed against this specific `existing_conn`, but a
+                        // fresh preferred inbound can be published/reindexed for
+                        // this peer between that decision and this eviction
+                        // (e.g. a concurrent inbound accept winning the tie-break
+                        // first). A plain `disconnect_connection_by_peer_id`
+                        // tears down "whatever is currently indexed" for the
+                        // peer — which would be that fresh session, not the
+                        // wrong-direction instance actually being retired here.
+                        // `disconnect_connection_instance` re-validates by `Arc`
+                        // identity immediately before acting and is a no-op if
+                        // `existing_conn` has already been superseded.
+                        let _ =
+                            self.disconnect_connection_instance(&remote_peer_id, &existing_conn);
+                        // Arm the storm-prevention cooldown: this is a direct,
+                        // local observation of a duplicate-connection conflict
+                        // (not a generic socket failure), so it is safe and
+                        // narrow to gate this peer's *next* reconnect attempt on
+                        // it — see `GossipRegistry::note_tie_break_eviction`.
+                        registry_arc.note_tie_break_eviction(&remote_peer_id);
+                    }
                 }
             }
 

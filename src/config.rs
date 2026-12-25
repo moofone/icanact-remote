@@ -371,8 +371,8 @@ impl Default for GossipConfig {
             peer_sweep_dial_concurrency: DEFAULT_PEER_SWEEP_DIAL_CONCURRENCY,
             preferred_inbound_wait: Duration::from_millis(DEFAULT_PREFERRED_INBOUND_WAIT_MS),
             max_delta_history: 100,
-            full_sync_interval: 50,     // Force full sync every 50 deltas
-            max_pooled_connections: 20, // Allow up to 20 pooled connections
+            full_sync_interval: 50,      // Force full sync every 50 deltas
+            max_pooled_connections: 256, // Allow up to 256 pooled connections
             vector_clock_gc_frequency: Duration::from_secs(300), // 5 minutes
             vector_clock_retention_period: Duration::from_secs(7200), // 2 hours (was 1 hour)
             max_vector_clock_size: 1000, // Compact after 1000 entries
@@ -550,7 +550,7 @@ mod tests {
         );
         assert_eq!(config.max_delta_history, 100);
         assert_eq!(config.full_sync_interval, 50);
-        assert_eq!(config.max_pooled_connections, 20);
+        assert_eq!(config.max_pooled_connections, 256);
         assert_eq!(config.vector_clock_gc_frequency, Duration::from_secs(300));
         assert_eq!(
             config.vector_clock_retention_period,

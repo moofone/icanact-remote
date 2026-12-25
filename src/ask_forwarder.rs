@@ -67,6 +67,68 @@ impl Drop for PerDestinationPermit {
     }
 }
 
+/// Default maximum aggregate queued payload bytes retained by an
+/// [`AskForwarder`] before shedding load with `AskNackReason::Backpressure` /
+/// `GossipError::WriteQueueFull`.
+pub const DEFAULT_MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
+
+struct ByteBudget {
+    used: AtomicUsize,
+    limit: usize,
+}
+
+impl ByteBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, bytes: usize) -> Option<ByteBudgetPermit> {
+        if bytes == 0 {
+            return Some(ByteBudgetPermit {
+                budget: Arc::clone(self),
+                bytes: 0,
+            });
+        }
+        let mut current = self.used.load(Ordering::Acquire);
+        loop {
+            let next = current.checked_add(bytes)?;
+            if next > self.limit {
+                return None;
+            }
+            match self.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ByteBudgetPermit {
+                        budget: Arc::clone(self),
+                        bytes,
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+struct ByteBudgetPermit {
+    budget: Arc<ByteBudget>,
+    bytes: usize,
+}
+
+impl Drop for ByteBudgetPermit {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
 struct ForwardTask {
     destination: RemoteConnection,
     actor_id: u64,
@@ -78,6 +140,7 @@ struct ForwardTask {
     error_reply: Option<Bytes>,
     _permit: Option<OwnedSemaphorePermit>,
     _dest_permit: Option<PerDestinationPermit>,
+    _byte_permit: Option<ByteBudgetPermit>,
 }
 
 #[derive(Clone, Copy)]
@@ -215,6 +278,7 @@ struct AskForwarderInner {
     joins: Mutex<Vec<JoinHandle<()>>>,
     permits: Arc<Semaphore>,
     dest_budget: Arc<PerDestinationBudget>,
+    byte_budget: Arc<ByteBudget>,
 }
 
 const MAX_INFLIGHT_PER_WORKER: usize = 16;
@@ -250,6 +314,20 @@ impl AskForwarder {
         capacity: usize,
         completion_observer: Option<Arc<dyn AskForwardObserver>>,
     ) -> Self {
+        Self::new_with_byte_budget(
+            workers,
+            capacity,
+            DEFAULT_MAX_QUEUED_BYTES,
+            completion_observer,
+        )
+    }
+
+    pub fn new_with_byte_budget(
+        workers: usize,
+        capacity: usize,
+        max_queued_bytes: usize,
+        completion_observer: Option<Arc<dyn AskForwardObserver>>,
+    ) -> Self {
         let workers = workers.max(1);
         let capacity = capacity.max(128);
         let max_inflight = capacity.clamp(1, MAX_INFLIGHT_PER_WORKER);
@@ -260,6 +338,7 @@ impl AskForwarder {
         let permits = Arc::new(Semaphore::new(permit_limit));
         let per_dest_admitted_limit = ((permit_limit * 3) / 4).max(max_inflight);
         let dest_budget = Arc::new(PerDestinationBudget::new(per_dest_admitted_limit));
+        let byte_budget = Arc::new(ByteBudget::new(max_queued_bytes));
         let control = Arc::new(WorkerControl {
             closed: AtomicBool::new(false),
             remaining: AtomicUsize::new(workers),
@@ -320,6 +399,7 @@ impl AskForwarder {
             joins: Mutex::new(joins),
             permits,
             dest_budget,
+            byte_budget,
         });
 
         Self { inner }
@@ -463,6 +543,7 @@ impl AskForwarder {
             error_reply: None,
             _permit: None,
             _dest_permit: None,
+            _byte_permit: None,
         })
     }
 
@@ -492,6 +573,7 @@ impl AskForwarder {
             error_reply: Some(error_reply),
             _permit: None,
             _dest_permit: None,
+            _byte_permit: None,
         })
     }
 
@@ -520,6 +602,7 @@ impl AskForwarder {
             error_reply: Some(error_reply),
             _permit: None,
             _dest_permit: None,
+            _byte_permit: None,
         })
     }
 
@@ -547,8 +630,20 @@ impl AskForwarder {
                 .try_nack(crate::framing::AskNackReason::Backpressure);
             return Err(GossipError::WriteQueueFull);
         };
+        let task_bytes = task
+            .payload
+            .len()
+            .saturating_add(task.timeout_reply.as_ref().map_or(0, Bytes::len))
+            .saturating_add(task.error_reply.as_ref().map_or(0, Bytes::len));
+        let Some(byte_permit) = self.inner.byte_budget.try_acquire(task_bytes) else {
+            let _ = task
+                .responder
+                .try_nack(crate::framing::AskNackReason::Backpressure);
+            return Err(GossipError::WriteQueueFull);
+        };
         task._permit = Some(permit);
         task._dest_permit = Some(dest_permit);
+        task._byte_permit = Some(byte_permit);
         // Count before sending so a worker that runs immediately cannot
         // publish completion before admission is visible to shutdown.
         self.inner.control.admitted.fetch_add(1, Ordering::AcqRel);
@@ -893,6 +988,7 @@ async fn run_forward_worker(
 ) {
     let mut inflight = FuturesUnordered::new();
     let mut waiting: VecDeque<ForwardTask> = VecDeque::new();
+    let mut scratch: VecDeque<ForwardTask> = VecDeque::new();
     let mut dest_inflight: HashMap<SocketAddr, usize> = HashMap::new();
     let max_inflight_per_destination = (max_inflight / 2).max(1);
     let mut rx_closed = false;
@@ -924,9 +1020,15 @@ async fn run_forward_worker(
                 }
             }
         }
-        expire_waiting(&mut waiting, worker_observer.as_deref(), &control);
+        expire_waiting(
+            &mut waiting,
+            &mut scratch,
+            worker_observer.as_deref(),
+            &control,
+        );
         dispatch_waiting(
             &mut waiting,
+            &mut scratch,
             &mut inflight,
             &mut dest_inflight,
             max_inflight,
@@ -1006,26 +1108,29 @@ async fn sleep_until_deadline(deadline: Option<Instant>) {
 
 fn expire_waiting(
     waiting: &mut VecDeque<ForwardTask>,
+    scratch: &mut VecDeque<ForwardTask>,
     observer: Option<&dyn AskForwardObserver>,
     control: &WorkerControl,
 ) {
     let now = Instant::now();
-    let mut index = 0usize;
-    while index < waiting.len() {
-        if waiting[index]
-            .deadline
-            .is_some_and(|deadline| deadline <= now)
-        {
-            let task = waiting.remove(index).expect("index in range");
+    if earliest_deadline(waiting).is_none_or(|d| d > now) {
+        return;
+    }
+    scratch.clear();
+    while let Some(task) = waiting.pop_front() {
+        if task.deadline.is_some_and(|deadline| deadline <= now) {
             complete_expired_queued(task, observer, control);
         } else {
-            index += 1;
+            scratch.push_back(task);
         }
     }
+    std::mem::swap(waiting, scratch);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_waiting(
     waiting: &mut VecDeque<ForwardTask>,
+    scratch: &mut VecDeque<ForwardTask>,
     inflight: &mut FuturesUnordered<
         std::pin::Pin<
             Box<dyn std::future::Future<Output = (SocketAddr, Option<ForwardOutcome>)> + Send>,
@@ -1037,25 +1142,30 @@ fn dispatch_waiting(
     observer: Option<&dyn AskForwardObserver>,
     control: &WorkerControl,
 ) {
-    let mut index = 0usize;
-    while inflight.len() < max_inflight && index < waiting.len() {
-        let dest_addr = waiting[index].destination.addr;
-        let current_for_dest = dest_inflight.get(&dest_addr).copied().unwrap_or(0);
-        if current_for_dest >= max_inflight_per_destination {
-            index += 1;
+    if inflight.len() >= max_inflight || waiting.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    scratch.clear();
+    while let Some(task) = waiting.pop_front() {
+        if inflight.len() >= max_inflight {
+            scratch.push_back(task);
             continue;
         }
-        let task = waiting.remove(index).expect("index in range");
-        if task
-            .deadline
-            .is_some_and(|deadline| deadline <= Instant::now())
-        {
+        let dest_addr = task.destination.addr;
+        let current_for_dest = dest_inflight.get(&dest_addr).copied().unwrap_or(0);
+        if current_for_dest >= max_inflight_per_destination {
+            scratch.push_back(task);
+            continue;
+        }
+        if task.deadline.is_some_and(|deadline| deadline <= now) {
             complete_expired_queued(task, observer, control);
             continue;
         }
         *dest_inflight.entry(dest_addr).or_insert(0) += 1;
         inflight.push(Box::pin(run_forward_task_isolated(dest_addr, task)));
     }
+    std::mem::swap(waiting, scratch);
 }
 
 fn complete_expired_queued(

@@ -3,6 +3,27 @@ use tokio::net::TcpStream;
 use tracing::warn;
 
 use crate::GossipConfig;
+#[cfg(any(test, target_os = "linux"))]
+use crate::config::{DEFAULT_TCP_KEEPALIVE_RETRIES, TcpKeepaliveConfig};
+#[cfg(any(test, target_os = "linux"))]
+use std::time::Duration;
+
+#[cfg(any(test, target_os = "linux"))]
+const MIN_TCP_USER_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(any(test, target_os = "linux"))]
+const MAX_TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Compute the Linux `TCP_USER_TIMEOUT` derived from `keepalive` settings
+/// (`idle + interval * retries`, clamped to `[5s, 30s]`) so blackholed sockets
+/// with unacked data in `SO_SNDBUF` fail in seconds instead of ~15 minutes.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn compute_tcp_user_timeout(keepalive: &TcpKeepaliveConfig) -> Duration {
+    let retries = keepalive.retries.unwrap_or(DEFAULT_TCP_KEEPALIVE_RETRIES);
+    keepalive
+        .idle
+        .saturating_add(keepalive.interval.saturating_mul(retries))
+        .clamp(MIN_TCP_USER_TIMEOUT, MAX_TCP_USER_TIMEOUT)
+}
 
 pub(crate) fn apply_tcp_keepalive(stream: &TcpStream, config: &GossipConfig) {
     let Some(keepalive) = config.tcp_keepalive.as_ref() else {
@@ -37,6 +58,14 @@ pub(crate) fn apply_tcp_keepalive(stream: &TcpStream, config: &GossipConfig) {
     if let Err(e) = sock.set_tcp_keepalive(&ka) {
         warn!(error = %e, "failed to set TCP keepalive");
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        let user_timeout = compute_tcp_user_timeout(keepalive);
+        if let Err(e) = sock.set_tcp_user_timeout(Some(user_timeout)) {
+            warn!(error = %e, user_timeout = ?user_timeout, "failed to set TCP_USER_TIMEOUT");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -50,6 +79,33 @@ mod tests {
     fn default_config_enables_tcp_keepalive() {
         let cfg = GossipConfig::default();
         assert!(cfg.tcp_keepalive.is_some());
+    }
+
+    #[test]
+    fn compute_tcp_user_timeout_clamps_to_sane_bounds() {
+        let default_ka = TcpKeepaliveConfig {
+            idle: Duration::from_secs(1),
+            interval: Duration::from_secs(1),
+            retries: Some(3),
+        };
+        assert_eq!(
+            compute_tcp_user_timeout(&default_ka),
+            Duration::from_secs(5)
+        );
+
+        let mid_ka = TcpKeepaliveConfig {
+            idle: Duration::from_secs(5),
+            interval: Duration::from_secs(2),
+            retries: Some(4),
+        };
+        assert_eq!(compute_tcp_user_timeout(&mid_ka), Duration::from_secs(13));
+
+        let huge_ka = TcpKeepaliveConfig {
+            idle: Duration::from_secs(60),
+            interval: Duration::from_secs(10),
+            retries: Some(10),
+        };
+        assert_eq!(compute_tcp_user_timeout(&huge_ka), Duration::from_secs(30));
     }
 
     async fn connected_pair() -> (TcpStream, TcpStream) {

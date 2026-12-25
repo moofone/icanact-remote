@@ -2509,6 +2509,9 @@ impl Drop for StreamIoExitGuard {
 
             if superseded {
                 should_cancel_pending = false;
+                if let Some(correlation) = self.response_correlation.as_ref() {
+                    correlation.cancel_instance(expected_instance);
+                }
                 let retired = pool.remove_connection_instance_by_id(peer_addr, expected_instance);
                 if retired.is_none() {
                     pool.release_displaced_connection_count(expected_instance);
@@ -2558,6 +2561,9 @@ impl Drop for StreamIoExitGuard {
         }
 
         if superseded {
+            if let Some(correlation) = self.response_correlation.as_ref() {
+                correlation.cancel_instance(self.instance_id);
+            }
             return;
         }
         warn!(
@@ -2569,6 +2575,17 @@ impl Drop for StreamIoExitGuard {
         if let Some(correlation) = self.response_correlation.as_ref() {
             correlation.cancel_all();
         }
+    }
+}
+
+/// RAII slot guarding one detached streaming-reply task dispatched off
+/// `io_task`. Decrements `LockFreeStreamHandle::inflight_streaming_replies` on
+/// drop (including panics/cancellations).
+pub(crate) struct InflightStreamingReplyGuard(Arc<AtomicUsize>);
+
+impl Drop for InflightStreamingReplyGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -2642,6 +2659,10 @@ pub struct LockFreeStreamHandle {
     streaming_queue: Arc<StreamingQueue>,
     /// Bounded out-of-band stream-abort table drained by the IO writer task.
     aborted_streams: Arc<AbortedStreams>,
+    /// Bounded counter of detached streaming-reply tasks currently in flight on
+    /// this connection so `io_task` never blocks on `stream_gate` /
+    /// `streaming_queue` and reply floods immediately NACK with backpressure.
+    inflight_streaming_replies: Arc<AtomicUsize>,
     /// Bounded lease records whose delivery is owned by this IO task.
     reply_slots: Arc<crate::connection_pool::reply_slots::ReplySlots>,
     /// Buffer configuration that determines sizes and thresholds
@@ -2935,6 +2956,7 @@ impl LockFreeStreamHandle {
         let shutdown_signal = Arc::new(AtomicBool::new(false));
         let streaming_active = Arc::new(AtomicBool::new(false));
         let stream_gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let inflight_streaming_replies = Arc::new(AtomicUsize::new(0));
         let outbound_routes = Arc::new(crate::route_interning::RouteTable::new());
         let committed_outbound_routes = Arc::new(SccHashMap::default());
         let route_bind_gate = Arc::new(tokio::sync::Mutex::new(()));
@@ -3105,6 +3127,7 @@ impl LockFreeStreamHandle {
                 immediate_write_queue,
                 streaming_queue,
                 aborted_streams,
+                inflight_streaming_replies,
                 reply_slots,
                 buffer_config,
                 max_message_size,
@@ -7650,11 +7673,57 @@ impl LockFreeStreamHandle {
             .await
     }
 
+    /// Maximum detached streaming-reply tasks concurrently in flight per
+    /// connection when `io_task` dispatches streaming responses without
+    /// self-deadlocking on `stream_gate` / `streaming_queue`.
+    pub(crate) const MAX_INFLIGHT_STREAMING_REPLIES_PER_CONN: usize = 64;
+
+    /// Acquire a bounded RAII slot for an off-`io_task` streaming reply.
+    /// Returns `None` when the per-connection cap is full so callers can NACK
+    /// immediately with `AskNackReason::Backpressure`.
+    pub(crate) fn try_acquire_streaming_reply_guard(
+        self: &Arc<Self>,
+    ) -> Option<InflightStreamingReplyGuard> {
+        let mut current = self.inflight_streaming_replies.load(Ordering::Acquire);
+        loop {
+            if current >= Self::MAX_INFLIGHT_STREAMING_REPLIES_PER_CONN {
+                return None;
+            }
+            match self.inflight_streaming_replies.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(InflightStreamingReplyGuard(Arc::clone(
+                        &self.inflight_streaming_replies,
+                    )));
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     /// Stream an owned response using V5 StartData plus zero-copy data chunks.
     pub async fn stream_response_bytes(
         &self,
         payload: bytes::Bytes,
         correlation_id: u32,
+    ) -> Result<()> {
+        self.stream_response_bytes_tracked(payload, correlation_id, None)
+            .await
+    }
+
+    /// Variant of [`Self::stream_response_bytes`] that sets `*stream_started = true`
+    /// the instant `StreamResponseStart` enters `streaming_queue` (where
+    /// `StreamAbortGuard` assumes ownership of ordered `StreamAbort` cleanup),
+    /// so outer responder guards never emit a racing out-of-order `AskNack`.
+    pub(crate) async fn stream_response_bytes_tracked(
+        &self,
+        payload: bytes::Bytes,
+        correlation_id: u32,
+        stream_started: Option<&mut bool>,
     ) -> Result<()> {
         if payload.is_empty() {
             return self.write_response_inline(payload, correlation_id).await;
@@ -7688,6 +7757,9 @@ impl LockFreeStreamHandle {
                 payload: payload.slice(..first_len),
             }))
             .await?;
+        if let Some(started) = stream_started {
+            *started = true;
+        }
         let mut abort_guard = StreamAbortGuard::new(self, stream_id);
         let mut offset = first_len;
         let mut index = 1u32;
@@ -7780,8 +7852,20 @@ impl LockFreeStreamHandle {
         correlation_id: u32,
         payload: bytes::Bytes,
     ) -> Result<()> {
+        self.send_response_auto_bytes_tracked(correlation_id, payload, None)
+            .await
+    }
+
+    pub(crate) async fn send_response_auto_bytes_tracked(
+        &self,
+        correlation_id: u32,
+        payload: bytes::Bytes,
+        stream_started: Option<&mut bool>,
+    ) -> Result<()> {
         if self.should_stream_response(payload.len()) {
-            return self.stream_response_bytes(payload, correlation_id).await;
+            return self
+                .stream_response_bytes_tracked(payload, correlation_id, stream_started)
+                .await;
         }
         self.write_response_inline(payload, correlation_id).await
     }
