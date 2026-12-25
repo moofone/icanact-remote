@@ -4240,13 +4240,36 @@ impl<T> ConnectionPool<T> {
     }
 
     pub(crate) async fn get_connection(&self, addr: SocketAddr) -> Result<ConnectionHandle<T>> {
-        self.get_connection_with_node_id(addr, None).await
+        self.get_connection_with_node_id_inner(addr, None, false)
+            .await
+    }
+
+    /// Dial or reuse a connection to `addr` without re-pinning TLS SNI to a
+    /// stale cached peer identity (`lookup_node_id` /
+    /// `peer_capability_addr_to_node`) when no operator
+    /// [`Self::configured_peer_id_for_addr`] pin exists.
+    pub(crate) async fn get_connection_unpinned_address(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<ConnectionHandle<T>> {
+        self.get_connection_with_node_id_inner(addr, None, true)
+            .await
     }
 
     pub(crate) async fn get_connection_with_node_id(
         &self,
         addr: SocketAddr,
         node_id: Option<crate::GossipNodeId>,
+    ) -> Result<ConnectionHandle<T>> {
+        self.get_connection_with_node_id_inner(addr, node_id, false)
+            .await
+    }
+
+    async fn get_connection_with_node_id_inner(
+        &self,
+        addr: SocketAddr,
+        node_id: Option<crate::GossipNodeId>,
+        skip_stale_addr_pin: bool,
     ) -> Result<ConnectionHandle<T>> {
         let _current_time = current_timestamp();
         // Debug logging removed for performance - these logs were too verbose
@@ -4323,7 +4346,10 @@ impl<T> ConnectionPool<T> {
             }
 
             if resolved_node_id.is_none() {
-                resolved_node_id = if let Some(registry_arc) = registry_weak.upgrade() {
+                resolved_node_id = if skip_stale_addr_pin {
+                    self.configured_peer_id_for_addr(&addr)
+                        .map(|peer_id| peer_id.to_node_id())
+                } else if let Some(registry_arc) = registry_weak.upgrade() {
                     registry_arc.lookup_node_id(&addr).await.or_else(|| {
                         registry_arc
                             .peer_capability_addr_to_node
@@ -4380,12 +4406,13 @@ impl<T> ConnectionPool<T> {
                                 OutboundDialRetryGuard::new(Arc::clone(session), attempt)
                             });
                     let result = self
-                        .connect_via_stream(
+                        .connect_via_stream_with_options(
                             addr,
                             resolved_node_id,
                             max_connections,
                             connection_timeout,
                             registry_weak.clone(),
+                            skip_stale_addr_pin,
                         )
                         .await;
                     if let (Some(session), Some(attempt)) = (retry_session, claimed_attempt) {

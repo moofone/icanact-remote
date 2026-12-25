@@ -48,7 +48,8 @@ impl TlsConfig {
     }
 
     /// Like [`Self::with_peer_discovery`], additionally enforcing an optional
-    /// inbound [`allowlist::PeerAllowlist`] during client-certificate
+    /// [`allowlist::PeerAllowlist`] symmetrically during both inbound
+    /// client-certificate verification and outbound server-certificate
     /// verification.
     pub fn with_options(
         secret_key: SecretKey,
@@ -57,7 +58,11 @@ impl TlsConfig {
     ) -> Result<Self> {
         ensure_crypto_provider();
         let node_id = secret_key.public();
-        let client_config = make_client_config(&secret_key, enable_peer_discovery)?;
+        let client_config = make_client_config(
+            &secret_key,
+            enable_peer_discovery,
+            inbound_allowlist.clone(),
+        )?;
         let server_config =
             make_server_config(&secret_key, enable_peer_discovery, inbound_allowlist)?;
         Ok(Self {
@@ -80,12 +85,13 @@ impl TlsConfig {
 fn make_client_config(
     secret_key: &SecretKey,
     _enable_peer_discovery: bool,
+    inbound_allowlist: Option<allowlist::PeerAllowlist>,
 ) -> Result<ClientConfig> {
     let mut config = ClientConfig::builder_with_provider(ring_provider())
         .with_protocol_versions(&[&TLS13])
         .map_err(|e| crate::GossipError::TlsConfigError(format!("TLS client config error: {e}")))?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NodeIdServerVerifier::new()))
+        .with_custom_certificate_verifier(Arc::new(NodeIdServerVerifier::new(inbound_allowlist)))
         .with_client_cert_resolver(Arc::new(resolver::AlwaysResolvesCert::new(secret_key)?));
     config.alpn_protocols = vec![ALPN_ICANACT_V6.to_vec()];
     config.resumption = Resumption::disabled();
@@ -120,11 +126,17 @@ fn make_server_config(
 }
 
 #[derive(Debug)]
-struct NodeIdServerVerifier;
+struct NodeIdServerVerifier {
+    allowlist: Option<allowlist::PeerAllowlist>,
+    reject_log: RejectLogLimiterCell,
+}
 
 impl NodeIdServerVerifier {
-    fn new() -> Self {
-        Self
+    fn new(allowlist: Option<allowlist::PeerAllowlist>) -> Self {
+        Self {
+            allowlist,
+            reject_log: RejectLogLimiterCell::default(),
+        }
     }
 }
 
@@ -147,6 +159,25 @@ impl ServerCertVerifier for NodeIdServerVerifier {
                         actual_node_id.fmt_short()
                     )));
                 }
+            }
+        }
+        if let Some(allowlist) = &self.allowlist {
+            // REMOTE-3: enforce PeerAllowlist symmetrically on outbound dials
+            // because established connections install full bidirectional
+            // inbound dispatch. Decided on the certificate's Ed25519 identity
+            // only; the TLS signature check proves key possession afterwards.
+            let peer_id = crate::PeerId::from_public_key(&actual_node_id);
+            if !allowlist.contains(&peer_id) {
+                if self.reject_log.0.should_log(&peer_id) {
+                    tracing::warn!(
+                        target: "icanact_remote_lifecycle",
+                        peer_id = %peer_id,
+                        "outbound_peer_not_allowlisted (handshake rejected; further attempts by this identity are not logged for 60s)"
+                    );
+                }
+                return Err(Error::InvalidCertificate(CertificateError::Other(
+                    OtherError(Arc::new(allowlist::PeerNotAllowed { peer_id })),
+                )));
             }
         }
         Ok(ServerCertVerified::assertion())
@@ -319,7 +350,7 @@ mod tests {
         let node_id = key.public();
         let cert = resolver::test_self_signed_cert(&key).expect("cert");
 
-        let verifier = NodeIdServerVerifier::new();
+        let verifier = NodeIdServerVerifier::new(None);
         let pinned = ServerName::try_from(name::encode(&node_id)).unwrap();
         let res = verifier.verify_server_cert(&cert, &[], &pinned, &[], now());
         assert!(
@@ -335,7 +366,7 @@ mod tests {
 
         // Pin a DIFFERENT node id than the cert actually carries.
         let other_node_id = SecretKey::generate().public();
-        let verifier = NodeIdServerVerifier::new();
+        let verifier = NodeIdServerVerifier::new(None);
         let pinned = ServerName::try_from(name::encode(&other_node_id)).unwrap();
         let res = verifier.verify_server_cert(&cert, &[], &pinned, &[], now());
         assert!(
@@ -362,7 +393,7 @@ mod tests {
         );
         let sni = ServerName::try_from(placeholder).unwrap();
 
-        let verifier = NodeIdServerVerifier::new();
+        let verifier = NodeIdServerVerifier::new(None);
         assert!(
             verifier
                 .verify_server_cert(&cert, &[], &sni, &[], now())
@@ -375,6 +406,62 @@ mod tests {
         assert_eq!(
             learned, node_id,
             "TOFU-learned identity must equal the cert's true GossipNodeId"
+        );
+    }
+
+    #[test]
+    fn server_verifier_enforces_allowlist_and_runtime_revocation() {
+        let allowed_key = SecretKey::generate();
+        let allowed_node = allowed_key.public();
+        let allowed_peer = crate::PeerId::from_public_key(&allowed_node);
+        let allowed_cert = resolver::test_self_signed_cert(&allowed_key).expect("cert");
+
+        let denied_key = SecretKey::generate();
+        let denied_node = denied_key.public();
+        let denied_peer = crate::PeerId::from_public_key(&denied_node);
+        let denied_cert = resolver::test_self_signed_cert(&denied_key).expect("cert");
+
+        let allowlist = allowlist::PeerAllowlist::new([allowed_peer.clone()]);
+        let verifier = NodeIdServerVerifier::new(Some(allowlist.clone()));
+        let placeholder = ServerName::try_from("peer-7000.icanact.invalid").unwrap();
+        let pinned_allowed = ServerName::try_from(name::encode(&allowed_node)).unwrap();
+        let pinned_denied = ServerName::try_from(name::encode(&denied_node)).unwrap();
+
+        assert!(
+            verifier
+                .verify_server_cert(&allowed_cert, &[], &pinned_allowed, &[], now())
+                .is_ok()
+        );
+        assert!(
+            verifier
+                .verify_server_cert(&allowed_cert, &[], &placeholder, &[], now())
+                .is_ok()
+        );
+
+        // Non-allowlisted peer is rejected on both pinned and placeholder SNI.
+        for sni in [&pinned_denied, &placeholder] {
+            let err = verifier
+                .verify_server_cert(&denied_cert, &[], sni, &[], now())
+                .expect_err("non-allowlisted server cert must be rejected");
+            match err {
+                Error::InvalidCertificate(CertificateError::Other(other)) => {
+                    let typed = other
+                        .0
+                        .downcast_ref::<allowlist::PeerNotAllowed>()
+                        .expect("typed PeerNotAllowed error");
+                    assert_eq!(typed.peer_id, denied_peer);
+                }
+                other => panic!("expected PeerNotAllowed, got {other:?}"),
+            }
+        }
+
+        // Runtime revocation immediately blocks previously allowed peer.
+        allowlist.replace([]);
+        assert!(
+            verifier
+                .verify_server_cert(&allowed_cert, &[], &pinned_allowed, &[], now())
+                .is_err(),
+            "revoked peer must be rejected on subsequent outbound verifications"
         );
     }
 
@@ -396,7 +483,7 @@ mod tests {
     #[test]
     fn explicit_ring_provider_builds_client_and_server_configs() {
         let key = SecretKey::generate();
-        let client = make_client_config(&key, false).expect("ring client config must build");
+        let client = make_client_config(&key, false, None).expect("ring client config must build");
         let server = make_server_config(&key, false, None).expect("ring server config must build");
         assert_eq!(client.alpn_protocols, vec![ALPN_ICANACT_V6.to_vec()]);
         assert_eq!(server.alpn_protocols, vec![ALPN_ICANACT_V6.to_vec()]);

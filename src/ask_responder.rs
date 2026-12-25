@@ -101,11 +101,11 @@ fn pooled_payload_into_bytes(
     buf.freeze()
 }
 
-/// ACTOR_REM_2 R15: reject a second reply for one ask. Returns `true` if this
+/// ACTOR_REM_2 R15: reject a second reply for one ask. Returns `Ok(())` if this
 /// call is the first to claim the shared single-use guard (i.e. it may send).
 #[inline]
-fn claim_reply(used: &AtomicBool) -> Result<()> {
-    if used.swap(true, Ordering::AcqRel) {
+fn claim_reply(guard: &AskReplyGuard) -> Result<()> {
+    if !guard.try_claim() {
         return Err(GossipError::Network(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "duplicate reply for a single ask correlation was suppressed",
@@ -375,6 +375,26 @@ impl AskResponseSink {
     }
 }
 
+/// Single-use claim state stored inline inside `AskReplyGuard` on production
+/// paths (one allocation total for deferred asks, zero for immediate asks),
+/// while still supporting externally shared `Arc<AtomicBool>` in test helpers.
+enum ReplyClaimFlag {
+    Inline(AtomicBool),
+    #[cfg(any(test, feature = "test-helpers"))]
+    Shared(Arc<AtomicBool>),
+}
+
+impl ReplyClaimFlag {
+    #[inline]
+    fn try_claim(&self) -> bool {
+        match self {
+            Self::Inline(flag) => !flag.swap(true, Ordering::AcqRel),
+            #[cfg(any(test, feature = "test-helpers"))]
+            Self::Shared(flag) => !flag.swap(true, Ordering::AcqRel),
+        }
+    }
+}
+
 /// Shared terminal drop guard held by every clone/sibling `AskResponder` for an
 /// inbound ask. When the LAST responder drops without any reply or NACK having
 /// claimed `used`, emits a best-effort nonblocking `AskNack(HandlerError)` so a
@@ -382,15 +402,123 @@ impl AskResponseSink {
 struct AskReplyGuard {
     correlation_id: u32,
     sink: AskResponseSink,
-    used: Arc<AtomicBool>,
+    used: ReplyClaimFlag,
+}
+
+impl AskReplyGuard {
+    #[inline]
+    fn try_claim(&self) -> bool {
+        self.used.try_claim()
+    }
 }
 
 impl Drop for AskReplyGuard {
     fn drop(&mut self) {
-        if self.correlation_id != 0 && !self.used.swap(true, Ordering::AcqRel) {
+        if self.correlation_id != 0 && self.try_claim() {
             let _ = self
                 .sink
                 .try_send_ask_nack(self.correlation_id, framing::AskNackReason::HandlerError);
+        }
+    }
+}
+
+/// Stack-resident reply-guard slot shared by reference with an [`AskContext`].
+///
+/// Immediate sync handlers that never call [`AskContext::responder`] leave this
+/// slot empty (**0 heap allocations**, **0 atomic RMWs**). If the handler mints
+/// a responder and also returns a synchronous disposition (`Immediate*`, `Nack`,
+/// or `Err`), keeping this slot on the caller's stack keeps `Arc<AskReplyGuard>`
+/// alive across `cell.handle(..., context)` so
+/// [`Self::claim_for_sync_disposition`] atomically arbitrates the single wire
+/// reply (`UP-1`) before `AskReplyGuard::drop` can emit a duplicate `AskNack`.
+pub(crate) struct AskContextGuardSlot {
+    guard: OnceLock<Arc<AskReplyGuard>>,
+}
+
+impl AskContextGuardSlot {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            guard: OnceLock::new(),
+        }
+    }
+
+    /// Claim the single wire-reply token for a synchronous disposition
+    /// (`Immediate*`, `Nack`, or handler `Err`).
+    ///
+    /// Returns `true` when the caller owns the reply token and should emit its
+    /// disposition frame (disarming any minted `AskReplyGuard` so `Drop` cannot
+    /// emit a second `AskNack` and blocking any escaped responder). Returns
+    /// `false` if a minted responder already claimed the token, meaning the
+    /// caller must suppress its duplicate wire frame.
+    #[inline]
+    pub(crate) fn claim_for_sync_disposition(&self) -> bool {
+        match self.guard.get() {
+            None => true,
+            Some(guard) => guard.try_claim(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_initialized(&self) -> bool {
+        self.guard.get().is_some()
+    }
+}
+
+enum ReplyGuardStorage<'a> {
+    External(&'a OnceLock<Arc<AskReplyGuard>>),
+    Inline(OnceLock<Arc<AskReplyGuard>>),
+}
+
+impl ReplyGuardStorage<'_> {
+    #[inline]
+    fn slot(&self) -> &OnceLock<Arc<AskReplyGuard>> {
+        match self {
+            Self::External(slot) => slot,
+            Self::Inline(slot) => slot,
+        }
+    }
+}
+
+/// On-stack guard armed after claiming the single-use reply token in an async
+/// `AskResponder::reply` / `reply_typed` call. If the future is cancelled
+/// mid-await or the send returns a non-disconnect error, `Drop` emits a
+/// best-effort nonblocking `AskNack` so `no_timeout` callers never hang forever.
+struct AsyncReplyNackGuard<'a> {
+    correlation_id: u32,
+    sink: &'a AskResponseSink,
+    disarmed: bool,
+    nack_reason: framing::AskNackReason,
+}
+
+impl<'a> AsyncReplyNackGuard<'a> {
+    #[inline]
+    fn new(correlation_id: u32, sink: &'a AskResponseSink) -> Self {
+        Self {
+            correlation_id,
+            sink,
+            disarmed: false,
+            nack_reason: framing::AskNackReason::HandlerError,
+        }
+    }
+
+    #[inline]
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+
+    #[inline]
+    fn set_reason(&mut self, reason: framing::AskNackReason) {
+        self.nack_reason = reason;
+    }
+}
+
+impl Drop for AsyncReplyNackGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed && self.correlation_id != 0 {
+            let _ = self
+                .sink
+                .try_send_ask_nack(self.correlation_id, self.nack_reason);
         }
     }
 }
@@ -405,22 +533,17 @@ pub struct AskContext<'a> {
     request_id: Option<u64>,
     authenticated_peer_id: Option<&'a crate::PeerId>,
     sink: AskContextSink<'a>,
-    /// ACTOR_REM_2 R15: shared single-use guard for this inbound ask. Every
-    /// responder minted from this context (and their clones) share it, so at
-    /// most one reply for the correlation ever reaches the wire — a second
-    /// would otherwise complete an unrelated ask after correlation-id reuse
-    /// wraps.
-    used: Arc<AtomicBool>,
     /// Lazily initialized on first `responder()` call so sibling responders
-    /// minted from this context share a single `AskReplyGuard`, and a pre-claim
-    /// validation failure on one responder does not emit an early NACK while
-    /// this context is still alive. Immediate sync paths never call
-    /// `responder()`, leaving this empty with zero allocation and zero NACK.
-    reply_guard: OnceLock<Arc<AskReplyGuard>>,
+    /// minted from this context share a single `Arc<AskReplyGuard>` (with the
+    /// single-use `AtomicBool` stored inline inside the guard). Immediate sync
+    /// paths never call `responder()`, leaving this empty with zero heap
+    /// allocation and zero NACK.
+    reply_guard: ReplyGuardStorage<'a>,
     reply_observer: Option<Arc<dyn AskReplyObserver>>,
 }
 
 impl<'a> AskContext<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_stream_handle_with_request_id(
         correlation_id: u32,
         stream_handle: &'a Arc<LockFreeStreamHandle>,
@@ -432,8 +555,24 @@ impl<'a> AskContext<'a> {
             request_id,
             authenticated_peer_id,
             sink: AskContextSink::StreamHandle(stream_handle),
-            used: Arc::new(AtomicBool::new(false)),
-            reply_guard: OnceLock::new(),
+            reply_guard: ReplyGuardStorage::Inline(OnceLock::new()),
+            reply_observer: None,
+        }
+    }
+
+    pub(crate) fn from_stream_handle_with_guard_slot(
+        correlation_id: u32,
+        stream_handle: &'a Arc<LockFreeStreamHandle>,
+        authenticated_peer_id: Option<&'a crate::PeerId>,
+        request_id: Option<u64>,
+        guard_slot: &'a AskContextGuardSlot,
+    ) -> Self {
+        Self {
+            correlation_id,
+            request_id,
+            authenticated_peer_id,
+            sink: AskContextSink::StreamHandle(stream_handle),
+            reply_guard: ReplyGuardStorage::External(&guard_slot.guard),
             reply_observer: None,
         }
     }
@@ -447,6 +586,7 @@ impl<'a> AskContext<'a> {
         Self::from_writer_with_request_id(correlation_id, writer, authenticated_peer_id, None)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_writer_with_request_id(
         correlation_id: u32,
         writer: &'a Arc<ResponseWriter>,
@@ -458,8 +598,24 @@ impl<'a> AskContext<'a> {
             request_id,
             authenticated_peer_id,
             sink: AskContextSink::DeferredWriter(writer),
-            used: Arc::new(AtomicBool::new(false)),
-            reply_guard: OnceLock::new(),
+            reply_guard: ReplyGuardStorage::Inline(OnceLock::new()),
+            reply_observer: None,
+        }
+    }
+
+    pub(crate) fn from_writer_with_guard_slot(
+        correlation_id: u32,
+        writer: &'a Arc<ResponseWriter>,
+        authenticated_peer_id: Option<&'a crate::PeerId>,
+        request_id: Option<u64>,
+        guard_slot: &'a AskContextGuardSlot,
+    ) -> Self {
+        Self {
+            correlation_id,
+            request_id,
+            authenticated_peer_id,
+            sink: AskContextSink::DeferredWriter(writer),
+            reply_guard: ReplyGuardStorage::External(&guard_slot.guard),
             reply_observer: None,
         }
     }
@@ -495,18 +651,17 @@ impl<'a> AskContext<'a> {
                 AskResponseSink::DeferredWriter((*writer).clone())
             }
         };
-        let reply_guard = Arc::clone(self.reply_guard.get_or_init(|| {
+        let reply_guard = Arc::clone(self.reply_guard.slot().get_or_init(|| {
             Arc::new(AskReplyGuard {
                 correlation_id: self.correlation_id,
                 sink: sink.clone(),
-                used: Arc::clone(&self.used),
+                used: ReplyClaimFlag::Inline(AtomicBool::new(false)),
             })
         }));
         AskResponder {
             correlation_id: self.correlation_id,
             sink,
-            used: Arc::clone(&self.used),
-            _reply_guard: reply_guard,
+            reply_guard,
             reply_observer: self.reply_observer.clone(),
             observer_notified: false,
         }
@@ -517,11 +672,11 @@ impl<'a> AskContext<'a> {
 pub struct AskResponder {
     correlation_id: u32,
     sink: AskResponseSink,
-    /// ACTOR_REM_2 R15: shared single-use guard (see [`AskContext::used`]).
-    /// Clones share the same `Arc`, so only the first reply across all clones
-    /// and sibling responders for this correlation reaches the wire.
-    used: Arc<AtomicBool>,
-    _reply_guard: Arc<AskReplyGuard>,
+    /// ACTOR_REM_2 R15: shared single-use guard & drop NACK token.
+    /// Clones and sibling responders share the same `Arc<AskReplyGuard>`, so
+    /// only the first reply across all clones/siblings/sync dispositions for
+    /// this correlation reaches the wire.
+    reply_guard: Arc<AskReplyGuard>,
     reply_observer: Option<Arc<dyn AskReplyObserver>>,
     /// Kept with the claimed responder when an immediate enqueue is transferred
     /// into a lease, preventing fallback retry from notifying twice.
@@ -732,7 +887,7 @@ impl AskResponder {
     }
 
     pub(crate) fn claim_for_lease(&self) -> Result<()> {
-        claim_reply(&self.used)
+        claim_reply(&self.reply_guard)
     }
 
     pub(crate) fn reply_observer_for_lease(&self) -> (Option<Arc<dyn AskReplyObserver>>, bool) {
@@ -775,13 +930,12 @@ impl AskResponder {
         let reply_guard = Arc::new(AskReplyGuard {
             correlation_id,
             sink: sink.clone(),
-            used: Arc::clone(&used),
+            used: ReplyClaimFlag::Shared(used),
         });
         Self {
             correlation_id,
             sink,
-            used,
-            _reply_guard: reply_guard,
+            reply_guard,
             reply_observer,
             observer_notified: false,
         }
@@ -808,13 +962,12 @@ impl AskResponder {
         let reply_guard = Arc::new(AskReplyGuard {
             correlation_id,
             sink: sink.clone(),
-            used: Arc::clone(&used),
+            used: ReplyClaimFlag::Shared(used),
         });
         Self {
             correlation_id,
             sink,
-            used,
-            _reply_guard: reply_guard,
+            reply_guard,
             reply_observer,
             observer_notified: false,
         }
@@ -826,7 +979,7 @@ impl AskResponder {
 
     /// Emit a best-effort nonblocking `AskNack` if no reply has claimed this ask.
     pub(crate) fn try_nack(self, reason: framing::AskNackReason) -> Result<()> {
-        claim_reply(&self.used)?;
+        claim_reply(&self.reply_guard)?;
         self.sink.try_send_ask_nack(self.correlation_id, reason)
     }
 
@@ -837,11 +990,39 @@ impl AskResponder {
                 max: crate::MAX_STREAM_SIZE,
             });
         }
-        claim_reply(&self.used)?;
-        self.notify_observer(&response);
-        self.sink
+        claim_reply(&self.reply_guard)?;
+        let observed = if self.reply_observer.is_some() && !self.observer_notified {
+            Some(response.clone())
+        } else {
+            None
+        };
+        let mut nack_guard = AsyncReplyNackGuard::new(self.correlation_id, &self.sink);
+        let result = self
+            .sink
             .send_response_bytes(self.correlation_id, response)
-            .await
+            .await;
+        match result {
+            Ok(()) => {
+                nack_guard.disarm();
+                drop(nack_guard);
+                if let Some(observed) = observed {
+                    self.notify_observer(&observed);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if matches!(error, GossipError::ConnectionClosed(_)) {
+                    nack_guard.disarm();
+                } else {
+                    let reason = match &error {
+                        GossipError::WriteQueueFull => framing::AskNackReason::Backpressure,
+                        _ => error.ask_nack_reason(),
+                    };
+                    nack_guard.set_reason(reason);
+                }
+                Err(error)
+            }
+        }
     }
 
     pub async fn reply_bytes(self, response: Bytes) -> Result<()> {
@@ -858,7 +1039,7 @@ impl AskResponder {
         let prevalidated_header = self
             .sink
             .validate_nonblocking_payload(self.correlation_id, response.len())?;
-        claim_reply(&self.used)?;
+        claim_reply(&self.reply_guard)?;
         let observed = if self.reply_observer.is_some() && !self.observer_notified {
             Some(response.clone())
         } else {
@@ -890,7 +1071,7 @@ impl AskResponder {
         mut self,
         response: Bytes,
     ) -> std::result::Result<(), TryReplyError> {
-        if let Err(error) = claim_reply(&self.used) {
+        if let Err(error) = claim_reply(&self.reply_guard) {
             return Err(TryReplyError::ClaimUnavailable(error));
         }
         let observed = if self.reply_observer.is_some() && !self.observer_notified {
@@ -945,7 +1126,7 @@ impl AskResponder {
         let prevalidated_header = self
             .sink
             .validate_nonblocking_payload(self.correlation_id, response.len())?;
-        claim_reply(&self.used)?;
+        claim_reply(&self.reply_guard)?;
         let observed = if self.reply_observer.is_some() && !self.observer_notified {
             Some(response.clone())
         } else {
@@ -977,7 +1158,7 @@ impl AskResponder {
         mut self,
         response: Bytes,
     ) -> std::result::Result<(), TryReplyError> {
-        if let Err(error) = claim_reply(&self.used) {
+        if let Err(error) = claim_reply(&self.reply_guard) {
             return Err(TryReplyError::ClaimUnavailable(error));
         }
         let observed = if self.reply_observer.is_some() && !self.observer_notified {
@@ -1013,17 +1194,46 @@ impl AskResponder {
                 max: crate::MAX_STREAM_SIZE,
             });
         }
-        claim_reply(&self.used)?;
-        if self.reply_observer.is_some() {
-            self.notify_observer_parts(
-                prefix.as_ref().map(|prefix| prefix.as_slice()),
-                payload.chunk(),
-                payload_len,
-            );
-        }
-        self.sink
+        claim_reply(&self.reply_guard)?;
+        let observed = if self.reply_observer.is_some() && !self.observer_notified {
+            Some((
+                prefix,
+                ReplyPayloadRef::new(None, payload.chunk(), payload.chunk().len()).to_bytes(),
+            ))
+        } else {
+            None
+        };
+        let mut nack_guard = AsyncReplyNackGuard::new(self.correlation_id, &self.sink);
+        let result = self
+            .sink
             .send_response_pooled(self.correlation_id, payload, prefix, payload_len)
-            .await
+            .await;
+        match result {
+            Ok(()) => {
+                nack_guard.disarm();
+                drop(nack_guard);
+                if let Some((observed_prefix, observed_body)) = observed {
+                    self.notify_observer_parts(
+                        observed_prefix.as_ref().map(|p| p.as_slice()),
+                        observed_body.as_ref(),
+                        payload_len,
+                    );
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if matches!(error, GossipError::ConnectionClosed(_)) {
+                    nack_guard.disarm();
+                } else {
+                    let reason = match &error {
+                        GossipError::WriteQueueFull => framing::AskNackReason::Backpressure,
+                        _ => error.ask_nack_reason(),
+                    };
+                    nack_guard.set_reason(reason);
+                }
+                Err(error)
+            }
+        }
     }
 
     #[inline]
@@ -1150,6 +1360,7 @@ mod tests {
     use super::*;
     use crate::connection_pool::{BufferConfig, ChannelId};
     use std::sync::Mutex;
+    use tokio::io::AsyncReadExt;
 
     #[derive(Default)]
     pub(super) struct RecordingReplyObserver {
@@ -1234,24 +1445,217 @@ mod tests {
     #[tokio::test]
     async fn reply_observer_copies_pooled_typed_wire_payload() {
         let writer = Arc::new(ResponseWriter::new("127.0.0.1:12350".parse().unwrap()));
+        let unbound_observer = Arc::new(RecordingReplyObserver::default());
+        let unbound_ctx = AskContext::from_writer(15, &writer, None)
+            .with_reply_observer(Arc::clone(&unbound_observer) as Arc<dyn AskReplyObserver>);
+        let reply = ObservedTypedReply { value: 7 };
+
+        // REM-ASK-P1-02: when send fails (unbound writer), the observer must
+        // NOT be notified with an uncommitted payload.
+        let result = unbound_ctx.responder().reply_typed(&reply).await;
+        assert!(result.is_err());
+        assert!(
+            unbound_observer
+                .payloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "failed reply_typed must not notify observer"
+        );
+
+        // Once bound to a live stream, reply_typed succeeds and delivers the
+        // complete type-prefixed wire payload to the observer.
+        let (io, _peer) = tokio::io::duplex(4096);
+        let (handle, writer_task, _reader_task) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:12350".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+        let handle = Arc::new(handle);
+        writer.bind_stream_handle(Arc::clone(&handle));
+
         let observer = Arc::new(RecordingReplyObserver::default());
         let context = AskContext::from_writer(15, &writer, None)
             .with_reply_observer(Arc::clone(&observer) as Arc<dyn AskReplyObserver>);
-        let reply = ObservedTypedReply { value: 7 };
+        context
+            .responder()
+            .reply_typed(&reply)
+            .await
+            .expect("bound reply_typed must succeed");
 
-        // The response writer is intentionally unbound; the observer still
-        // receives the complete type-prefixed wire payload before enqueue.
-        let result = context.responder().reply_typed(&reply).await;
-        assert!(result.is_err());
+        {
+            let payloads = observer
+                .payloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let encoded = crate::typed::encode_typed_pooled(&reply).unwrap();
+            let (payload, prefix, _) =
+                crate::typed::typed_payload_parts::<ObservedTypedReply>(encoded);
+            let expected = pooled_payload_into_bytes(prefix, payload);
+            assert_eq!(payloads.as_slice(), [expected]);
+        }
 
-        let payloads = observer
-            .payloads
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let encoded = crate::typed::encode_typed_pooled(&reply).unwrap();
-        let (payload, prefix, _) = crate::typed::typed_payload_parts::<ObservedTypedReply>(encoded);
-        let expected = pooled_payload_into_bytes(prefix, payload);
-        assert_eq!(payloads.as_slice(), [expected]);
+        handle.shutdown();
+        let _ = writer_task.await;
+    }
+
+    #[test]
+    fn ask_context_immediate_path_does_not_initialize_reply_guard() {
+        let writer = Arc::new(ResponseWriter::new("127.0.0.1:12370".parse().unwrap()));
+        let guard_slot = AskContextGuardSlot::new();
+        let context =
+            AskContext::from_writer_with_guard_slot(77, &writer, None, Some(123), &guard_slot);
+        assert_eq!(context.correlation_id(), 77);
+        assert_eq!(context.request_id(), Some(123));
+        assert!(
+            !guard_slot.is_initialized(),
+            "immediate path must not allocate AskReplyGuard"
+        );
+        drop(context);
+        assert!(
+            !guard_slot.is_initialized(),
+            "dropping unused AskContext must not allocate AskReplyGuard"
+        );
+        assert!(
+            guard_slot.claim_for_sync_disposition(),
+            "unused slot must allow sync disposition with zero allocations"
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_context_guard_slot_disarms_dropped_responder_for_immediate_return() {
+        let (io, mut peer) = tokio::io::duplex(4096);
+        let (handle, writer_task, _reader_task) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:12371".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+        let handle = Arc::new(handle);
+        let guard_slot = AskContextGuardSlot::new();
+        let context =
+            AskContext::from_stream_handle_with_guard_slot(78, &handle, None, None, &guard_slot);
+        let responder = context.responder();
+        assert!(guard_slot.is_initialized());
+        // Simulate handler minting & dropping a responder before returning an
+        // Immediate disposition (UP-1). Because `guard_slot` stays on the
+        // caller's stack, `AskReplyGuard::drop` does NOT fire before
+        // `claim_for_sync_disposition`.
+        drop(responder);
+        drop(context);
+        assert!(
+            guard_slot.claim_for_sync_disposition(),
+            "immediate return must win the single reply token and disarm AskReplyGuard"
+        );
+        drop(guard_slot);
+
+        // No spurious AskNack should have been written to the peer.
+        let mut buf = [0u8; 64];
+        let read =
+            tokio::time::timeout(std::time::Duration::from_millis(50), peer.read(&mut buf)).await;
+        assert!(
+            read.is_err(),
+            "disarmed AskReplyGuard must not emit AskNack on the wire"
+        );
+
+        handle.shutdown();
+        let _ = writer_task.await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_async_reply_emits_nack_and_skips_observer() {
+        let (io, mut peer) = tokio::io::duplex(64 * 1024);
+        let buffer_config = BufferConfig::default().with_write_queue_capacity(128);
+        let (handle, writer_task, _reader_task) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:12372".parse().unwrap(),
+            ChannelId::TellAsk,
+            buffer_config,
+            None,
+            None,
+        );
+        let handle = Arc::new(handle);
+
+        // Saturate the ordinary write queue so `reply(...).await` parks on
+        // backpressure after claiming the single-use reply token.
+        let mut filled = 0u32;
+        loop {
+            let filler = AskResponder::from_stream_handle(
+                8_000 + filled,
+                Arc::clone(&handle),
+                Arc::new(AtomicBool::new(false)),
+            );
+            match filler.try_reply_bytes(Bytes::from_static(b"fill")) {
+                Ok(()) => filled += 1,
+                Err(_) => break,
+            }
+            assert!(filled < 4096);
+        }
+
+        let observer = Arc::new(RecordingReplyObserver::default());
+        let context = AskContext::from_stream_handle_with_request_id(88, &handle, None, None)
+            .with_reply_observer(Arc::clone(&observer) as Arc<dyn AskReplyObserver>);
+        {
+            let fut = context
+                .responder()
+                .reply(Bytes::from_static(b"cancelled-async-reply"));
+            tokio::pin!(fut);
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(
+                matches!(fut.as_mut().poll(&mut cx), std::task::Poll::Pending),
+                "reply on saturated queue must park on Pending"
+            );
+            // Dropping `fut` here simulates task cancellation mid-await.
+        }
+        drop(context);
+
+        assert!(
+            observer
+                .payloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "cancelled async reply must not notify AskReplyObserver"
+        );
+
+        let expected_nack =
+            crate::framing::write_ask_nack_header(88, crate::framing::AskNackReason::HandlerError);
+        let mut received = Vec::new();
+        let mut buf = [0u8; 4096];
+        let read_done = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    peer.read(&mut buf),
+                )
+                .await
+                {
+                    Ok(Ok(0)) | Ok(Err(_)) => break,
+                    Ok(Ok(n)) => received.extend_from_slice(&buf[..n]),
+                    Err(_) if !received.is_empty() => break,
+                    Err(_) => {}
+                }
+            }
+        })
+        .await;
+        assert!(read_done.is_ok(), "timed out draining peer frames");
+        let nack_count = received
+            .windows(expected_nack.len())
+            .filter(|w| *w == expected_nack)
+            .count();
+        assert_eq!(
+            nack_count, 1,
+            "cancelled async reply must emit exactly one AskNack(HandlerError)"
+        );
+
+        handle.shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), writer_task).await;
     }
 
     fn is_duplicate(result: &Result<()>) -> bool {
@@ -1432,6 +1836,96 @@ mod tests {
         assert!(
             record.is_cancelled(),
             "dropping a polled reply must cancel the lease"
+        );
+
+        handle.shutdown();
+        let _ = writer_task.await;
+    }
+
+    #[tokio::test]
+    async fn polled_reply_lease_drop_does_not_notify_observer() {
+        let (io, mut peer) = tokio::io::duplex(4096);
+        let (handle, writer_task, _reader_task) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:12354".parse().expect("test address"),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+        let handle = Arc::new(handle);
+        let budget =
+            crate::ReplyDeliveryBudget::new(1, 32, crate::ReplyPayload::from_static(b"cancelled"))
+                .expect("valid budget");
+
+        // Case 1: cancelling ReplyLease::reply_bytes mid-await must NOT fire
+        // AskReplyObserver (REM-ASK-P1-02).
+        let cancelled_observer = Arc::new(RecordingReplyObserver::default());
+        let cancelled_ctx = AskContext::from_stream_handle_with_request_id(18, &handle, None, None)
+            .with_reply_observer(Arc::clone(&cancelled_observer) as Arc<dyn AskReplyObserver>);
+        let lease = cancelled_ctx
+            .responder()
+            .try_reply_lease(&budget, 16)
+            .expect("lease admission");
+        let record = Arc::clone(&lease.record);
+        {
+            let future = lease.reply_bytes(crate::ReplyPayload::from_static(b"uncommitted"));
+            tokio::pin!(future);
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(matches!(
+                future.as_mut().poll(&mut cx),
+                std::task::Poll::Pending
+            ));
+            assert!(
+                cancelled_observer
+                    .payloads
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty(),
+                "observer must not be notified before wait_complete succeeds"
+            );
+        }
+        assert!(record.is_cancelled());
+        assert!(
+            cancelled_observer
+                .payloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "cancelled ReplyLease::reply_bytes must never notify AskReplyObserver"
+        );
+
+        // Drain the cancelled terminal frame from the duplex so the budget permit returns.
+        let mut drain_buf = [0u8; 256];
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), peer.read(&mut drain_buf))
+            .await;
+
+        // Case 2: a completed ReplyLease::reply_bytes DOES notify AskReplyObserver once.
+        let ok_observer = Arc::new(RecordingReplyObserver::default());
+        let ok_ctx = AskContext::from_stream_handle_with_request_id(19, &handle, None, None)
+            .with_reply_observer(Arc::clone(&ok_observer) as Arc<dyn AskReplyObserver>);
+        let ok_lease = ok_ctx
+            .responder()
+            .try_reply_lease(&budget, 16)
+            .expect("lease admission after drain");
+        let drain_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), peer.read(&mut buf)).await;
+        });
+        ok_lease
+            .reply_bytes(crate::ReplyPayload::from_static(b"committed"))
+            .await
+            .expect("completed reply_bytes must succeed");
+        let _ = drain_task.await;
+        assert_eq!(
+            ok_observer
+                .payloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            [Bytes::from_static(b"committed")]
         );
 
         handle.shutdown();

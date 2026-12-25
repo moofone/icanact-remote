@@ -13,8 +13,9 @@ use tracing::{info, warn};
 use crate::{
     GossipError, PeerId, Result,
     handle::{
-        MessageReadResult, handle_raw_ask_request, handle_response_message,
-        send_inline_response_aligned, send_pooled_response, send_streaming_response,
+        MessageReadResult, handle_raw_ask_request, handle_response_message_with_peer,
+        handle_response_nack_message_with_peer, send_inline_response_aligned, send_pooled_response,
+        send_streaming_response,
     },
     registry::{ActorResponse, GossipRegistry, RegistryMessage},
 };
@@ -1626,12 +1627,16 @@ pub(crate) async fn process_read_result_with_instance(
             correlation_id,
             payload,
         } => {
-            handle_response_message(
+            let verified_peer_id = authenticated_peer_id.or_else(|| {
+                response_connection.and_then(|conn| conn.authenticated_peer_id.as_ref())
+            });
+            handle_response_message_with_peer(
                 registry,
                 peer_addr,
                 correlation_id,
                 payload,
                 response_correlation,
+                verified_peer_id,
             )
             .await;
         }
@@ -1639,12 +1644,16 @@ pub(crate) async fn process_read_result_with_instance(
             correlation_id,
             reason,
         } => {
-            crate::handle::handle_response_nack_message(
+            let verified_peer_id = authenticated_peer_id.or_else(|| {
+                response_connection.and_then(|conn| conn.authenticated_peer_id.as_ref())
+            });
+            handle_response_nack_message_with_peer(
                 registry,
                 peer_addr,
                 correlation_id,
                 reason,
                 response_correlation,
+                verified_peer_id,
             )
             .await;
         }
@@ -1734,13 +1743,18 @@ pub(crate) async fn process_read_result_with_instance(
                             .map(|(_, _, _, response)| response)
                             .unwrap_or(is_response)
                         {
-                            handle_response_message(
+                            let verified_peer_id = authenticated_peer_id.or_else(|| {
+                                response_connection
+                                    .and_then(|conn| conn.authenticated_peer_id.as_ref())
+                            });
+                            handle_response_message_with_peer(
                                 registry,
                                 peer_addr,
                                 corr_id,
                                 crate::AlignedBytes::from_bytes(complete_data)
                                     .expect("stream buffer must be aligned"),
                                 response_correlation,
+                                verified_peer_id,
                             )
                             .await;
                         } else if let Some((actor_id, type_hash, _, _)) = metadata {
@@ -1782,13 +1796,18 @@ pub(crate) async fn process_read_result_with_instance(
                         .add_chunk_with_correlation(stream_header, chunk_data, schema_hash)
                     {
                         if is_response {
-                            handle_response_message(
+                            let verified_peer_id = authenticated_peer_id.or_else(|| {
+                                response_connection
+                                    .and_then(|conn| conn.authenticated_peer_id.as_ref())
+                            });
+                            handle_response_message_with_peer(
                                 registry,
                                 peer_addr,
                                 corr_id,
                                 crate::AlignedBytes::from_bytes(complete_data)
                                     .expect("stream buffer must be aligned"),
                                 response_correlation,
+                                verified_peer_id,
                             )
                             .await;
                         } else {
@@ -1843,13 +1862,18 @@ pub(crate) async fn process_read_result_with_instance(
                         .finalize_stream_with_correlation(stream_header.stream_id, schema_hash)
                     {
                         if corr_id != 0 {
-                            handle_response_message(
+                            let verified_peer_id = authenticated_peer_id.or_else(|| {
+                                response_connection
+                                    .and_then(|conn| conn.authenticated_peer_id.as_ref())
+                            });
+                            handle_response_message_with_peer(
                                 registry,
                                 peer_addr,
                                 corr_id,
                                 crate::AlignedBytes::from_bytes(complete_data)
                                     .expect("stream buffer must be aligned"),
                                 response_correlation,
+                                verified_peer_id,
                             )
                             .await;
                         } else {
@@ -1916,12 +1940,16 @@ pub(crate) async fn process_read_result_with_instance(
             // The payload is the raw response data (no length prefix)
             // The payload contains only the direct frame body.
             // Deliver to correlation tracker - zero-copy using the payload directly
-            handle_response_message(
+            let verified_peer_id = authenticated_peer_id.or_else(|| {
+                response_connection.and_then(|conn| conn.authenticated_peer_id.as_ref())
+            });
+            handle_response_message_with_peer(
                 registry,
                 peer_addr,
                 correlation_id,
                 payload,
                 response_correlation,
+                verified_peer_id,
             )
             .await;
         }
@@ -2110,6 +2138,48 @@ fn should_stream_response(
     }
 }
 
+fn resolve_sync_ask_result(
+    result: Result<crate::registry::AskDisposition>,
+    guard_slot: &crate::ask_responder::AskContextGuardSlot,
+) -> Result<Option<ActorResponse>> {
+    match result {
+        Ok(crate::registry::AskDisposition::Deferred) => Ok(None),
+        Ok(disposition) => {
+            if !guard_slot.claim_for_sync_disposition() {
+                return Ok(None);
+            }
+            match disposition {
+                crate::registry::AskDisposition::Immediate(response) => Ok(Some(response)),
+                crate::registry::AskDisposition::ImmediateBytes(response) => {
+                    Ok(Some(ActorResponse::Bytes(response)))
+                }
+                crate::registry::AskDisposition::ImmediateAligned(response) => {
+                    Ok(Some(ActorResponse::Aligned(response)))
+                }
+                crate::registry::AskDisposition::ImmediatePooled {
+                    payload,
+                    prefix,
+                    payload_len,
+                } => Ok(Some(ActorResponse::Pooled {
+                    payload,
+                    prefix,
+                    payload_len,
+                })),
+                crate::registry::AskDisposition::Deferred => Ok(None),
+                crate::registry::AskDisposition::Nack(reason) => {
+                    Err(GossipError::AskNacked(reason))
+                }
+            }
+        }
+        Err(err) => {
+            if !guard_slot.claim_for_sync_disposition() {
+                return Ok(None);
+            }
+            Err(err)
+        }
+    }
+}
+
 async fn handle_assembled_message(
     registry: &Arc<GossipRegistry>,
     peer_addr: SocketAddr,
@@ -2173,35 +2243,18 @@ async fn handle_assembled_message(
             if let Some(stream_handle) =
                 response_connection.and_then(|conn| conn.stream_handle.as_ref().cloned())
             {
-                let context = crate::AskContext::from_stream_handle_with_request_id(
+                let guard_slot = crate::ask_responder::AskContextGuardSlot::new();
+                let context = crate::AskContext::from_stream_handle_with_guard_slot(
                     corr_id,
                     &stream_handle,
                     authenticated_peer_id,
                     request_id,
+                    &guard_slot,
                 );
-                cell.handle(actor_id, type_hash, complete_data, context)
-                    .and_then(|disposition| match disposition {
-                        crate::registry::AskDisposition::Immediate(response) => Ok(Some(response)),
-                        crate::registry::AskDisposition::ImmediateBytes(response) => {
-                            Ok(Some(ActorResponse::Bytes(response)))
-                        }
-                        crate::registry::AskDisposition::ImmediateAligned(response) => {
-                            Ok(Some(ActorResponse::Aligned(response)))
-                        }
-                        crate::registry::AskDisposition::ImmediatePooled {
-                            payload,
-                            prefix,
-                            payload_len,
-                        } => Ok(Some(ActorResponse::Pooled {
-                            payload,
-                            prefix,
-                            payload_len,
-                        })),
-                        crate::registry::AskDisposition::Deferred => Ok(None),
-                        crate::registry::AskDisposition::Nack(reason) => {
-                            Err(GossipError::AskNacked(reason))
-                        }
-                    })
+                resolve_sync_ask_result(
+                    cell.handle(actor_id, type_hash, complete_data, context),
+                    &guard_slot,
+                )
             } else {
                 registry
                     .handle_actor_message(actor_id, type_hash, complete_data, correlation_opt)
@@ -2216,35 +2269,18 @@ async fn handle_assembled_message(
         if let Some(stream_handle) =
             response_connection.and_then(|conn| conn.stream_handle.as_ref().cloned())
         {
-            let context = crate::AskContext::from_stream_handle_with_request_id(
+            let guard_slot = crate::ask_responder::AskContextGuardSlot::new();
+            let context = crate::AskContext::from_stream_handle_with_guard_slot(
                 corr_id,
                 &stream_handle,
                 authenticated_peer_id,
                 request_id,
+                &guard_slot,
             );
-            cell.handle(actor_id, type_hash, complete_data, context)
-                .and_then(|disposition| match disposition {
-                    crate::registry::AskDisposition::Immediate(response) => Ok(Some(response)),
-                    crate::registry::AskDisposition::ImmediateBytes(response) => {
-                        Ok(Some(ActorResponse::Bytes(response)))
-                    }
-                    crate::registry::AskDisposition::ImmediateAligned(response) => {
-                        Ok(Some(ActorResponse::Aligned(response)))
-                    }
-                    crate::registry::AskDisposition::ImmediatePooled {
-                        payload,
-                        prefix,
-                        payload_len,
-                    } => Ok(Some(ActorResponse::Pooled {
-                        payload,
-                        prefix,
-                        payload_len,
-                    })),
-                    crate::registry::AskDisposition::Deferred => Ok(None),
-                    crate::registry::AskDisposition::Nack(reason) => {
-                        Err(GossipError::AskNacked(reason))
-                    }
-                })
+            resolve_sync_ask_result(
+                cell.handle(actor_id, type_hash, complete_data, context),
+                &guard_slot,
+            )
         } else {
             registry
                 .handle_actor_message(actor_id, type_hash, complete_data, correlation_opt)

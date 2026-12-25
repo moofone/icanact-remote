@@ -415,15 +415,17 @@ impl CorrelationTracker {
         unsafe {
             (*slot_ref.response.get()).write(outcome);
         }
-        slot_ref
-            .state
-            .store_packed(pack_slot_state(correlation_id, SLOT_READY), Ordering::Release);
+        slot_ref.state.store_packed(
+            pack_slot_state(correlation_id, SLOT_READY),
+            Ordering::Release,
+        );
         slot_ref.waker.wake();
     }
 
     /// Complete a pending request with a response.
     ///
     /// Returns true when the response was consumed and published.
+    #[cfg(test)]
     pub(crate) fn complete(
         &self,
         correlation_id: u32,
@@ -668,13 +670,15 @@ impl CorrelationTracker {
                                 return Err(crate::GossipError::ConnectionDropped);
                             }
                             match state {
-                                SLOT_READY => match Self::try_take_ready(slot_ref, correlation_id) {
-                                    ReadyTake::Taken(outcome) => return outcome.into_result(),
-                                    ReadyTake::ForeignReady => {
-                                        return Err(crate::GossipError::ConnectionDropped);
+                                SLOT_READY => {
+                                    match Self::try_take_ready(slot_ref, correlation_id) {
+                                        ReadyTake::Taken(outcome) => return outcome.into_result(),
+                                        ReadyTake::ForeignReady => {
+                                            return Err(crate::GossipError::ConnectionDropped);
+                                        }
+                                        ReadyTake::NotReady => continue,
                                     }
-                                    ReadyTake::NotReady => continue,
-                                },
+                                }
                                 SLOT_WRITING | SLOT_RESERVED | SLOT_REGISTERING => {
                                     if spins < 64 {
                                         spins += 1;
@@ -704,7 +708,7 @@ impl CorrelationTracker {
 
     /// Wait for the slot's raw outcome (payload, attributed payload, or NACK)
     /// without converting it, so callers can choose how to interpret it.
-    async fn wait_for_response_no_timeout_outcome(
+    pub(crate) async fn wait_for_response_no_timeout_outcome(
         &self,
         correlation_id: u32,
     ) -> Result<CorrelationOutcome> {
@@ -1300,10 +1304,8 @@ mod correlation_tests {
         let hammer_stop = Arc::clone(&stop);
         let hammer = std::thread::spawn(move || {
             while !hammer_stop.load(Ordering::Relaxed) {
-                let _ = hammer_tracker.complete_nack(
-                    aliased_id,
-                    crate::framing::AskNackReason::HandlerError,
-                );
+                let _ = hammer_tracker
+                    .complete_nack(aliased_id, crate::framing::AskNackReason::HandlerError);
                 hammer_tracker.cancel(aliased_id);
             }
         });

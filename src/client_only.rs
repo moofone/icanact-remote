@@ -57,6 +57,18 @@ impl ClientOnlyPeers {
             .read_sync(peer, |_, token| *token == session.0)
             .unwrap_or(false)
     }
+
+    /// Remove `peer` if and only if `session` is still its current declaration.
+    ///
+    /// Returns `true` when the entry was removed. Fenced by `session` so a
+    /// delayed teardown of an older session never removes a successor session
+    /// (REMOTE-4), while disconnected ephemeral clients do not accumulate until
+    /// `MAX_CLIENT_ONLY_PEERS` and evict live connected clients (REMOTE-5).
+    pub(crate) fn remove_if_current(&self, peer: &PeerId, session: ClientOnlySession) -> bool {
+        self.sessions
+            .remove_if_sync(peer, |token| *token == session.0)
+            .is_some()
+    }
 }
 
 #[cfg(test)]
@@ -96,5 +108,44 @@ mod tests {
             peers.note_declared_role(&peer(), true);
         }
         assert!(peers.sessions.len() <= MAX_CLIENT_ONLY_PEERS);
+    }
+
+    #[test]
+    fn remove_if_current_fences_stale_receipt_and_prevents_live_eviction() {
+        let peers = ClientOnlyPeers::default();
+        let live = peer();
+        let live_session = peers.note_declared_role(&live, true).expect("live receipt");
+
+        // Stale session receipt cannot remove a newer declaration for the same peer.
+        let rotated = peer();
+        let old_session = peers
+            .note_declared_role(&rotated, true)
+            .expect("old receipt");
+        let new_session = peers
+            .note_declared_role(&rotated, true)
+            .expect("new receipt");
+        assert!(
+            !peers.remove_if_current(&rotated, old_session),
+            "stale session must not remove successor"
+        );
+        assert!(peers.is_current(&rotated, new_session));
+        assert!(peers.remove_if_current(&rotated, new_session));
+        assert!(!peers.contains(&rotated));
+
+        // > MAX_CLIENT_ONLY_PEERS ephemeral connect/disconnect cycles must
+        // clean up on disconnect and never evict a still-live client-only peer.
+        for _ in 0..(MAX_CLIENT_ONLY_PEERS + 256) {
+            let ephemeral = peer();
+            let sess = peers
+                .note_declared_role(&ephemeral, true)
+                .expect("ephemeral receipt");
+            assert!(peers.remove_if_current(&ephemeral, sess));
+        }
+
+        assert!(
+            peers.is_current(&live, live_session),
+            "live client-only peer must never be evicted by disconnected ephemeral peers"
+        );
+        assert_eq!(peers.sessions.len(), 1);
     }
 }
