@@ -14696,8 +14696,8 @@ async fn audit_red_p0_2_delta_gossip_response_verifies_authenticated_peer_id() {
     let attacker_addr: SocketAddr = "127.0.0.1:41201".parse().unwrap();
 
     // 1) Unauthenticated (authenticated_peer_id == None) DeltaGossipResponse must be rejected.
-    let loc_unauth = RemoteActorLocation::new_with_peer(attacker_addr, victim_peer.clone());
-    loc_unauth.vector_clock.increment(victim_peer.to_node_id());
+    let mut loc_unauth = RemoteActorLocation::new_with_peer(attacker_addr, victim_peer.clone());
+    loc_unauth.claim_stamp.wall_time_ns = 1;
     let unauth_msg = RegistryMessage::DeltaGossipResponse {
         delta: RegistryDelta {
             since_sequence: 0,
@@ -14728,10 +14728,8 @@ async fn audit_red_p0_2_delta_gossip_response_verifies_authenticated_peer_id() {
     );
 
     // 2) Mismatched authenticated_peer_id (attacker claiming victim_peer) must be rejected.
-    let loc_mismatch = RemoteActorLocation::new_with_peer(attacker_addr, victim_peer.clone());
-    loc_mismatch
-        .vector_clock
-        .increment(victim_peer.to_node_id());
+    let mut loc_mismatch = RemoteActorLocation::new_with_peer(attacker_addr, victim_peer.clone());
+    loc_mismatch.claim_stamp.wall_time_ns = 1;
     let mismatch_msg = RegistryMessage::DeltaGossipResponse {
         delta: RegistryDelta {
             since_sequence: 0,
@@ -14855,11 +14853,10 @@ async fn audit_red_p2_4_startup_delta_gossip_confirms_session_restart_and_preser
         info.last_sent_sequence = 40;
         info.consecutive_deltas = 5;
     }
-    let tomb_clock = crate::VectorClock::new();
-    tomb_clock.advance_to(remote_node, 100);
+    let tomb_stamp = crate::ActorClaimStamp::unsigned_peer_death(remote_node, 100, [0; 16], 1);
     let _ = registry.actor_state.removed_actors.upsert_sync(
         "p2_4_restarted_actor".to_string(),
-        RemovedActorTombstone::new_with_owner(tomb_clock, remote_node),
+        RemovedActorTombstone::new_with_owner(tomb_stamp, remote_node),
     );
 
     // Peer restarts and establishes a fresh session, arming accept_lower_sequence_from.
@@ -14877,8 +14874,9 @@ async fn audit_red_p2_4_startup_delta_gossip_confirms_session_restart_and_preser
 
     // Peer immediately sends an urgent DeltaGossip (current_sequence = 1 < last_sequence = 50)
     // BEFORE its FullSync arrives!
-    let fresh_loc = RemoteActorLocation::new_with_peer(bind_addr, remote_peer.clone());
-    fresh_loc.vector_clock.advance_to(remote_node, 1);
+    let mut fresh_loc = RemoteActorLocation::new_with_peer(bind_addr, remote_peer.clone());
+    fresh_loc.claim_stamp.wall_time_ns = 1;
+    fresh_loc.claim_stamp.seq = 1;
     let delta_msg = RegistryMessage::DeltaGossip {
         delta: RegistryDelta {
             since_sequence: 0,

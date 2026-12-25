@@ -366,33 +366,21 @@ async fn test_vector_clock_in_actor_location() {
     use std::net::SocketAddr;
 
     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-    let peer_id = icanact_remote::KeyPair::new_for_testing("test_peer").peer_id();
+    let kp = icanact_remote::KeyPair::new_for_testing("test_peer");
+    let peer_id = kp.peer_id();
 
-    let location1 = RemoteActorLocation::new_with_peer(addr, peer_id.clone());
-    let location2 = RemoteActorLocation::new_with_peer(addr, peer_id.clone());
+    let mut location1 = RemoteActorLocation::new_with_peer(addr, peer_id.clone());
+    let mut location2 = RemoteActorLocation::new_with_peer(addr, peer_id.clone());
 
-    // Increment vector clocks differently
-    location1.vector_clock.increment(location1.node_id);
-    location2.vector_clock.increment(location2.node_id);
-    location2.vector_clock.increment(location2.node_id);
+    location1.sign_claim(&kp, "svc.vc", 100, [1u8; 16], 1);
+    location2.sign_claim(&kp, "svc.vc", 200, [1u8; 16], 2);
 
-    // location2 should be "after" location1
-    assert!(
-        location1
-            .vector_clock
-            .happens_before(&location2.vector_clock)
-    );
+    // location2 should be strictly after location1
+    assert!(location1.claim_stamp.ordering_key() < location2.claim_stamp.ordering_key());
 
-    // Merge and verify
-    location1.vector_clock.merge(&location2.vector_clock);
-    location1.vector_clock.increment(location1.node_id);
-
-    // Now location1 should be after location2
-    assert!(
-        location2
-            .vector_clock
-            .happens_before(&location1.vector_clock)
-    );
+    // Advance location1 past location2
+    location1.sign_claim(&kp, "svc.vc", 300, [1u8; 16], 3);
+    assert!(location2.claim_stamp.ordering_key() < location1.claim_stamp.ordering_key());
 }
 
 #[test]
@@ -403,29 +391,24 @@ fn test_vector_clock_conflict_resolution() {
     let addr1: SocketAddr = "127.0.0.1:8080".parse().unwrap();
     let addr2: SocketAddr = "127.0.0.1:8081".parse().unwrap();
 
-    let peer1 = icanact_remote::KeyPair::new_for_testing("peer1").peer_id();
-    let peer2 = icanact_remote::KeyPair::new_for_testing("peer2").peer_id();
+    let kp1 = icanact_remote::KeyPair::new_for_testing("peer1");
+    let kp2 = icanact_remote::KeyPair::new_for_testing("peer2");
 
-    let location1 = RemoteActorLocation::new_with_peer(addr1, peer1);
-    let location2 = RemoteActorLocation::new_with_peer(addr2, peer2);
+    let mut location1 = RemoteActorLocation::new_with_peer(addr1, kp1.peer_id());
+    let mut location2 = RemoteActorLocation::new_with_peer(addr2, kp2.peer_id());
 
-    // Simulate concurrent updates
-    location1.vector_clock.increment(location1.node_id);
-    location2.vector_clock.increment(location2.node_id);
+    // Simulate concurrent updates at identical wall_time_ns/seq/boot_id:
+    // ordering_key breaks ties deterministically by owner_node_id.
+    location1.sign_claim(&kp1, "svc.conflict", 100, [1u8; 16], 1);
+    location2.sign_claim(&kp2, "svc.conflict", 100, [1u8; 16], 1);
 
-    // They should be concurrent
-    assert!(
-        location1
-            .vector_clock
-            .is_concurrent(&location2.vector_clock)
-    );
-
-    // In case of concurrent updates, we use node_id as tiebreaker
-    // The one with higher node_id should win
-    let should_use_location1 = location1.node_id > location2.node_id;
-    let should_use_location2 = location2.node_id > location1.node_id;
+    let should_use_location1 =
+        location1.claim_stamp.ordering_key() > location2.claim_stamp.ordering_key();
+    let should_use_location2 =
+        location2.claim_stamp.ordering_key() > location1.claim_stamp.ordering_key();
 
     assert!(should_use_location1 != should_use_location2); // One must win
+    assert_eq!(should_use_location1, location1.node_id > location2.node_id);
 }
 
 #[test]

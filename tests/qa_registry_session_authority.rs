@@ -206,11 +206,12 @@ async fn removed_actors_tombstones_are_bounded_during_cleanup() {
 
     let owner = peer("tombstone-owner").to_node_id();
     for i in 0..25usize {
-        let vc = VectorClock::with_node(owner);
+        let stamp =
+            icanact_remote::ActorClaimStamp::unsigned_peer_death(owner, i as u64 + 1, [0; 16], 1);
         let _ = registry.actor_state.removed_actors.upsert_sync(
             format!("actor-{i}"),
             icanact_remote::registry::RemovedActorTombstone {
-                vector_clock: vc,
+                claim_stamp: stamp,
                 removed_at: current_timestamp(),
                 removed_at_instant: std::time::Instant::now(),
                 kind: icanact_remote::registry::TombstoneKind::PeerDeath,

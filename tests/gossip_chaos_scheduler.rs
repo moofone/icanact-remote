@@ -1,6 +1,6 @@
 use icanact_remote::registry::{GossipRegistry, RegistryChange, RegistryDelta, RegistryMessage};
 use icanact_remote::{
-    GossipConfig, GossipNodeId, KeyPair, RegistrationPriority, RemoteActorLocation,
+    ActorClaimStamp, GossipConfig, KeyPair, RegistrationPriority, RemoteActorLocation,
 };
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -24,23 +24,18 @@ fn test_addr(port: u16) -> SocketAddr {
 fn snapshot_known(reg: &GossipRegistry) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     reg.actor_state.known_actors.iter_sync(|k, loc| {
-        // Avoid relying on private VectorClock helpers; use the public node set + get().
-        let mut nodes: Vec<GossipNodeId> = loc.vector_clock.get_nodes().into_iter().collect();
-        nodes.sort();
-        let clock = nodes
-            .into_iter()
-            .map(|n| format!("{}:{}", n.fmt_short(), loc.vector_clock.get(&n)))
-            .collect::<Vec<_>>()
-            .join(",");
+        let stamp = &loc.claim_stamp;
         out.insert(
             k.clone(),
             format!(
-                "peer={} addr={} wall={} node={} clock=[{}]",
+                "peer={} addr={} wall={} node={} stamp=[{}:{}:{}]",
                 loc.peer_id,
                 loc.address,
                 loc.wall_clock_time,
                 loc.node_id.fmt_short(),
-                clock
+                stamp.owner_node_id.fmt_short(),
+                stamp.wall_time_ns,
+                stamp.seq
             ),
         );
         true
@@ -168,18 +163,18 @@ async fn test_gossip_scheduler_concurrent_conflict_converges_across_seeds() {
 #[tokio::test]
 async fn test_gossip_scheduler_remove_add_reorder_keeps_tombstone_until_owner_recovers() {
     let actor = "actor.remove.add.reorder";
-    let owner = KeyPair::new_for_testing("reorder-owner").peer_id();
+    let owner_kp = KeyPair::new_for_testing("reorder-owner");
+    let owner = owner_kp.peer_id();
     let owner_node = owner.to_node_id();
+    let boot = [0x11u8; 16];
 
-    let stale_loc = RemoteActorLocation::new_with_peer(test_addr(9301), owner.clone());
-    stale_loc.vector_clock.increment(owner_node);
+    let mut stale_loc = RemoteActorLocation::new_with_peer(test_addr(9301), owner.clone());
+    stale_loc.sign_claim(&owner_kp, actor, 100, boot, 1);
 
-    let removal_clock = stale_loc.vector_clock.clone();
-    removal_clock.increment(owner_node);
+    let removal_stamp = ActorClaimStamp::sign_remove(&owner_kp, actor, 200, boot, 2);
 
-    let recovered_loc = RemoteActorLocation::new_with_peer(test_addr(9302), owner.clone());
-    recovered_loc.vector_clock.merge(&removal_clock);
-    recovered_loc.vector_clock.increment(owner_node);
+    let mut recovered_loc = RemoteActorLocation::new_with_peer(test_addr(9302), owner.clone());
+    recovered_loc.sign_claim(&owner_kp, actor, 300, boot, 3);
 
     let stale_add = delta(
         owner.clone(),
@@ -195,7 +190,7 @@ async fn test_gossip_scheduler_remove_add_reorder_keeps_tombstone_until_owner_re
         2,
         vec![RegistryChange::ActorRemoved {
             name: actor.to_string(),
-            vector_clock: removal_clock,
+            claim_stamp: removal_stamp,
             removing_node_id: owner_node,
             priority: RegistrationPriority::Normal,
         }],
@@ -307,9 +302,10 @@ async fn test_gossip_scheduler_full_sync_omission_prunes_only_sender_owned_actor
         )
         .await;
 
-        let moved_loc = RemoteActorLocation::new_with_peer(test_addr(9503), moved_owner.clone());
-        moved_loc.vector_clock.merge(&original.vector_clock);
-        moved_loc.vector_clock.increment(moved_owner.to_node_id());
+        let mut moved_loc =
+            RemoteActorLocation::new_with_peer(test_addr(9503), moved_owner.clone());
+        moved_loc.claim_stamp.wall_time_ns = original.claim_stamp.wall_time_ns.saturating_add(1);
+        moved_loc.claim_stamp.seq = original.claim_stamp.seq.saturating_add(1);
         reg.apply_delta(delta(
             moved_owner.clone(),
             4,
