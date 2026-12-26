@@ -834,6 +834,20 @@ impl<T> ConnectionHandle<T> {
         self.write_header_and_payload_control_inline_nonblocking(header, 4, data)
     }
 
+    pub(crate) fn try_tell_bytes_recoverable(
+        &self,
+        data: bytes::Bytes,
+    ) -> std::result::Result<(), (GossipError, Option<bytes::Bytes>)> {
+        let header = match self
+            .reject_oversize_inline(0, data.len())
+            .and_then(|()| Self::raw_tell_header(data.len()))
+        {
+            Ok(header) => header,
+            Err(err) => return Err((err, None)),
+        };
+        self.try_write_header_inline_recoverable(header, 4, data)
+    }
+
     /// Tell an actor using the direct actor frame envelope (MessageType::ActorTell).
     pub async fn tell_actor_frame(
         &self,
@@ -861,6 +875,42 @@ impl<T> ConnectionHandle<T> {
         let header =
             crate::framing::try_write_actor_tell_header(actor_id, type_hash, payload.len())?;
         self.write_header_and_payload_control_inline_nonblocking(header, 16, payload)
+    }
+
+    pub(crate) fn try_tell_actor_frame_recoverable(
+        &self,
+        actor_id: u64,
+        type_hash: u32,
+        payload: bytes::Bytes,
+    ) -> std::result::Result<(), (GossipError, Option<bytes::Bytes>)> {
+        let header = match self
+            .reject_oversize_inline(framing::ACTOR_TELL_HEADER_LEN, payload.len())
+            .and_then(|()| {
+                crate::framing::try_write_actor_tell_header(actor_id, type_hash, payload.len())
+            }) {
+            Ok(header) => header,
+            Err(err) => return Err((err, None)),
+        };
+        self.try_write_header_inline_recoverable(header, 16, payload)
+    }
+
+    fn try_write_header_inline_recoverable(
+        &self,
+        header: [u8; 16],
+        header_len: u8,
+        payload: bytes::Bytes,
+    ) -> std::result::Result<(), (GossipError, Option<bytes::Bytes>)> {
+        if let Some(stream_handle) = self.stream_handle.as_ref() {
+            stream_handle.try_write_header_inline_recoverable(header, header_len, payload)
+        } else {
+            Err((
+                GossipError::Network(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    format!("connection {} has no writer path", self.addr),
+                )),
+                Some(payload),
+            ))
+        }
     }
 
     /// Tell an actor over the reserved immediate control lane (`immediate_write_queue`).

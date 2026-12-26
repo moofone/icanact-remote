@@ -1866,14 +1866,20 @@ mod tests {
         let peer = test_addr(9201);
 
         assert!(!discovery.on_peer_failure(peer));
-        let older_instant = Instant::now()
-            .checked_sub(Duration::from_secs(5))
-            .expect("5s subtraction from Instant::now must succeed");
+        let (older_instant, is_ready_now) = match Instant::now().checked_sub(Duration::from_secs(5))
+        {
+            Some(past) => (past, true),
+            None => (Instant::now(), false),
+        };
         discovery.state_instants.insert(peer, older_instant);
-        assert!(
-            discovery.should_retry(&peer),
-            "sanity: 5s-old Failed peer with 2s backoff should be ready to retry"
-        );
+        if is_ready_now {
+            assert!(
+                discovery.should_retry(&peer),
+                "sanity: 5s-old Failed peer with 2s backoff should be ready to retry"
+            );
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
 
         let captured = discovery.capture_peer_state(&peer);
 

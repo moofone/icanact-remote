@@ -85,18 +85,18 @@ impl ByteBudget {
         }
     }
 
-    fn try_acquire(self: &Arc<Self>, bytes: usize) -> Option<ByteBudgetPermit> {
+    fn try_acquire(
+        self: &Arc<Self>,
+        bytes: usize,
+    ) -> std::result::Result<Option<ByteBudgetPermit>, ()> {
         if bytes == 0 {
-            return Some(ByteBudgetPermit {
-                budget: Arc::clone(self),
-                bytes: 0,
-            });
+            return Ok(None);
         }
         let mut current = self.used.load(Ordering::Acquire);
         loop {
-            let next = current.checked_add(bytes)?;
+            let next = current.checked_add(bytes).ok_or(())?;
             if next > self.limit {
-                return None;
+                return Err(());
             }
             match self.used.compare_exchange_weak(
                 current,
@@ -105,10 +105,10 @@ impl ByteBudget {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    return Some(ByteBudgetPermit {
+                    return Ok(Some(ByteBudgetPermit {
                         budget: Arc::clone(self),
                         bytes,
-                    });
+                    }));
                 }
                 Err(actual) => current = actual,
             }
@@ -123,9 +123,7 @@ struct ByteBudgetPermit {
 
 impl Drop for ByteBudgetPermit {
     fn drop(&mut self) {
-        if self.bytes != 0 {
-            self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
-        }
+        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
 
@@ -635,7 +633,7 @@ impl AskForwarder {
             .len()
             .saturating_add(task.timeout_reply.as_ref().map_or(0, Bytes::len))
             .saturating_add(task.error_reply.as_ref().map_or(0, Bytes::len));
-        let Some(byte_permit) = self.inner.byte_budget.try_acquire(task_bytes) else {
+        let Ok(byte_permit) = self.inner.byte_budget.try_acquire(task_bytes) else {
             let _ = task
                 .responder
                 .try_nack(crate::framing::AskNackReason::Backpressure);
@@ -643,7 +641,7 @@ impl AskForwarder {
         };
         task._permit = Some(permit);
         task._dest_permit = Some(dest_permit);
-        task._byte_permit = Some(byte_permit);
+        task._byte_permit = byte_permit;
         // Count before sending so a worker that runs immediately cannot
         // publish completion before admission is visible to shutdown.
         self.inner.control.admitted.fetch_add(1, Ordering::AcqRel);
@@ -1147,11 +1145,9 @@ fn dispatch_waiting(
     }
     let now = Instant::now();
     scratch.clear();
-    while let Some(task) = waiting.pop_front() {
-        if inflight.len() >= max_inflight {
-            scratch.push_back(task);
-            continue;
-        }
+    while inflight.len() < max_inflight
+        && let Some(task) = waiting.pop_front()
+    {
         let dest_addr = task.destination.addr;
         let current_for_dest = dest_inflight.get(&dest_addr).copied().unwrap_or(0);
         if current_for_dest >= max_inflight_per_destination {
@@ -1165,7 +1161,13 @@ fn dispatch_waiting(
         *dest_inflight.entry(dest_addr).or_insert(0) += 1;
         inflight.push(Box::pin(run_forward_task_isolated(dest_addr, task)));
     }
-    std::mem::swap(waiting, scratch);
+    if waiting.is_empty() {
+        std::mem::swap(waiting, scratch);
+    } else {
+        while let Some(skipped) = scratch.pop_back() {
+            waiting.push_front(skipped);
+        }
+    }
 }
 
 fn complete_expired_queued(

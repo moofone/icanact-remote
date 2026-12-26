@@ -654,38 +654,31 @@ impl<T> RemoteActorRef<T> {
         }
     }
 
-    /// Non-blocking connection lookup that heals a `None` or closed slot via
-    /// the pool's lock-free `get_connected_connection_to_peer` snapshot.
-    /// Zero overhead on the steady-state open fast path.
-    #[inline]
-    fn current_or_heal_connected_nonblocking(&self) -> crate::Result<Arc<RemoteConnection>> {
-        let current = self.connection_slot.load_full();
-        if let Some(conn) = current.as_ref()
-            && !conn.is_closed()
-        {
-            return Ok(Arc::clone(conn));
+    /// Non-blocking connection healing from the pool's lock-free
+    /// `get_connected_connection_to_peer` snapshot. Only called when the cached
+    /// slot is `None` or a send fails with a connection-closed error.
+    fn heal_connection_nonblocking(
+        &self,
+        current: Option<&Arc<RemoteConnection>>,
+    ) -> Option<Arc<RemoteConnection>> {
+        let registry = self.registry.upgrade()?;
+        if registry.shutdown.load(Ordering::Acquire) {
+            return None;
         }
-        if let Some(registry) = self.registry.upgrade()
-            && !registry.shutdown.load(Ordering::Acquire)
-            && let Some(fresh_handle) = registry
-                .connection_pool
-                .get_connected_connection_to_peer(&self.location.peer_id)
-        {
-            let fresh = Arc::new(RemoteConnection::from_handle(fresh_handle));
-            if !fresh.is_closed() {
-                return match self.compare_and_set_connection(current.as_ref(), Arc::clone(&fresh)) {
-                    Ok(()) => Ok(fresh),
-                    Err(Some(winner)) if !winner.is_closed() => Ok(winner),
-                    Err(_) => Ok(fresh),
-                };
-            }
+        let fresh_handle = registry
+            .connection_pool
+            .get_connected_connection_to_peer(&self.location.peer_id)?;
+        let fresh = Arc::new(RemoteConnection::from_handle(fresh_handle));
+        if fresh.is_closed() {
+            return None;
         }
-        current.ok_or_else(|| {
-            crate::GossipError::ActorNotFound(format!(
-                "'{}' - not listening yet",
-                self.location.address
-            ))
-        })
+        Some(
+            match self.compare_and_set_connection(current, Arc::clone(&fresh)) {
+                Ok(()) => fresh,
+                Err(Some(winner)) if !winner.is_closed() => winner,
+                Err(_) => fresh,
+            },
+        )
     }
 
     /// Treat per-connection `Shutdown` as a recoverable transport failure when
@@ -1259,8 +1252,25 @@ impl<T> RemoteActorRef<T> {
     /// relies on, so it benefits from a healed connection only if a previous
     /// `async` call on this ref already repaired the slot.
     pub fn try_tell_bytes(&self, message: bytes::Bytes) -> crate::Result<()> {
-        let conn = self.current_or_heal_connected_nonblocking()?;
-        conn.try_tell_bytes(message)
+        if let Some(conn) = self.connection_slot.load_full() {
+            return match conn.inner.try_tell_bytes_recoverable(message) {
+                Ok(()) => Ok(()),
+                Err((err, Some(message))) if self.is_transport_failure_for_ref(&err) => {
+                    match self.heal_connection_nonblocking(Some(&conn)) {
+                        Some(healed) => healed.try_tell_bytes(message),
+                        None => Err(err),
+                    }
+                }
+                Err((err, _)) => Err(err),
+            };
+        }
+        match self.heal_connection_nonblocking(None) {
+            Some(healed) => healed.try_tell_bytes(message),
+            None => Err(crate::GossipError::ActorNotFound(format!(
+                "'{}' - not listening yet",
+                self.location.address
+            ))),
+        }
     }
 
     /// Send an actor-routed fire-and-forget frame (MessageType::ActorTell).
@@ -1288,8 +1298,28 @@ impl<T> RemoteActorRef<T> {
         type_hash: u32,
         payload: bytes::Bytes,
     ) -> crate::Result<()> {
-        let conn = self.current_or_heal_connected_nonblocking()?;
-        conn.try_tell_actor_frame(actor_id, type_hash, payload)
+        if let Some(conn) = self.connection_slot.load_full() {
+            return match conn
+                .inner
+                .try_tell_actor_frame_recoverable(actor_id, type_hash, payload)
+            {
+                Ok(()) => Ok(()),
+                Err((err, Some(payload))) if self.is_transport_failure_for_ref(&err) => {
+                    match self.heal_connection_nonblocking(Some(&conn)) {
+                        Some(healed) => healed.try_tell_actor_frame(actor_id, type_hash, payload),
+                        None => Err(err),
+                    }
+                }
+                Err((err, _)) => Err(err),
+            };
+        }
+        match self.heal_connection_nonblocking(None) {
+            Some(healed) => healed.try_tell_actor_frame(actor_id, type_hash, payload),
+            None => Err(crate::GossipError::ActorNotFound(format!(
+                "'{}' - not listening yet",
+                self.location.address
+            ))),
+        }
     }
 
     /// Ask an actor-routed frame and wait for a reply (MessageType::ActorAsk).

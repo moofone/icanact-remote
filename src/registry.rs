@@ -4719,7 +4719,7 @@ impl<T: 'static> GossipRegistry<T> {
     /// Restore every projection captured before a rejected inbound claim.
     /// Returns whether the address still projected the speculative candidate;
     /// a newer projection is left untouched rather than clobbered.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) async fn restore_inbound_claim_projection(
         &self,
         addr: SocketAddr,
@@ -9213,7 +9213,8 @@ impl<T: 'static> GossipRegistry<T> {
                             || location.claim_stamp.is_removed
                             || location.claim_stamp.owner_node_id != location.node_id
                             || location.peer_id.as_bytes() != location.node_id.as_bytes()
-                            || location.peer_id.try_to_node_id().is_none()
+                            || (location.peer_id != self.peer_id
+                                && location.peer_id.try_to_node_id().is_none())
                         {
                             continue;
                         }
@@ -9404,7 +9405,8 @@ impl<T: 'static> GossipRegistry<T> {
                         if claim_stamp.wall_time_ns > wall_cap
                             || !claim_stamp.is_removed
                             || claim_stamp.owner_node_id.to_verifying_key().is_err()
-                            || removing_node_id.to_verifying_key().is_err()
+                            || (removing_node_id != claim_stamp.owner_node_id
+                                && removing_node_id.to_verifying_key().is_err())
                         {
                             continue;
                         }
@@ -9605,13 +9607,20 @@ impl<T: 'static> GossipRegistry<T> {
                             let max_tombstones =
                                 self.config.max_known_actors.saturating_mul(2).max(1);
                             // Enforce `max_tombstones` at ingest for unknown-actor
-                            // tombstones so floods cannot grow `removed_actors`
-                            // unboundedly or evict legitimate ExplicitUnregister
-                            // tombstones.
+                            // / PeerDeath tombstones so floods cannot grow
+                            // `removed_actors` unboundedly, while letting verified
+                            // owner-signed ExplicitUnregister tombstones evict the
+                            // oldest PeerDeath (or oldest) tombstone.
                             if !self.actor_state.removed_actors.contains_sync(name.as_str())
                                 && self.actor_state.removed_actors.len() >= max_tombstones
                             {
-                                continue;
+                                if kind == TombstoneKind::ExplicitUnregister
+                                    && owner_signed_unregister
+                                {
+                                    self.evict_one_tombstone_for_explicit_unregister();
+                                } else {
+                                    continue;
+                                }
                             }
                             gossip_state.known_actor_owner_session_epoch.remove(&name);
                             let _ = self.actor_state.removed_actors.upsert_sync(
@@ -12488,7 +12497,7 @@ impl<T: 'static> GossipRegistry<T> {
                 || location.claim_stamp.is_removed
                 || location.claim_stamp.owner_node_id != location.node_id
                 || location.peer_id.as_bytes() != location.node_id.as_bytes()
-                || location.peer_id.try_to_node_id().is_none()
+                || (location.peer_id != self.peer_id && location.peer_id.try_to_node_id().is_none())
             {
                 continue;
             }
@@ -15452,6 +15461,37 @@ impl<T: 'static> GossipRegistry<T> {
             .collect()
     }
 
+    fn evict_one_tombstone_for_explicit_unregister(&self) {
+        let mut oldest_peer_death: Option<(Instant, String)> = None;
+        let mut oldest_any: Option<(Instant, String)> = None;
+        self.actor_state
+            .removed_actors
+            .iter_sync(|name, tombstone| {
+                if tombstone.kind == TombstoneKind::PeerDeath
+                    && oldest_peer_death
+                        .as_ref()
+                        .is_none_or(|(best, _)| tombstone.removed_at_instant < *best)
+                {
+                    oldest_peer_death = Some((tombstone.removed_at_instant, name.clone()));
+                }
+                if oldest_any
+                    .as_ref()
+                    .is_none_or(|(best, _)| tombstone.removed_at_instant < *best)
+                {
+                    oldest_any = Some((tombstone.removed_at_instant, name.clone()));
+                }
+                true
+            });
+        if let Some((captured_instant, name)) = oldest_peer_death.or(oldest_any) {
+            let _ = self
+                .actor_state
+                .removed_actors
+                .remove_if_sync(name.as_str(), |current| {
+                    current.removed_at_instant == captured_instant
+                });
+        }
+    }
+
     async fn enforce_bounds(&self) {
         let mut gossip_state = self.gossip_state.lock().await;
 
@@ -16607,50 +16647,36 @@ impl<T: 'static> GossipRegistry<T> {
     }
 
     /// Lookup advertised address for a GossipNodeId.
-    /// Prefers identity-verified active peers, then active peers, then
-    /// identity-verified `known_peers`, and only falls back to unverified
-    /// `known_peers` so unverified third-party `PeerInfoGossip` claims cannot
-    /// eclipse verified addresses.
+    /// Prefers identity-verified active peers, then identity-verified
+    /// `known_peers`, then unverified active peers, and only falls back to
+    /// unverified `known_peers` so unverified claims cannot eclipse verified
+    /// addresses.
     pub async fn lookup_advertised_addr(
         &self,
         node_id: &crate::GossipNodeId,
     ) -> Option<SocketAddr> {
         let gossip_state = self.gossip_state.lock().await;
 
-        // First check identity-verified active peers
-        if let Some((addr, _)) = gossip_state
-            .peers
-            .iter()
-            .find(|(_, info)| info.node_id.as_ref() == Some(node_id) && info.identity_verified)
-        {
-            return Some(*addr);
+        let mut unverified_active = None;
+        for (addr, info) in &gossip_state.peers {
+            if info.node_id.as_ref() == Some(node_id) {
+                if info.identity_verified {
+                    return Some(*addr);
+                }
+                unverified_active.get_or_insert(*addr);
+            }
         }
-
-        // Next check any active peer matching `node_id`
-        if let Some((addr, _)) = gossip_state
-            .peers
-            .iter()
-            .find(|(_, info)| info.node_id.as_ref() == Some(node_id))
-        {
-            return Some(*addr);
-        }
-
-        // Fallback to identity-verified known_peers before unverified gossip claims
-        if let Some((addr, _)) = gossip_state
-            .known_peers
-            .iter()
-            .find(|(_, info)| info.node_id.as_ref() == Some(node_id) && info.identity_verified)
-        {
-            return Some(*addr);
-        }
-
-        for (addr, peer_info) in gossip_state.known_peers.iter() {
-            if peer_info.node_id.as_ref() == Some(node_id) {
-                return Some(*addr);
+        let mut unverified_known = None;
+        for (addr, info) in gossip_state.known_peers.iter() {
+            if info.node_id.as_ref() == Some(node_id) {
+                if info.identity_verified {
+                    return Some(*addr);
+                }
+                unverified_known.get_or_insert(*addr);
             }
         }
 
-        None
+        unverified_active.or(unverified_known)
     }
 
     /// Lookup GossipNodeId for a given address (active peers first, then known_peers, then

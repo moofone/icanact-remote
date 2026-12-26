@@ -223,7 +223,7 @@ fn clear_peer_capabilities_if_not_other_live(
         .read_sync(addr, |_, conn| {
             conn.stream_handle
                 .as_ref()
-                .is_none_or(|handle| handle.instance_id() != rejected_instance_id)
+                .is_some_and(|handle| handle.instance_id() != rejected_instance_id)
         })
         .unwrap_or(false);
     if !other_live {
@@ -4792,39 +4792,32 @@ where
                     ));
                     set_tracked(children.len());
                 }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::OutOfMemory
+                        || matches!(
+                            err.raw_os_error(),
+                            Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+                        ) =>
+                {
+                    warn!(error = %err, "resource exhaustion accepting connection; backing off");
+                    tokio::select! {
+                        biased;
+                        changed = phase_rx.changed() => {
+                            phase = match changed {
+                                Ok(()) => *phase_rx.borrow_and_update(),
+                                Err(_) => ServerPhase::Closing,
+                            };
+                        }
+                        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                }
                 Err(err) => match err.kind() {
                     std::io::ErrorKind::ConnectionReset
                     | std::io::ErrorKind::ConnectionAborted
                     | std::io::ErrorKind::Interrupted => {
                         debug!(error = %err, "transient error accepting connection");
                     }
-                    std::io::ErrorKind::OutOfMemory => {
-                        warn!(error = %err, "resource exhaustion accepting connection; backing off");
-                        tokio::select! {
-                            biased;
-                            changed = phase_rx.changed() => {
-                                phase = match changed {
-                                    Ok(()) => *phase_rx.borrow_and_update(),
-                                    Err(_) => ServerPhase::Closing,
-                                };
-                            }
-                            () = tokio::time::sleep(Duration::from_millis(50)) => {}
-                        }
-                    }
                     _ => match err.raw_os_error() {
-                        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM) => {
-                            warn!(error = %err, "resource exhaustion accepting connection; backing off");
-                            tokio::select! {
-                                biased;
-                                changed = phase_rx.changed() => {
-                                    phase = match changed {
-                                        Ok(()) => *phase_rx.borrow_and_update(),
-                                        Err(_) => ServerPhase::Closing,
-                                    };
-                                }
-                                () = tokio::time::sleep(Duration::from_millis(50)) => {}
-                            }
-                        }
                         Some(libc::EBADF | libc::EINVAL) => {
                             error!(error = %err, "fatal listener error; stopping accept loop");
                             break;
@@ -5688,6 +5681,7 @@ where
         crate::registry_owner::CommitSeq,
         crate::registry::InboundClaimProjectionSnapshot,
     )> = None;
+    let mut deferred_inbound_observation = false;
 
     if let Some(node_id) = node_id_opt {
         // TLS authenticates `node_id`, but that alone does not prove
@@ -5839,6 +5833,8 @@ where
                     is_client_only,
                 )
                 .await;
+        } else {
+            deferred_inbound_observation = true;
         }
 
         debug!(
@@ -6434,6 +6430,15 @@ where
             }
         });
         registry.mark_peer_connected_if_live(peer_state_addr).await;
+        if deferred_inbound_observation {
+            registry
+                .mark_inbound_connection_observed_with_options(
+                    peer_state_addr,
+                    peer_addr,
+                    is_client_only,
+                )
+                .await;
+        }
 
         // R-11: this is a new TLS-authenticated session for `node_id`, which is
         // the only evidence we accept that the peer may have restarted. Allow

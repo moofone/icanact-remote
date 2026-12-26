@@ -3840,22 +3840,6 @@ impl<T> ConnectionPool<T> {
         }
     }
 
-    /// Count distinct live connection instances indexed in `connections_by_addr`,
-    /// avoiding double-counting `peer_state_addr` + `ephemeral_addr` aliases of
-    /// the same underlying stream.
-    pub(crate) fn distinct_live_session_count(&self) -> usize {
-        let mut live_instances = std::collections::HashSet::new();
-        self.connections_by_addr.iter_sync(|_, conn| {
-            if conn.has_live_stream()
-                && let Some(handle) = conn.stream_handle.as_ref()
-            {
-                live_instances.insert(handle.instance_id());
-            }
-            true
-        });
-        live_instances.len()
-    }
-
     /// Choose the least-recently-used connection eligible for eviction when
     /// the pool is at capacity.
     ///
@@ -3865,7 +3849,10 @@ impl<T> ConnectionPool<T> {
     /// eligible. Dead/closed entries are preferred ahead of superseded ones.
     /// When no eligible victim exists this returns `None` and the soft pool cap
     /// flexes rather than tearing down a healthy live session.
-    fn select_lru_eviction_victim_instance(&self) -> Option<(SocketAddr, Arc<LockFreeConnection>)> {
+    fn select_lru_eviction_victim_instance(
+        &self,
+        allow_superseded: bool,
+    ) -> Option<(SocketAddr, Arc<LockFreeConnection>)> {
         let mut oldest_dead: Option<(SocketAddr, Arc<LockFreeConnection>, usize)> = None;
         let mut oldest_superseded: Option<(SocketAddr, Arc<LockFreeConnection>, usize)> = None;
         self.connections_by_addr.iter_sync(|addr, conn| {
@@ -3894,6 +3881,9 @@ impl<T> ConnectionPool<T> {
                     }
                     _ => {}
                 }
+                return true;
+            }
+            if !allow_superseded {
                 return true;
             }
             // Live open connection: only eligible if it has been superseded by
@@ -3979,7 +3969,7 @@ impl<T> ConnectionPool<T> {
 
     #[cfg(test)]
     fn select_lru_eviction_victim(&self) -> Option<SocketAddr> {
-        self.select_lru_eviction_victim_instance()
+        self.select_lru_eviction_victim_instance(true)
             .map(|(addr, _)| addr)
     }
 

@@ -2044,21 +2044,11 @@ struct FallbackStreamingReplyGuard;
 
 impl FallbackStreamingReplyGuard {
     fn try_acquire() -> Option<Self> {
-        let mut current = FALLBACK_INFLIGHT_STREAMING_REPLIES.load(Ordering::Acquire);
-        loop {
-            if current >= MAX_FALLBACK_INFLIGHT_STREAMING_REPLIES {
-                return None;
-            }
-            match FALLBACK_INFLIGHT_STREAMING_REPLIES.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(Self),
-                Err(actual) => current = actual,
-            }
-        }
+        crate::connection_pool::try_acquire_bounded_slot(
+            &FALLBACK_INFLIGHT_STREAMING_REPLIES,
+            MAX_FALLBACK_INFLIGHT_STREAMING_REPLIES,
+        )
+        .then_some(Self)
     }
 }
 
@@ -2140,7 +2130,14 @@ fn spawn_streaming_response_nonblocking(
             warn!(
                 peer = %peer_addr,
                 correlation_id,
-                "Fallback streaming reply cap reached; dropping reply to avoid OOM"
+                "Fallback streaming reply cap reached; NACKing with backpressure"
+            );
+            send_ask_nack_nonblocking(
+                registry,
+                peer_addr,
+                response_connection,
+                correlation_id,
+                crate::framing::AskNackReason::Backpressure,
             );
             return;
         };
