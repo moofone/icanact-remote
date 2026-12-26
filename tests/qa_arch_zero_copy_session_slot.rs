@@ -1,11 +1,37 @@
 //! Integration checks for shared per-`PeerId` live connection slots (§4.1)
 //! and zero-copy archived decoding (§4.3d).
 
+use icanact_remote::registry::{ActorMessageHandlerSync, ActorResponse};
 use icanact_remote::typed::{decode_typed_archived, encode_typed};
-use icanact_remote::{BuilderTlsBootstrap, GossipConfig, GossipRegistryHandle, KeyPair};
+use icanact_remote::{
+    AlignedBytes, BuilderTlsBootstrap, GossipConfig, GossipRegistryHandle, KeyPair,
+};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::time::{Duration, sleep};
+
+const TEST_ACTOR_ID: u64 = 0xA4C4_0001;
+const TEST_TYPE_HASH: u32 = 0xA4C4_0002;
+
+struct EchoHandler;
+
+impl ActorMessageHandlerSync for EchoHandler {
+    fn handle_actor_message_sync(
+        &self,
+        actor_id: u64,
+        type_hash: u32,
+        payload: AlignedBytes,
+        correlation_id: Option<u32>,
+    ) -> icanact_remote::Result<Option<ActorResponse>> {
+        if actor_id != TEST_ACTOR_ID || type_hash != TEST_TYPE_HASH || correlation_id.is_none() {
+            return Ok(None);
+        }
+        let mut reply = Vec::with_capacity(7 + payload.as_ref().len());
+        reply.extend_from_slice(b"ECHOED:");
+        reply.extend_from_slice(payload.as_ref());
+        Ok(Some(ActorResponse::from(reply)))
+    }
+}
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
 struct ArchPayload {
@@ -60,6 +86,11 @@ async fn peer_keyed_ref_observes_new_peer_session_connection_without_relookup() 
     .await
     .unwrap();
 
+    node_b
+        .registry
+        .set_actor_message_handler_sync(Arc::new(EchoHandler))
+        .await;
+
     node_a
         .add_peer(&peer_b)
         .await
@@ -70,7 +101,12 @@ async fn peer_keyed_ref_observes_new_peer_session_connection_without_relookup() 
 
     let remote_ref = node_a.lookup_peer(&peer_b).await.expect("lookup_peer");
     let first_reply = remote_ref
-        .ask(bytes::Bytes::from_static(b"ECHO:one"))
+        .ask_actor_frame(
+            TEST_ACTOR_ID,
+            TEST_TYPE_HASH,
+            bytes::Bytes::from_static(b"one"),
+            Duration::from_secs(5),
+        )
         .await
         .expect("initial ask");
     assert_eq!(first_reply.as_ref(), b"ECHOED:one");
@@ -98,7 +134,12 @@ async fn peer_keyed_ref_observes_new_peer_session_connection_without_relookup() 
         "peer-keyed ref must automatically observe open replacement connection"
     );
     let second_reply = remote_ref
-        .ask(bytes::Bytes::from_static(b"ECHO:two"))
+        .ask_actor_frame(
+            TEST_ACTOR_ID,
+            TEST_TYPE_HASH,
+            bytes::Bytes::from_static(b"two"),
+            Duration::from_secs(5),
+        )
         .await
         .expect("ask after session swap should succeed immediately");
     assert_eq!(second_reply.as_ref(), b"ECHOED:two");
