@@ -3849,7 +3849,10 @@ impl<T> ConnectionPool<T> {
     /// eligible. Dead/closed entries are preferred ahead of superseded ones.
     /// When no eligible victim exists this returns `None` and the soft pool cap
     /// flexes rather than tearing down a healthy live session.
-    fn select_lru_eviction_victim_instance(&self) -> Option<(SocketAddr, Arc<LockFreeConnection>)> {
+    fn select_lru_eviction_victim_instance(
+        &self,
+        allow_superseded: bool,
+    ) -> Option<(SocketAddr, Arc<LockFreeConnection>)> {
         let mut oldest_dead: Option<(SocketAddr, Arc<LockFreeConnection>, usize)> = None;
         let mut oldest_superseded: Option<(SocketAddr, Arc<LockFreeConnection>, usize)> = None;
         self.connections_by_addr.iter_sync(|addr, conn| {
@@ -3878,6 +3881,9 @@ impl<T> ConnectionPool<T> {
                     }
                     _ => {}
                 }
+                return true;
+            }
+            if !allow_superseded {
                 return true;
             }
             // Live open connection: only eligible if it has been superseded by
@@ -3963,7 +3969,7 @@ impl<T> ConnectionPool<T> {
 
     #[cfg(test)]
     fn select_lru_eviction_victim(&self) -> Option<SocketAddr> {
-        self.select_lru_eviction_victim_instance()
+        self.select_lru_eviction_victim_instance(true)
             .map(|(addr, _)| addr)
     }
 

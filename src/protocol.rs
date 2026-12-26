@@ -2132,17 +2132,13 @@ fn spawn_streaming_response_nonblocking(
                 correlation_id,
                 "Fallback streaming reply cap reached; NACKing with backpressure"
             );
-            let registry = Arc::clone(registry);
-            let response_connection = response_connection.cloned();
-            tokio::spawn(async move {
-                send_ask_nack_nonblocking(
-                    &registry,
-                    peer_addr,
-                    response_connection.as_ref(),
-                    correlation_id,
-                    crate::framing::AskNackReason::Backpressure,
-                );
-            });
+            send_ask_nack_nonblocking(
+                registry,
+                peer_addr,
+                response_connection,
+                correlation_id,
+                crate::framing::AskNackReason::Backpressure,
+            );
             return;
         };
         let registry = Arc::clone(registry);

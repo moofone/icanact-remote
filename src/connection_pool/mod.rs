@@ -646,7 +646,7 @@ mod disconnect_delivery_tests {
         pool.add_connection_by_peer_id(peer_id.clone(), new_addr, active_conn.clone());
 
         let (victim_addr, victim_conn) = pool
-            .select_lru_eviction_victim_instance()
+            .select_lru_eviction_victim_instance(true)
             .expect("stale old_addr must be selected as LRU victim");
         assert_eq!(victim_addr, old_addr);
         assert!(Arc::ptr_eq(&victim_conn, &stale_conn));
@@ -774,7 +774,7 @@ mod disconnect_delivery_tests {
             "peer_state_addr and ephemeral_addr aliases of one stream must count as 1 live session"
         );
         assert!(
-            pool.select_lru_eviction_victim_instance().is_none(),
+            pool.select_lru_eviction_victim_instance(true).is_none(),
             "LRU eviction must never select a healthy live current session"
         );
     }
