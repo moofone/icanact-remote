@@ -340,6 +340,7 @@ where
                     _ => match err.raw_os_error() {
                         Some(libc::EBADF | libc::EINVAL) => {
                             error!(error = %err, "fatal listener error; stopping accept loop");
+                            phase = ServerPhase::Closing;
                             break;
                         }
                         _ => {
