@@ -1,19 +1,48 @@
 //! Phase 3B hard-cut guard: transport failures never become membership or
 //! ownership truth inside `icanact-remote`.
 
-use std::fs::read_to_string;
-use std::path::Path;
+use std::fs::{self, read_to_string};
+use std::path::{Path, PathBuf};
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("module directory must be readable") {
+        let path = entry.expect("directory entry must be readable").path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn collect_module_rs_files(root: &Path, stem: &str) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let rs_file = root.join(format!("{stem}.rs"));
+    if rs_file.is_file() {
+        files.push(rs_file);
+    }
+    let mod_dir = root.join(stem);
+    if mod_dir.is_dir() {
+        collect_rs_files(&mod_dir, &mut files);
+    }
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "expected at least one .rs file for module stem {stem}",
+    );
+    files
+}
 
 #[test]
 fn peer_health_consensus_surface_is_deleted() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files = [
-        "src/config.rs",
-        "src/connection_pool/pool_connect.rs",
-        "src/handle.rs",
-        "src/lib.rs",
-        "src/protocol.rs",
-        "src/registry.rs",
+    let stems = [
+        "src/config",
+        "src/connection_pool/pool_connect",
+        "src/handle",
+        "src/lib",
+        "src/protocol",
+        "src/registry",
     ];
     let forbidden = [
         "PeerHealthMode",
@@ -28,11 +57,14 @@ fn peer_health_consensus_surface_is_deleted() {
     ];
 
     let mut found = Vec::new();
-    for file in files {
-        let source = read_to_string(root.join(file)).expect("tracked source must be readable");
-        for token in forbidden {
-            if source.contains(token) {
-                found.push(format!("{file}: {token}"));
+    for stem in stems {
+        for path in collect_module_rs_files(root, stem) {
+            let source = read_to_string(&path).expect("tracked source must be readable");
+            let rel = path.strip_prefix(root).unwrap_or(&path).display();
+            for token in forbidden {
+                if source.contains(token) {
+                    found.push(format!("{rel}: {token}"));
+                }
             }
         }
     }

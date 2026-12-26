@@ -584,28 +584,68 @@ mod tests {
     /// `&mut [u8]`, which must never alias uninitialized memory.
     #[test]
     fn framed_read_sites_use_initialized_receive_storage() {
-        const SITES: [(&str, &str); 4] = [
-            (
-                "src/connection_pool/read_pipeline.rs",
-                include_str!("connection_pool/read_pipeline.rs"),
-            ),
-            ("src/handle.rs", include_str!("handle.rs")),
-            ("src/protocol.rs", include_str!("protocol.rs")),
-            (
-                "src/connection_pool/pool_connect.rs",
-                include_str!("connection_pool/pool_connect.rs"),
-            ),
+        use std::fs;
+        use std::path::{Path, PathBuf};
+
+        fn collect_non_test_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).expect("read module directory") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    if path.file_name().and_then(|n| n.to_str()) == Some("tests") {
+                        continue;
+                    }
+                    collect_non_test_rs_files(&path, out);
+                } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name == "tests.rs" || name.ends_with("_tests.rs") {
+                        continue;
+                    }
+                    out.push(path);
+                }
+            }
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let units = [
+            "src/connection_pool/read_pipeline",
+            "src/handle",
+            "src/protocol",
+            "src/connection_pool/pool_connect",
         ];
         let forbidden = ["with_len", "_uninit"].concat();
-        for (path, source) in SITES {
+
+        for unit in units {
+            let mut files = Vec::new();
+            let rs_file = root.join(format!("{unit}.rs"));
+            if rs_file.is_file() {
+                files.push(rs_file);
+            }
+            let mod_dir = root.join(unit);
+            if mod_dir.is_dir() {
+                collect_non_test_rs_files(&mod_dir, &mut files);
+            }
+            files.sort();
             assert!(
-                !source.contains(&forbidden),
-                "{path} must not construct receive storage via {forbidden}"
+                !files.is_empty(),
+                "expected at least one non-test .rs file for unit {unit}"
             );
-            // Each site must positively use the initialized constructor.
+
+            let mut saw_with_len = false;
+            for path in files {
+                let source = fs::read_to_string(&path).expect("read unit source file");
+                let rel = path.strip_prefix(root).unwrap_or(&path).display();
+                assert!(
+                    !source.contains(&forbidden),
+                    "{rel} must not construct receive storage via {forbidden}"
+                );
+                if source.contains("PooledAlignedBuffer::with_len(") {
+                    saw_with_len = true;
+                }
+            }
+            // Each unit must positively use the initialized constructor.
             assert!(
-                source.contains("PooledAlignedBuffer::with_len("),
-                "{path} is expected to allocate receive storage via PooledAlignedBuffer::with_len"
+                saw_with_len,
+                "{unit} is expected to allocate receive storage via PooledAlignedBuffer::with_len"
             );
         }
     }

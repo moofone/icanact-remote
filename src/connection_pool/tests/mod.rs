@@ -13344,16 +13344,41 @@ fn connection_pool_has_no_unwrapped_raw_async_write_calls() {
             || trimmed == ".write()"
     };
 
-    let mut violations = Vec::new();
-    for entry in std::fs::read_dir(dir).expect("read connection_pool dir") {
-        let entry = entry.expect("dir entry");
-        let path = entry.path();
-        // Only the flat `include!`d source files; the `tests/` submodule
-        // (this file) and `transport_stream.rs` (a real submodule, not part
-        // of the io_task write path) are out of scope for this guard.
-        if path.is_dir() || path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
+    fn collect_connection_pool_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read connection_pool dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) == Some("tests") {
+                    continue;
+                }
+                collect_connection_pool_rs_files(&path, out);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            // `transport_stream.rs`, `lease_test_support.rs`, and `*_tests.rs`
+            // are out of scope for the io_task write-path guard.
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(name, "transport_stream.rs" | "lease_test_support.rs")
+                || name.ends_with("_tests.rs")
+            {
+                continue;
+            }
+            out.push(path);
         }
+    }
+
+    let mut files = Vec::new();
+    collect_connection_pool_rs_files(dir, &mut files);
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "expected at least one connection_pool source file to scan"
+    );
+
+    let mut violations = Vec::new();
+    for path in files {
         let contents = std::fs::read_to_string(&path).expect("read source file");
         for (idx, line) in contents.lines().enumerate() {
             let trimmed = line.trim();
