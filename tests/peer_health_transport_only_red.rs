@@ -4,6 +4,10 @@
 use std::fs::{self, read_to_string};
 use std::path::{Path, PathBuf};
 
+// Intentionally includes nested test modules/files under each stem: the
+// original flat-file guard scanned whole `.rs` files including their inline
+// `#[cfg(test)]` modules, so keeping all `*.rs` preserves that invariant
+// across directory splits.
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).expect("module directory must be readable") {
         let path = entry.expect("directory entry must be readable").path();
