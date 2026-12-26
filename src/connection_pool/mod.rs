@@ -301,7 +301,9 @@ include!("types.rs");
 include!("buffers.rs");
 include!("read_pipeline.rs");
 include!("writer_commands.rs");
-include!("stream_writer.rs");
+include!("stream_writer/helpers.rs");
+include!("stream_writer/io_task.rs");
+include!("stream_writer/commands.rs");
 include!("pool_index.rs");
 include!("correlation.rs");
 include!("handle.rs");
@@ -828,3 +830,10 @@ pub(crate) mod transport_stream;
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "stream_writer/tests/mod.rs"]
+mod stream_writer_tests;
+
+#[cfg(test)]
+mod stream_writer_lease_tests;
