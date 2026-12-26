@@ -888,31 +888,46 @@ impl<T> RemoteActorRef<T> {
 
         // Somebody else may have already repaired this ref concurrently -
         // if the live slot no longer points at the instance that just
-        // failed, reuse it only when that replacement is still healthy.
+        // failed, reuse it only when that replacement is still healthy and
+        // matches the pool's current live instance (otherwise a ref whose
+        // `failed` came from `peer_live_slot` would return stale
+        // `connection_slot`).
         // A closed replacement is not a heal: retain it as the CAS expected
         // value below so this repair can replace that exact stale pointer.
         let expected = self.connection_slot.load_full();
+        let peer_id = self.location.peer_id.clone();
         if let Some(current) = expected.as_ref() {
-            if !Arc::ptr_eq(current, failed) && !current.is_closed() {
+            let current_instance = current.instance_id();
+            let is_distinct_instance =
+                !Arc::ptr_eq(current, failed) && current_instance != failed.instance_id();
+            let is_pool_live = current_instance.is_some()
+                && registry
+                    .connection_pool
+                    .current_peer_connection_instance(&peer_id)
+                    == current_instance;
+            if is_distinct_instance && !current.is_closed() && is_pool_live {
                 return Ok(current.clone());
             }
         }
 
-        let peer_id = self.location.peer_id.clone();
-        // Retire the exact failed instance before asking the pool for a replacement. The pool's
-        // get-or-create path may still have that session indexed briefly after the transport
-        // reports its error; resolving first can return the same dead instance and make the CAS
-        // below appear to heal while changing nothing underneath.
-        if let Some(current) = expected.as_ref() {
-            if let Some(instance_id) = current.instance_id() {
-                registry
-                    .connection_pool
-                    .remove_connection_instance_for_peer(&peer_id, current.addr, instance_id);
-            }
-        } else if let Some(instance_id) = failed.instance_id() {
+        // Retire the exact failed instance (and `expected` if distinct) before
+        // asking the pool for a replacement. The pool's get-or-create path may
+        // still have that session indexed briefly after the transport reports
+        // its error; resolving first can return the same dead instance and make
+        // the CAS below appear to heal while changing nothing underneath.
+        if let Some(instance_id) = failed.instance_id() {
             registry
                 .connection_pool
                 .remove_connection_instance_for_peer(&peer_id, failed.addr, instance_id);
+        }
+        if let Some(current) = expected.as_ref()
+            && !Arc::ptr_eq(current, failed)
+            && let Some(instance_id) = current.instance_id()
+            && failed.instance_id() != Some(instance_id)
+        {
+            registry
+                .connection_pool
+                .remove_connection_instance_for_peer(&peer_id, current.addr, instance_id);
         }
         let mut fresh = Self::dial_replacement(&registry, &peer_id, failed, deadline).await?;
         // Crossed dials can publish the fallback socket just before the peer's
