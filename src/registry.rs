@@ -16647,31 +16647,36 @@ impl<T: 'static> GossipRegistry<T> {
     }
 
     /// Lookup advertised address for a GossipNodeId.
-    /// Prefers identity-verified active peers, then active peers, then
-    /// identity-verified `known_peers`, and only falls back to unverified
-    /// `known_peers` so unverified third-party `PeerInfoGossip` claims cannot
-    /// eclipse verified addresses.
+    /// Prefers identity-verified active peers, then identity-verified
+    /// `known_peers`, then unverified active peers, and only falls back to
+    /// unverified `known_peers` so unverified claims cannot eclipse verified
+    /// addresses.
     pub async fn lookup_advertised_addr(
         &self,
         node_id: &crate::GossipNodeId,
     ) -> Option<SocketAddr> {
         let gossip_state = self.gossip_state.lock().await;
 
-        let find_in = |peers: &mut dyn Iterator<Item = (&SocketAddr, &PeerInfo)>| {
-            let mut fallback = None;
-            for (addr, info) in peers {
-                if info.node_id.as_ref() == Some(node_id) {
-                    if info.identity_verified {
-                        return Some(*addr);
-                    }
-                    fallback.get_or_insert(*addr);
+        let mut unverified_active = None;
+        for (addr, info) in &gossip_state.peers {
+            if info.node_id.as_ref() == Some(node_id) {
+                if info.identity_verified {
+                    return Some(*addr);
                 }
+                unverified_active.get_or_insert(*addr);
             }
-            fallback
-        };
+        }
+        let mut unverified_known = None;
+        for (addr, info) in gossip_state.known_peers.iter() {
+            if info.node_id.as_ref() == Some(node_id) {
+                if info.identity_verified {
+                    return Some(*addr);
+                }
+                unverified_known.get_or_insert(*addr);
+            }
+        }
 
-        find_in(&mut gossip_state.peers.iter())
-            .or_else(|| find_in(&mut gossip_state.known_peers.iter()))
+        unverified_active.or(unverified_known)
     }
 
     /// Lookup GossipNodeId for a given address (active peers first, then known_peers, then
