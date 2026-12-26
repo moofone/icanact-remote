@@ -777,6 +777,14 @@ impl<T> ConnectionPool<T> {
         session
     }
 
+    pub(crate) fn peer_live_connection_slot(
+        &self,
+        peer_id: &crate::PeerId,
+    ) -> Arc<ArcSwapOption<crate::RemoteConnection>> {
+        self.get_or_create_peer_session(peer_id)
+            .live_remote_connection_slot()
+    }
+
     pub(crate) fn get_configured_peer_addr(&self, peer_id: &crate::PeerId) -> Option<SocketAddr> {
         self.peer_sessions
             .read_sync(peer_id, |_, session| session.configured_addr())
@@ -5381,6 +5389,7 @@ impl<T> ConnectionPool<T> {
                 && session.current_connection().is_none()
                 && Arc::strong_count(session) == 1
                 && Arc::strong_count(&session.correlation) == 1
+                && Arc::strong_count(&session.live_remote_connection) == 1
             {
                 let touched = *session
                     .last_touched
@@ -5398,6 +5407,7 @@ impl<T> ConnectionPool<T> {
                     && session.current_connection().is_none()
                     && Arc::strong_count(session) == 1
                     && Arc::strong_count(&session.correlation) == 1
+                    && Arc::strong_count(&session.live_remote_connection) == 1
             });
         }
     }
@@ -5428,6 +5438,7 @@ impl<T> ConnectionPool<T> {
                     && session.idle_for(SESSION_IDLE_TTL)
                     && Arc::strong_count(session) == 1
                     && Arc::strong_count(&session.correlation) == 1
+                    && Arc::strong_count(&session.live_remote_connection) == 1
             });
             if removed.is_some() {
                 // `peer_id_to_addr` is an independent route authority and

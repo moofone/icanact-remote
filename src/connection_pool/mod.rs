@@ -570,6 +570,37 @@ mod disconnect_delivery_tests {
     }
 
     #[test]
+    fn held_live_remote_connection_slot_pins_idle_peer_session_against_eviction() {
+        let pool = ConnectionPool::<()>::new(4, Duration::from_secs(1));
+        let cap = pool.max_idle_peer_sessions();
+        let pinned_peer = crate::KeyPair::new_for_testing("pinned-slot-peer").peer_id();
+        let held_slot = pool.peer_live_connection_slot(&pinned_peer);
+
+        // Flood with enough disposable idle peers to trigger LRU eviction.
+        for i in 0..(cap + 16) {
+            let p = crate::KeyPair::new_for_testing(format!("evict-flood-{i}")).peer_id();
+            let _ = pool.get_or_create_peer_session(&p);
+        }
+        pool.evict_excess_idle_peer_sessions(cap);
+        assert!(
+            pool.peer_sessions.contains_sync(&pinned_peer),
+            "eviction must keep PeerSession while a live_remote_connection slot handle is held"
+        );
+
+        // Dropping the shared slot allows the session to become evictable again.
+        drop(held_slot);
+        for i in 0..(cap + 16) {
+            let p = crate::KeyPair::new_for_testing(format!("evict-flood-2-{i}")).peer_id();
+            let _ = pool.get_or_create_peer_session(&p);
+        }
+        pool.evict_excess_idle_peer_sessions(cap);
+        assert!(
+            !pool.peer_sessions.contains_sync(&pinned_peer),
+            "once live_remote_connection slot is dropped, the oldest idle PeerSession may be evicted"
+        );
+    }
+
+    #[test]
     fn per_pool_disconnect_delivery_states_are_isolated() {
         let pool_a = ConnectionPool::<()>::new(4, Duration::from_secs(1));
         let pool_b = ConnectionPool::<()>::new(4, Duration::from_secs(1));

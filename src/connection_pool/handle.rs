@@ -203,7 +203,7 @@ impl std::fmt::Debug for PendingAsk {
 }
 
 impl<T> ConnectionHandle<T> {
-    fn new_stream(
+    pub(crate) fn new_stream(
         addr: SocketAddr,
         direction: ConnectionDirection,
         stream_handle: Arc<LockFreeStreamHandle>,

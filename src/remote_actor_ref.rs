@@ -452,6 +452,12 @@ pub struct RemoteActorRef<T = ()> {
     /// Lock-free live slot shared by every clone of this ref. A transport
     /// failure or actor-ask timeout replaces this slot atomically.
     connection_slot: Arc<ArcSwapOption<RemoteConnection>>,
+    /// Optional shared per-`PeerId` live connection slot owned by
+    /// `PeerSession`. Checked first on hot paths so reconnects/tie-breaks are
+    /// observed with one atomic load and zero map lookup, while falling back
+    /// to `connection_slot` when `None` (preserving ambiguous-failure repair
+    /// semantics after peer restart).
+    peer_live_slot: Option<Arc<ArcSwapOption<RemoteConnection>>>,
     /// Registry weak reference - doesn't prevent registry shutdown/cleanup
     /// Used for reconnection after DNS changes
     registry: Weak<crate::registry::GossipRegistry>,
@@ -559,6 +565,17 @@ impl<T> RemoteActorRef<T> {
             .await
     }
 
+    #[inline]
+    fn load_live_connection(&self) -> Option<Arc<RemoteConnection>> {
+        if let Some(peer_slot) = self.peer_live_slot.as_ref()
+            && let Some(conn) = peer_slot.load_full()
+            && !conn.is_closed()
+        {
+            return Some(conn);
+        }
+        self.connection_slot.load_full()
+    }
+
     /// Return a usable cached connection, resolving/connecting lazily when the
     /// slot starts as `None` (e.g. a `RemoteActorRef` returned by `lookup`
     /// before the peer link finished establishing) and waiting for an
@@ -570,7 +587,7 @@ impl<T> RemoteActorRef<T> {
     ) -> crate::Result<Arc<RemoteConnection>> {
         // Fast path for steady-state healthy sends (and first caller on a newly
         // closed slot): avoid touching the shared `watch` subscription entirely.
-        if let Some(current) = self.connection_slot.load_full() {
+        if let Some(current) = self.load_live_connection() {
             if !current.is_closed() {
                 return Ok(current);
             }
@@ -583,7 +600,7 @@ impl<T> RemoteActorRef<T> {
 
         let mut completed = self.recovery_completed.subscribe();
         loop {
-            let Some(current) = self.connection_slot.load_full() else {
+            let Some(current) = self.load_live_connection() else {
                 return self.resolve_missing_connection(deadline).await;
             };
             if !current.is_closed() {
@@ -1016,6 +1033,7 @@ impl<T> RemoteActorRef<T> {
             #[cfg(any(test, feature = "test-helpers", debug_assertions))]
             connection: None,
             connection_slot: Arc::clone(&self.connection_slot),
+            peer_live_slot: self.peer_live_slot.clone(),
             registry: self.registry.clone(),
             recovery_policy: self.recovery_policy,
             recovery_in_flight: Arc::clone(&self.recovery_in_flight),
@@ -1048,12 +1066,26 @@ impl<T> RemoteActorRef<T> {
             #[cfg(any(test, feature = "test-helpers", debug_assertions))]
             connection: connection.clone(),
             connection_slot: Arc::new(ArcSwapOption::from(connection.map(Arc::new))),
+            peer_live_slot: None,
             registry: Arc::downgrade(&registry), // Weak reference - prevents cycle
             recovery_policy,
             recovery_in_flight: Arc::new(AtomicBool::new(false)),
             recovery_completed,
             _marker: PhantomData,
         }
+    }
+
+    /// Create a peer-keyed RemoteActorRef wired to the shared per-`PeerId`
+    /// `PeerSession::live_remote_connection` slot.
+    pub(crate) fn with_peer_slot(
+        location: RemoteActorLocation,
+        peer_live_slot: Arc<ArcSwapOption<RemoteConnection>>,
+        initial_conn: Option<crate::connection_pool::ConnectionHandle>,
+        registry: Arc<crate::registry::GossipRegistry>,
+    ) -> Self {
+        let mut r = Self::with_registry(location, initial_conn, registry);
+        r.peer_live_slot = Some(peer_live_slot);
+        r
     }
 
     /// Check if registry is still alive (for shutdown detection)
@@ -1073,7 +1105,7 @@ impl<T> RemoteActorRef<T> {
     ///
     /// Returns None if no connection is established yet.
     pub fn connection_ref(&self) -> Option<RemoteConnection> {
-        self.connection_slot.load_full().map(|arc| (*arc).clone())
+        self.load_live_connection().map(|arc| (*arc).clone())
     }
 
     fn actor_ask_cancellation_guard(
@@ -1252,7 +1284,7 @@ impl<T> RemoteActorRef<T> {
     /// relies on, so it benefits from a healed connection only if a previous
     /// `async` call on this ref already repaired the slot.
     pub fn try_tell_bytes(&self, message: bytes::Bytes) -> crate::Result<()> {
-        if let Some(conn) = self.connection_slot.load_full() {
+        if let Some(conn) = self.load_live_connection() {
             return match conn.inner.try_tell_bytes_recoverable(message) {
                 Ok(()) => Ok(()),
                 Err((err, Some(message))) if self.is_transport_failure_for_ref(&err) => {
@@ -1298,7 +1330,7 @@ impl<T> RemoteActorRef<T> {
         type_hash: u32,
         payload: bytes::Bytes,
     ) -> crate::Result<()> {
-        if let Some(conn) = self.connection_slot.load_full() {
+        if let Some(conn) = self.load_live_connection() {
             return match conn
                 .inner
                 .try_tell_actor_frame_recoverable(actor_id, type_hash, payload)

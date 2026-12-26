@@ -148,7 +148,7 @@ struct HotRouteGroups {
 struct HotRouteEntry {
     next_hop: PeerId,
     destinations: Arc<[PeerId]>,
-    conn: crate::RemoteConnection,
+    conn: Arc<ArcSwapOption<crate::RemoteConnection>>,
 }
 
 struct SubscriberWorker<T> {
@@ -564,7 +564,6 @@ pub struct RoutedPubSub {
     /// Captured once at `install`; never re-derived from the caller.
     runtime: tokio::runtime::Handle,
     registry: Arc<crate::registry::GossipRegistry>,
-    client: crate::GossipClient,
     local_peer_id: PeerId,
     subscribers: ArcSwap<SubscriberMap>,
     borrowed_subscribers: ArcSwap<BorrowedSubscriberMap>,
@@ -588,7 +587,7 @@ pub struct RoutedPubSub {
     interest_state: Arc<Mutex<InterestState>>,
     route_groups: ArcSwap<TopicRouteGroups>,
     hot_route_groups: ArcSwapOption<HotRouteGroups>,
-    conns: ArcSwap<HashMap<PeerId, crate::RemoteConnection>>,
+    conns: ArcSwap<HashMap<PeerId, Arc<ArcSwapOption<crate::RemoteConnection>>>>,
     seen_messages: ShardedSeenMessages,
     counters: PubSubIngressCounters,
     next_sub_id: AtomicU64,
@@ -655,7 +654,6 @@ impl RoutedPubSub {
             weak_self: Weak::clone(weak_self),
             runtime: runtime.clone(),
             local_peer_id: registry.peer_id.clone(),
-            client: crate::GossipClient::from_registry(Arc::clone(&registry)),
             registry,
             subscribers: ArcSwap::from_pointee(HashMap::new()),
             borrowed_subscribers: ArcSwap::from_pointee(HashMap::new()),
@@ -1052,10 +1050,12 @@ impl RoutedPubSub {
                     && hot.topic_key == topic_key
                 {
                     for entry in hot.entries.iter() {
-                        if !entry.conn.is_closed() {
+                        if let Some(conn) = entry.conn.load_full()
+                            && !conn.is_closed()
+                        {
                             self.publish_frame_to_conn(
                                 &entry.next_hop,
-                                &entry.conn,
+                                &conn,
                                 entry.destinations.as_ref(),
                                 topic_key,
                                 type_hash,
@@ -1260,7 +1260,11 @@ impl RoutedPubSub {
                     .load(Ordering::Acquire)
                     == connection_revision
                 && self.last_route_provider_revision.load(Ordering::Acquire) == provider_revision
-                && self.conns.load().values().all(|conn| !conn.is_closed())
+                && self
+                    .conns
+                    .load()
+                    .values()
+                    .all(|slot| slot.load().as_ref().is_some_and(|conn| !conn.is_closed()))
                 // A provider is intentionally re-evaluated on every actual
                 // refresh. Its public trait accepts `&self`, so interior
                 // mutable topology has no revision to wake this loop; the
@@ -1323,6 +1327,7 @@ impl RoutedPubSub {
                 for (next_hop, destinations) in grouped {
                     let cached_live = next_conns
                         .get(&next_hop)
+                        .and_then(|slot| slot.load_full())
                         .map(|conn| {
                             !conn.is_closed()
                                 && conn.instance_id().is_some()
@@ -1337,11 +1342,8 @@ impl RoutedPubSub {
                         routable.insert(next_hop, destinations);
                         continue;
                     }
-                    // Silent pre-check: only call into pool lookup paths
-                    // (which warn on miss inside
-                    // `get_connection_by_peer_id`) when the pool already
-                    // holds a usable connection. `has_connection_by_peer_id`
-                    // is the only non-warning peer-presence test on the pool.
+                    // Silent pre-check: only resolve a peer session slot when
+                    // the pool already holds a usable connection.
                     if !self
                         .registry
                         .connection_pool
@@ -1350,10 +1352,12 @@ impl RoutedPubSub {
                         next_conns.remove(&next_hop);
                         continue;
                     }
-                    if let Some(peer_ref) = self.client.lookup_connected_peer(&next_hop)
-                        && let Some(conn) = peer_ref.connection_ref()
-                    {
-                        next_conns.insert(next_hop.clone(), conn);
+                    let slot = self
+                        .registry
+                        .connection_pool
+                        .peer_live_connection_slot(&next_hop);
+                    if slot.load().as_ref().is_some_and(|conn| !conn.is_closed()) {
+                        next_conns.insert(next_hop.clone(), slot);
                         routable.insert(next_hop, destinations);
                     } else {
                         next_conns.remove(&next_hop);
@@ -1404,7 +1408,7 @@ impl RoutedPubSub {
     fn refresh_hot_route_groups(
         &self,
         routes: &HashMap<TopicKey, Arc<RouteGroups>>,
-        conns: &HashMap<PeerId, crate::RemoteConnection>,
+        conns: &HashMap<PeerId, Arc<ArcSwapOption<crate::RemoteConnection>>>,
     ) {
         if routes.len() == 1
             && let Some((&topic_key, groups)) = routes.iter().next()
@@ -1418,7 +1422,7 @@ impl RoutedPubSub {
                 entries.push(HotRouteEntry {
                     next_hop: next_hop.clone(),
                     destinations: Arc::clone(destinations),
-                    conn: conn.clone(),
+                    conn: Arc::clone(conn),
                 });
             }
             self.hot_route_groups.store(Some(Arc::new(HotRouteGroups {
@@ -1582,22 +1586,32 @@ impl RoutedPubSub {
 
     fn lookup_next_hop_conn(&self, next_hop: &PeerId) -> Result<crate::RemoteConnection> {
         let conns = self.conns.load();
-        if let Some(conn) = conns.get(next_hop)
+        if let Some(slot) = conns.get(next_hop)
+            && let Some(conn) = slot.load_full()
             && !conn.is_closed()
         {
-            return Ok(conn.clone());
+            return Ok((*conn).clone());
         }
         drop(conns);
-        if let Some(peer_ref) = self.client.lookup_connected_peer(next_hop)
-            && let Some(conn) = peer_ref.connection_ref()
-            && !conn.is_closed()
+        if self
+            .registry
+            .connection_pool
+            .has_connection_by_peer_id(next_hop)
         {
-            self.conns.rcu(|current| {
-                let mut next = (**current).clone();
-                next.insert(next_hop.clone(), conn.clone());
-                Arc::new(next)
-            });
-            return Ok(conn);
+            let slot = self
+                .registry
+                .connection_pool
+                .peer_live_connection_slot(next_hop);
+            if let Some(conn) = slot.load_full()
+                && !conn.is_closed()
+            {
+                self.conns.rcu(|current| {
+                    let mut next = (**current).clone();
+                    next.insert(next_hop.clone(), Arc::clone(&slot));
+                    Arc::new(next)
+                });
+                return Ok((*conn).clone());
+            }
         }
         self.counters
             .route_miss_drops
@@ -2530,7 +2544,6 @@ mod tests {
             weak_self: Weak::clone(weak_self),
             runtime,
             local_peer_id: registry.peer_id.clone(),
-            client: crate::GossipClient::from_registry(Arc::clone(&registry)),
             registry,
             subscribers: ArcSwap::from_pointee(HashMap::new()),
             borrowed_subscribers: ArcSwap::from_pointee(HashMap::new()),
@@ -2612,14 +2625,26 @@ mod tests {
             stale_addr,
             stale_conn,
         ));
-        let stale_remote = pubsub
-            .client
-            .lookup_connected_peer(&next_hop)
-            .and_then(|peer| peer.connection_ref())
-            .expect("stale connection is published in the pool");
+        let stale_slot = pubsub
+            .registry
+            .connection_pool
+            .peer_live_connection_slot(&next_hop);
+        assert!(
+            stale_slot
+                .load()
+                .as_ref()
+                .is_some_and(|conn| !conn.is_closed()),
+            "stale connection is published in the peer live slot"
+        );
         let mut cached = HashMap::new();
-        cached.insert(next_hop.clone(), stale_remote);
+        cached.insert(next_hop.clone(), Arc::clone(&stale_slot));
         pubsub.conns.store(Arc::new(cached));
+
+        // Simulate a closed cached slot replaced by a fresh live pool connection.
+        let closed_slot = Arc::new(ArcSwapOption::from(stale_slot.load_full()));
+        let mut stale_cached = HashMap::new();
+        stale_cached.insert(next_hop.clone(), Arc::clone(&closed_slot));
+        pubsub.conns.store(Arc::new(stale_cached));
 
         let live_addr: std::net::SocketAddr = "127.0.0.1:42002".parse().unwrap();
         let (live_conn, _live_stream) = test_pool_connection(live_addr, schema_hash);
@@ -2629,7 +2654,24 @@ mod tests {
             live_conn,
         ));
         stale_stream.force_exit_signal_for_test();
-        assert!(pubsub.conns.load().get(&next_hop).unwrap().is_closed());
+        assert!(
+            pubsub
+                .conns
+                .load()
+                .get(&next_hop)
+                .unwrap()
+                .load()
+                .as_ref()
+                .unwrap()
+                .is_closed()
+        );
+        // Shared PeerSession slot already points to the live replacement.
+        assert!(
+            stale_slot
+                .load()
+                .as_ref()
+                .is_some_and(|conn| !conn.is_closed() && conn.addr == live_addr)
+        );
 
         let resolved = pubsub
             .lookup_next_hop_conn(&next_hop)
@@ -2639,8 +2681,15 @@ mod tests {
             "a closed cached connection must be bypassed"
         );
         assert!(
-            !pubsub.conns.load().get(&next_hop).unwrap().is_closed(),
-            "the closed cache entry must be replaced by the live connection"
+            pubsub
+                .conns
+                .load()
+                .get(&next_hop)
+                .unwrap()
+                .load()
+                .as_ref()
+                .is_some_and(|conn| !conn.is_closed()),
+            "the closed cache entry must be replaced by the live slot"
         );
     }
 

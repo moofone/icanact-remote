@@ -13,7 +13,6 @@
     clippy::question_mark,
     clippy::too_many_arguments,
     clippy::type_complexity,
-    clippy::vec_box,
     reason = "legacy lint debt outside the focused gossip QA fix"
 )]
 

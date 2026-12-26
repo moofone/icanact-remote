@@ -2671,11 +2671,7 @@ pub struct LockFreeStreamHandle {
     stream_gate: Arc<tokio::sync::Semaphore>,
     /// Outbound route bindings for this exact transport instance. The gate
     /// keeps a newly enqueued RouteBind immediately ahead of its first ask.
-    outbound_routes: Arc<crate::route_interning::RouteTable>,
-    /// Committed outbound route slots whose `RouteBind` frame has already been
-    /// enqueued onto `write_queue`. Steady-state concurrent asks read lock-free
-    /// from this map and skip `route_bind_gate`.
-    committed_outbound_routes: Arc<SccHashMap<crate::route_interning::RouteKey, u32>>,
+    outbound_routes: Arc<crate::route_interning::OutboundRouteTable>,
     route_bind_gate: Arc<tokio::sync::Mutex<()>>,
     /// Lock-free write queue for payload writes
     write_queue: Arc<WriteQueue>,
@@ -2985,8 +2981,7 @@ impl LockFreeStreamHandle {
         let streaming_active = Arc::new(AtomicBool::new(false));
         let stream_gate = Arc::new(tokio::sync::Semaphore::new(1));
         let inflight_streaming_replies = Arc::new(AtomicUsize::new(0));
-        let outbound_routes = Arc::new(crate::route_interning::RouteTable::new());
-        let committed_outbound_routes = Arc::new(SccHashMap::default());
+        let outbound_routes = Arc::new(crate::route_interning::OutboundRouteTable::new());
         let route_bind_gate = Arc::new(tokio::sync::Mutex::new(()));
         let flush_pending = Arc::new(AtomicBool::new(false));
         let exit_flag = Arc::new(AtomicBool::new(false));
@@ -3149,7 +3144,6 @@ impl LockFreeStreamHandle {
                 streaming_active,
                 stream_gate,
                 outbound_routes,
-                committed_outbound_routes,
                 route_bind_gate,
                 write_queue,
                 immediate_write_queue,
@@ -3306,6 +3300,7 @@ impl LockFreeStreamHandle {
         let mut direct_ask_payloads: Vec<bytes::Bytes> = Vec::with_capacity(OWNER_BATCH_SIZE);
         let mut inline32_headers: Vec<[u8; 32]> = Vec::with_capacity(OWNER_BATCH_SIZE);
         let mut inline32_payloads: Vec<bytes::Bytes> = Vec::with_capacity(OWNER_BATCH_SIZE);
+        let mut inline32_bytes = 0usize;
         let mut response_batch = ResponseBatch::new(READ_BATCH_LIMIT);
         let mut pending_cmd: Option<WriteCommand> = None;
         let mut pending_immediate_cmd: Option<WriteCommand> = None;
@@ -3881,8 +3876,11 @@ impl LockFreeStreamHandle {
                             } else {
                                 None
                             };
-                            if !matches!(&payload, WritePayload::DirectAskInline { .. })
-                                && (!direct_ask_headers.is_empty() || !inline32_headers.is_empty())
+                            if !matches!(
+                                &payload,
+                                WritePayload::DirectAskInline { .. }
+                                    | WritePayload::HeaderInline32 { .. }
+                            ) && (!direct_ask_headers.is_empty() || !inline32_headers.is_empty())
                             {
                                 let mut flush = Vec::new();
                                 append_fixed_header_payloads(
@@ -4244,9 +4242,18 @@ impl LockFreeStreamHandle {
                                             OrdinaryWriteProgress::Failed => return,
                                         }
                                     }
+                                    if inline32_headers.is_empty() {
+                                        inline32_bytes = 0;
+                                    }
+                                    inline32_bytes = inline32_bytes
+                                        .saturating_add(header.len())
+                                        .saturating_add(payload.len());
                                     inline32_headers.push(header);
                                     inline32_payloads.push(payload);
-                                    if inline32_headers.len() == OWNER_BATCH_SIZE {
+                                    if inline32_headers.len() == OWNER_BATCH_SIZE
+                                        || inline32_bytes >= STREAM_WRITE_SLICE_BYTES
+                                    {
+                                        inline32_bytes = 0;
                                         let mut flush = Vec::new();
                                         append_fixed_header_payloads(
                                             &mut flush,
@@ -6771,14 +6778,10 @@ impl LockFreeStreamHandle {
             actor_id,
             type_hash,
         };
-        // Fast lock-free path (`REMOTE-2`): if `route` has already had its
-        // `RouteBind` frame committed onto the ordered write queue, skip
-        // `route_bind_gate` completely so concurrent steady-state asks do not
-        // serialize across `.await`.
-        if let Some(route_slot) = self
-            .committed_outbound_routes
-            .read_sync(&route, |_, slot| *slot)
-        {
+        // Fast lock-free path: if `route` has already had its `RouteBind`
+        // frame enqueued onto the ordered write queue, skip `route_bind_gate`
+        // completely so concurrent steady-state asks do not serialize across `.await`.
+        if let Some(route_slot) = self.outbound_routes.slot_for(route) {
             let header = crate::framing::try_write_routed_actor_ask_header(
                 correlation_id,
                 route_slot,
@@ -6790,21 +6793,15 @@ impl LockFreeStreamHandle {
         }
 
         // Slow path (first use of this route on this connection): serialize
-        // `RouteBind` allocation + enqueue on `route_bind_gate`. A slot is
-        // published into `committed_outbound_routes` ONLY AFTER `RouteBind`
-        // enqueue returns `Ok(())`, so no concurrent ask can emit a
-        // `RoutedActorAsk` before `RouteBind` enters the ordered write queue,
-        // and cancellation/error rolls back `outbound_routes` via
-        // `UnboundRouteGuard` before dropping `_route_guard`.
+        // slot reservation + `RouteBind` enqueue on `route_bind_gate`. A slot
+        // is inserted into `outbound_routes` ONLY AFTER `RouteBind` enqueue
+        // returns `Ok(())`, making allocation cancel-safe by construction.
         let route_slot = {
             let _route_guard = self.route_bind_gate.lock().await;
-            if let Some(route_slot) = self
-                .committed_outbound_routes
-                .read_sync(&route, |_, slot| *slot)
-            {
+            if let Some(route_slot) = self.outbound_routes.slot_for(route) {
                 route_slot
             } else {
-                let Some((route_slot, needs_bind)) = self.outbound_routes.slot_for(route) else {
+                let Some(route_slot) = self.outbound_routes.reserve_slot() else {
                     drop(_route_guard);
                     // The connection-local slot space is exhausted (either the
                     // MAX_ROUTES_PER_CONNECTION cap, or, vanishingly rarely, the
@@ -6825,26 +6822,10 @@ impl LockFreeStreamHandle {
                         .write_header_and_payload_ask_inline32(header, payload)
                         .await;
                 };
-                if needs_bind {
-                    let bind =
-                        crate::framing::write_route_bind_header(route_slot, actor_id, type_hash);
-                    let mut bind_guard = crate::route_interning::UnboundRouteGuard::new(
-                        self.outbound_routes.as_ref(),
-                        route_slot,
-                        route,
-                    );
-                    if let Err(error) = self
-                        .write_trusted_bytes_control(bytes::Bytes::copy_from_slice(&bind))
-                        .await
-                    {
-                        // guard drops armed -> remove_unbound(route_slot, route)
-                        return Err(error);
-                    }
-                    bind_guard.disarm();
-                }
-                let _ = self
-                    .committed_outbound_routes
-                    .upsert_sync(route, route_slot);
+                let bind = crate::framing::write_route_bind_header(route_slot, actor_id, type_hash);
+                self.write_trusted_bytes_control(bytes::Bytes::copy_from_slice(&bind))
+                    .await?;
+                self.outbound_routes.commit(route, route_slot);
                 route_slot
             }
         };
@@ -8347,14 +8328,16 @@ mod route_interning_tests {
                 .await
                 .is_err()
         );
-        let (_, retry_is_fresh) = writer
-            .outbound_routes
-            .slot_for(crate::route_interning::RouteKey {
-                actor_id: 7,
-                type_hash: 9,
-            })
-            .unwrap();
-        assert!(retry_is_fresh, "failed bind must not publish its route");
+        assert!(
+            writer
+                .outbound_routes
+                .slot_for(crate::route_interning::RouteKey {
+                    actor_id: 7,
+                    type_hash: 9,
+                })
+                .is_none(),
+            "failed bind must not publish its route"
+        );
     }
 
     /// P1: a full route table must fall back to the uncompact `ActorAsk`
@@ -8374,13 +8357,17 @@ mod route_interning_tests {
         );
 
         for i in 0..crate::route_interning::MAX_ROUTES_PER_CONNECTION as u64 {
-            writer
+            let slot = writer
                 .outbound_routes
-                .slot_for(crate::route_interning::RouteKey {
+                .reserve_slot()
+                .expect("table has room until MAX_ROUTES_PER_CONNECTION");
+            writer.outbound_routes.commit(
+                crate::route_interning::RouteKey {
                     actor_id: i,
                     type_hash: 1,
-                })
-                .expect("table has room until MAX_ROUTES_PER_CONNECTION");
+                },
+                slot,
+            );
         }
 
         let result = writer
@@ -8431,13 +8418,17 @@ mod route_interning_tests {
         );
 
         for i in 0..crate::route_interning::MAX_ROUTES_PER_CONNECTION as u64 {
-            writer
+            let slot = writer
                 .outbound_routes
-                .slot_for(crate::route_interning::RouteKey {
+                .reserve_slot()
+                .expect("table has room until MAX_ROUTES_PER_CONNECTION");
+            writer.outbound_routes.commit(
+                crate::route_interning::RouteKey {
                     actor_id: i,
                     type_hash: 1,
-                })
-                .expect("table has room until MAX_ROUTES_PER_CONNECTION");
+                },
+                slot,
+            );
         }
 
         // A known (already-interned) route still uses the compact frame.
@@ -8552,10 +8543,9 @@ mod route_interning_tests {
         // slot_for still needs a bind. Before the fix the route stayed bound
         // (needs_bind == false) and the next ask sent RoutedActorAsk for a slot
         // the peer never learned.
-        let (_, needs_bind) = writer.outbound_routes.slot_for(route).unwrap();
         assert!(
-            needs_bind,
-            "cancelled bind enqueue must roll back the route (R-3)"
+            writer.outbound_routes.slot_for(route).is_none(),
+            "cancelled bind enqueue must not publish the route (R-3)"
         );
 
         // Cleanup: drop the unread peer half so the writer's blocked write
@@ -11600,6 +11590,112 @@ mod qa_r3_writer_duplex_control_tests {
         );
 
         drop(_gate);
+        writer.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn header_inline32_batches_into_single_vectored_write() {
+        struct CountingVectoredIo {
+            writes: Arc<std::sync::Mutex<Vec<usize>>>,
+            received: Arc<std::sync::Mutex<Vec<u8>>>,
+        }
+        impl AsyncRead for CountingVectoredIo {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for CountingVectoredIo {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.writes.lock().unwrap().push(1);
+                self.received.lock().unwrap().extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_write_vectored(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bufs: &[std::io::IoSlice<'_>],
+            ) -> Poll<std::io::Result<usize>> {
+                let mut total = 0usize;
+                let mut non_empty = 0usize;
+                let mut received = self.received.lock().unwrap();
+                for slice in bufs {
+                    if !slice.is_empty() {
+                        non_empty += 1;
+                        received.extend_from_slice(slice);
+                        total += slice.len();
+                    }
+                }
+                self.writes.lock().unwrap().push(non_empty);
+                Poll::Ready(Ok(total))
+            }
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let io = CountingVectoredIo {
+            writes: Arc::clone(&writes),
+            received: Arc::clone(&received),
+        };
+        let (writer, task, _) = LockFreeStreamHandle::new(
+            io,
+            "127.0.0.1:49342".parse().unwrap(),
+            ChannelId::TellAsk,
+            BufferConfig::default(),
+            None,
+            None,
+        );
+
+        let frame_count = 8usize;
+        for i in 0..frame_count {
+            let payload = bytes::Bytes::from(vec![0xABu8; 16]);
+            let header = crate::framing::try_write_actor_ask_header(i as u32, 7, 9, payload.len())
+                .expect("valid ActorAsk 32-byte header");
+            writer
+                .enqueue_write_nonblocking(WritePayload::HeaderInline32 { header, payload })
+                .expect("HeaderInline32 enqueue must succeed");
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if received.lock().unwrap().len() == frame_count * (32 + 16) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all HeaderInline32 frames must be written");
+
+        let batch_sizes = writes.lock().unwrap().clone();
+        assert!(
+            batch_sizes.iter().any(|&chunks| chunks > 2),
+            "consecutive HeaderInline32 frames must coalesce into vectored writes, got chunk counts {batch_sizes:?}"
+        );
+
         writer.shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
