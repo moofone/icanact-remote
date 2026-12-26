@@ -135,6 +135,9 @@ enum ReadyTake {
 /// interference (REMOTE-2/REMOTE-4) and the per-slot registration mutex.
 struct PendingResponseSlot {
     state: PackedSlotState,
+    /// Owning stream-handle `instance_id` (`0` = untagged/legacy), co-located
+    /// with `state` so `cancel_instance` hits a single cache line per slot.
+    owner: AtomicU64,
     response: UnsafeCell<MaybeUninit<CorrelationOutcome>>,
     waker: AtomicWaker,
 }
@@ -177,11 +180,6 @@ pub(crate) struct CorrelationTracker {
     next_id: AtomicU32,
     /// Fixed-size pending responses (boxed to avoid large stack allocations)
     pending: Box<[PendingResponseSlot]>,
-    /// Owning stream-handle `instance_id` for each slot (`0` = untagged/legacy).
-    /// Written with `Release` between `SLOT_RESERVED` and `SLOT_WAITING`, so
-    /// `cancel_instance` cancels only asks sent on a retiring connection
-    /// without touching a surviving sibling's live asks on the shared tracker.
-    slot_owners: Box<[AtomicU64]>,
 }
 
 impl std::fmt::Debug for CorrelationTracker {
@@ -301,15 +299,13 @@ impl CorrelationTracker {
         let mut pending = Vec::with_capacity(PENDING_RESPONSES_SIZE);
         pending.resize_with(PENDING_RESPONSES_SIZE, || PendingResponseSlot {
             state: PackedSlotState::empty(),
+            owner: AtomicU64::new(0),
             response: UnsafeCell::new(MaybeUninit::uninit()),
             waker: AtomicWaker::new(),
         });
-        let mut slot_owners = Vec::with_capacity(PENDING_RESPONSES_SIZE);
-        slot_owners.resize_with(PENDING_RESPONSES_SIZE, || AtomicU64::new(0));
         Arc::new(Self {
             next_id: AtomicU32::new(1),
             pending: pending.into_boxed_slice(),
-            slot_owners: slot_owners.into_boxed_slice(),
         })
     }
 
@@ -369,7 +365,7 @@ impl CorrelationTracker {
                 )
                 .is_ok()
             {
-                self.slot_owners[slot].store(instance_id, Ordering::Release);
+                slot_ref.owner.store(instance_id, Ordering::Release);
                 slot_ref.waker.wake();
                 slot_ref
                     .state
@@ -568,7 +564,7 @@ impl CorrelationTracker {
         if instance_id == 0 {
             return;
         }
-        for (slot, slot_ref) in self.pending.iter().enumerate() {
+        for slot_ref in self.pending.iter() {
             loop {
                 let current = slot_ref.state.load_packed(Ordering::Acquire);
                 let state = unpack_state(current);
@@ -577,7 +573,7 @@ impl CorrelationTracker {
                 }
                 match state {
                     SLOT_WAITING => {
-                        if self.slot_owners[slot].load(Ordering::Acquire) != instance_id {
+                        if slot_ref.owner.load(Ordering::Acquire) != instance_id {
                             break;
                         }
                         if slot_ref
@@ -595,7 +591,7 @@ impl CorrelationTracker {
                         }
                     }
                     SLOT_READY => {
-                        if self.slot_owners[slot].load(Ordering::Acquire) != instance_id {
+                        if slot_ref.owner.load(Ordering::Acquire) != instance_id {
                             break;
                         }
                         let id = unpack_id(current);
@@ -624,7 +620,7 @@ impl CorrelationTracker {
                         // Fast skip if this busy slot doesn't belong to us once
                         // reserved/waiting is stable; otherwise retry briefly.
                         if state != SLOT_RESERVED
-                            && self.slot_owners[slot].load(Ordering::Acquire) != instance_id
+                            && slot_ref.owner.load(Ordering::Acquire) != instance_id
                         {
                             break;
                         }

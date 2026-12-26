@@ -769,7 +769,7 @@ mod disconnect_delivery_tests {
 
         assert_eq!(pool.connections_by_addr.len(), 2);
         assert_eq!(
-            pool.distinct_live_session_count(),
+            pool.connection_count(),
             1,
             "peer_state_addr and ephemeral_addr aliases of one stream must count as 1 live session"
         );

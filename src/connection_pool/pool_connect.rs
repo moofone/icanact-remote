@@ -3840,22 +3840,6 @@ impl<T> ConnectionPool<T> {
         }
     }
 
-    /// Count distinct live connection instances indexed in `connections_by_addr`,
-    /// avoiding double-counting `peer_state_addr` + `ephemeral_addr` aliases of
-    /// the same underlying stream.
-    pub(crate) fn distinct_live_session_count(&self) -> usize {
-        let mut live_instances = std::collections::HashSet::new();
-        self.connections_by_addr.iter_sync(|_, conn| {
-            if conn.has_live_stream()
-                && let Some(handle) = conn.stream_handle.as_ref()
-            {
-                live_instances.insert(handle.instance_id());
-            }
-            true
-        });
-        live_instances.len()
-    }
-
     /// Choose the least-recently-used connection eligible for eviction when
     /// the pool is at capacity.
     ///

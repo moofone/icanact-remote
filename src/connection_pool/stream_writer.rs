@@ -2509,10 +2509,18 @@ impl Drop for StreamIoExitGuard {
 
             if superseded {
                 should_cancel_pending = false;
-                if let Some(correlation) = self.response_correlation.as_ref() {
+                let retired = pool.remove_connection_instance_by_id(peer_addr, expected_instance);
+                let already_cancelled = retired.as_ref().is_some_and(|conn| {
+                    matches!(
+                        (conn.correlation.as_ref(), self.response_correlation.as_ref()),
+                        (Some(a), Some(b)) if Arc::ptr_eq(a, b)
+                    )
+                });
+                if !already_cancelled
+                    && let Some(correlation) = self.response_correlation.as_ref()
+                {
                     correlation.cancel_instance(expected_instance);
                 }
-                let retired = pool.remove_connection_instance_by_id(peer_addr, expected_instance);
                 if retired.is_none() {
                     pool.release_displaced_connection_count(expected_instance);
                 }
@@ -2574,6 +2582,26 @@ impl Drop for StreamIoExitGuard {
         );
         if let Some(correlation) = self.response_correlation.as_ref() {
             correlation.cancel_all();
+        }
+    }
+}
+
+/// Atomically increments `counter` when below `limit`. Shared by per-connection
+/// and fallback streaming-reply admission guards.
+pub(crate) fn try_acquire_bounded_slot(counter: &AtomicUsize, limit: usize) -> bool {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if current >= limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
         }
     }
 }
@@ -7023,6 +7051,45 @@ impl LockFreeStreamHandle {
         })
     }
 
+    /// Variant of [`Self::write_header_and_payload_control_inline_nonblocking`]
+    /// that returns `payload` on closed/shutdown errors so callers can retry on
+    /// a healed connection without cloning `Bytes` on the open hot path.
+    pub(crate) fn try_write_header_inline_recoverable(
+        &self,
+        header: [u8; 16],
+        header_len: u8,
+        payload: bytes::Bytes,
+    ) -> std::result::Result<(), (GossipError, Option<bytes::Bytes>)> {
+        if self.exit_flag.load(Ordering::Acquire) {
+            return Err((GossipError::ConnectionClosed(self.addr), Some(payload)));
+        }
+        if self.shutdown_signal.load(Ordering::Acquire) {
+            return Err((GossipError::Shutdown, Some(payload)));
+        }
+        let wp = WritePayload::HeaderInline {
+            header,
+            header_len,
+            payload,
+        };
+        if let Err(err) = self.reject_oversize_write_payload(&wp) {
+            return Err((err, None));
+        }
+        self.sequence_counter.fetch_add(1, Ordering::Relaxed);
+        match self.write_queue.try_push(WriteCommand::Payload(wp)) {
+            Ok(()) => {
+                self.write_queue.notify_data();
+                Ok(())
+            }
+            Err(WriteTryPushError::Full(_)) => Err((GossipError::WriteQueueFull, None)),
+            Err(WriteTryPushError::Closed(WriteCommand::Payload(
+                WritePayload::HeaderInline { payload, .. },
+            ))) => Err((GossipError::ConnectionClosed(self.addr), Some(payload))),
+            Err(WriteTryPushError::Closed(_) | WriteTryPushError::ClosedDropped) => {
+                Err((GossipError::ConnectionClosed(self.addr), None))
+            }
+        }
+    }
+
     pub async fn write_header_and_payload_control_inline_immediate(
         &self,
         header: [u8; 16],
@@ -7684,25 +7751,11 @@ impl LockFreeStreamHandle {
     pub(crate) fn try_acquire_streaming_reply_guard(
         self: &Arc<Self>,
     ) -> Option<InflightStreamingReplyGuard> {
-        let mut current = self.inflight_streaming_replies.load(Ordering::Acquire);
-        loop {
-            if current >= Self::MAX_INFLIGHT_STREAMING_REPLIES_PER_CONN {
-                return None;
-            }
-            match self.inflight_streaming_replies.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Some(InflightStreamingReplyGuard(Arc::clone(
-                        &self.inflight_streaming_replies,
-                    )));
-                }
-                Err(actual) => current = actual,
-            }
-        }
+        try_acquire_bounded_slot(
+            &self.inflight_streaming_replies,
+            Self::MAX_INFLIGHT_STREAMING_REPLIES_PER_CONN,
+        )
+        .then(|| InflightStreamingReplyGuard(Arc::clone(&self.inflight_streaming_replies)))
     }
 
     /// Stream an owned response using V5 StartData plus zero-copy data chunks.

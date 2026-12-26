@@ -360,9 +360,7 @@ impl<T> ConnectionPool<T> {
         // that is safe to drop. Configured/required peers are never chosen, so
         // a new (often transient/discovered) dial cannot disconnect a live
         // cluster member to fit under the pool cap.
-        if self.connections_by_addr.len() >= max_connections
-            && self.distinct_live_session_count() >= max_connections
-        {
+        if self.connections_by_addr.len() >= max_connections {
             if let Some((oldest_addr, oldest_conn)) = self.select_lru_eviction_victim_instance() {
                 if self.evict_lru_victim_instance(oldest_addr, &oldest_conn) {
                     warn!(addr = %oldest_addr, "removed oldest connection to make room");
