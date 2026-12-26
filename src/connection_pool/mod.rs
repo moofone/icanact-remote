@@ -305,7 +305,11 @@ include!("stream_writer.rs");
 include!("pool_index.rs");
 include!("correlation.rs");
 include!("handle.rs");
-include!("pool_connect.rs");
+include!("pool_connect/conflict.rs");
+include!("pool_connect/session_publish.rs");
+include!("pool_connect/eviction.rs");
+include!("pool_connect/outbound.rs");
+include!("pool_connect/inbound_dispatch.rs");
 
 pub(crate) mod reply_slots;
 
