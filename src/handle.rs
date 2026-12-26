@@ -613,11 +613,24 @@ impl<T> GossipRegistryHandle<T> {
         let conn = conn.and_then(|conn| if conn.is_closed() { None } else { Some(conn) });
 
         // Step 3: Return RemoteActorRef with optional connection AND registry reference (for auto-reconnection)
-        Some(crate::RemoteActorRef::with_registry(
-            location,
-            conn,
-            self.registry.clone(),
-        ))
+        if location.peer_id == self.registry.peer_id {
+            Some(crate::RemoteActorRef::with_registry(
+                location,
+                conn,
+                self.registry.clone(),
+            ))
+        } else {
+            let peer_live_slot = self
+                .registry
+                .connection_pool
+                .peer_live_connection_slot(&location.peer_id);
+            Some(crate::RemoteActorRef::with_peer_slot(
+                location,
+                peer_live_slot,
+                conn,
+                self.registry.clone(),
+            ))
+        }
     }
 
     /// Snapshot the currently-known actor directory as owned `(name, location)` pairs.
@@ -713,9 +726,14 @@ impl<T> GossipRegistryHandle<T> {
         // Create a location for this peer
         let location = crate::RemoteActorLocation::new_with_peer(addr, peer_id.clone());
 
-        // Return a RemoteActorRef linked to this registry
-        Ok(crate::RemoteActorRef::with_registry(
+        // Return a RemoteActorRef linked to this registry and the peer's live slot
+        let peer_live_slot = self
+            .registry
+            .connection_pool
+            .peer_live_connection_slot(peer_id);
+        Ok(crate::RemoteActorRef::with_peer_slot(
             location,
+            peer_live_slot,
             Some(conn),
             self.registry.clone(),
         ))
@@ -1018,13 +1036,6 @@ impl<T> GossipClient<T> {
         }
     }
 
-    pub(crate) fn from_registry(registry: Arc<GossipRegistry>) -> Self {
-        Self {
-            registry,
-            _marker: PhantomData,
-        }
-    }
-
     pub fn lookup_connected_connection(
         &self,
         peer_id: &crate::PeerId,
@@ -1055,8 +1066,13 @@ impl<T> GossipClient<T> {
             .get_connected_connection_to_peer(peer_id)?;
         let addr = conn.addr;
         let location = crate::RemoteActorLocation::new_with_peer(addr, peer_id.clone());
-        Some(crate::RemoteActorRef::with_registry(
+        let peer_live_slot = self
+            .registry
+            .connection_pool
+            .peer_live_connection_slot(peer_id);
+        Some(crate::RemoteActorRef::with_peer_slot(
             location,
+            peer_live_slot,
             Some(conn),
             Arc::clone(&self.registry),
         ))
@@ -1093,8 +1109,13 @@ impl<T> GossipClient<T> {
         let addr = conn.addr;
 
         let location = crate::RemoteActorLocation::new_with_peer(addr, peer_id.clone());
-        Ok(crate::RemoteActorRef::with_registry(
+        let peer_live_slot = self
+            .registry
+            .connection_pool
+            .peer_live_connection_slot(peer_id);
+        Ok(crate::RemoteActorRef::with_peer_slot(
             location,
+            peer_live_slot,
             Some(conn),
             Arc::clone(&self.registry),
         ))

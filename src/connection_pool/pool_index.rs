@@ -79,6 +79,11 @@ struct PeerSession {
     required_peer: AtomicBool,
     correlation: Arc<CorrelationTracker>,
     current_connection: ArcSwapOption<LockFreeConnection>,
+    /// Shared per-`PeerId` live `RemoteConnection` slot observed lock-free by
+    /// peer-keyed `RemoteActorRef`s and `RoutedPubSub`. Always `None` when
+    /// `current_connection` is cleared or lacks a live stream so it never
+    /// retains an extra `correlation` strong count across idle eviction.
+    live_remote_connection: Arc<ArcSwapOption<crate::RemoteConnection>>,
     /// Consecutive consumer-classified streak-timeouts for this peer. Lives on
     /// the session (which survives reconnects) so the streak is genuinely
     /// per-peer. Reset on a successful ask or on eviction.
@@ -283,6 +288,7 @@ impl PeerSession {
             required_peer: AtomicBool::new(false),
             correlation: CorrelationTracker::new(),
             current_connection: ArcSwapOption::empty(),
+            live_remote_connection: Arc::new(ArcSwapOption::empty()),
             control_mutation: std::sync::Mutex::new(()),
             consecutive_ask_timeouts: AtomicU8::new(0),
             outbound_dial_retry: OutboundDialRetry::new(),
@@ -365,17 +371,50 @@ impl PeerSession {
         self.required_peer.load(Ordering::Acquire)
     }
 
+    fn live_remote_connection_slot(&self) -> Arc<ArcSwapOption<crate::RemoteConnection>> {
+        Arc::clone(&self.live_remote_connection)
+    }
+
+    fn sync_live_remote_connection(&self, connection: Option<&Arc<LockFreeConnection>>) {
+        let live = connection.and_then(|conn| {
+            if !conn.has_live_stream() {
+                return None;
+            }
+            let stream_handle = conn.stream_handle.as_ref()?;
+            Some(Arc::new(crate::RemoteConnection::from_handle(
+                crate::connection_pool::ConnectionHandle::new_stream(
+                    conn.addr,
+                    conn.direction,
+                    Arc::clone(stream_handle),
+                    Arc::clone(&self.correlation),
+                )
+                .with_remote_boot_id(conn.remote_boot_id),
+            )))
+        });
+        self.live_remote_connection.store(live);
+    }
+
     fn current_connection(&self) -> Option<Arc<LockFreeConnection>> {
         self.current_connection.load_full()
     }
 
     fn set_current_connection(&self, connection: Option<Arc<LockFreeConnection>>) {
         let _guard = self.control_mutation.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.current_connection.store(connection);
+        match connection {
+            Some(conn) => {
+                self.current_connection.store(Some(Arc::clone(&conn)));
+                self.sync_live_remote_connection(Some(&conn));
+            }
+            None => {
+                self.live_remote_connection.store(None);
+                self.current_connection.store(None);
+            }
+        }
     }
 
     fn take_current_connection(&self) -> Option<Arc<LockFreeConnection>> {
         let _guard = self.control_mutation.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.live_remote_connection.store(None);
         self.current_connection.swap(None)
     }
 
@@ -395,7 +434,11 @@ impl PeerSession {
     fn compare_and_clear_current_connection(&self, expected: &Arc<LockFreeConnection>) -> bool {
         let _guard = self.control_mutation.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let previous = self.current_connection.compare_and_swap(expected, None);
-        matches!(&*previous, Some(prev) if Arc::ptr_eq(prev, expected))
+        let matched = matches!(&*previous, Some(prev) if Arc::ptr_eq(prev, expected));
+        if matched {
+            self.live_remote_connection.store(None);
+        }
+        matched
     }
 
     /// Like [`Self::compare_and_clear_current_connection`], but exposes what
@@ -419,6 +462,7 @@ impl PeerSession {
         let _guard = self.control_mutation.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let previous = self.current_connection.compare_and_swap(expected, None);
         if matches!(&*previous, Some(prev) if Arc::ptr_eq(prev, expected)) {
+            self.live_remote_connection.store(None);
             Ok(())
         } else {
             Err((*previous).clone())
@@ -451,13 +495,14 @@ impl PeerSession {
         let expected_owned: Option<Arc<LockFreeConnection>> = expected.cloned();
         let previous = self
             .current_connection
-            .compare_and_swap(&expected_owned, Some(new));
+            .compare_and_swap(&expected_owned, Some(Arc::clone(&new)));
         let matched = match (&expected_owned, &*previous) {
             (None, None) => true,
             (Some(exp), Some(prev)) => Arc::ptr_eq(exp, prev),
             _ => false,
         };
         if matched {
+            self.sync_live_remote_connection(Some(&new));
             Ok(())
         } else {
             Err((*previous).clone())

@@ -912,82 +912,39 @@ pub(crate) fn eof_in_length_prefix(prefix_bytes_read: usize) -> GossipError {
 /// actually arrive, defeating 4-byte-header allocation amplification.
 const INCREMENTAL_READ_INITIAL_CAP: usize = 64 * 1024;
 
-struct IncrementalAlignedBuffer {
-    buffer: crate::aligned::AlignedBuffer,
-    pool: Arc<crate::AlignedBytesPool>,
-}
-
-impl Drop for IncrementalAlignedBuffer {
-    fn drop(&mut self) {
-        if self.buffer.capacity() > 0 {
-            let buffer = std::mem::take(&mut self.buffer);
-            self.pool.return_buffer(buffer);
-        }
-    }
-}
-
-enum ReadBodyBuffer {
-    Direct(crate::PooledAlignedBuffer),
-    Incremental(IncrementalAlignedBuffer),
-}
+struct ReadBodyBuffer(crate::PooledAlignedBuffer);
 
 impl ReadBodyBuffer {
     fn new(total_len: usize, pool: Arc<crate::AlignedBytesPool>) -> Self {
-        if total_len <= INCREMENTAL_READ_INITIAL_CAP {
-            Self::Direct(crate::PooledAlignedBuffer::with_len(total_len, pool))
-        } else {
-            let initial_len = INCREMENTAL_READ_INITIAL_CAP.min(total_len);
-            let mut buffer = pool.get_buffer(initial_len);
-            if buffer.len() != initial_len {
-                buffer.resize(initial_len, 0);
-            }
-            Self::Incremental(IncrementalAlignedBuffer { buffer, pool })
-        }
+        let initial_len = INCREMENTAL_READ_INITIAL_CAP.min(total_len);
+        Self(crate::PooledAlignedBuffer::with_len(initial_len, pool))
     }
 
     fn ensure_len_for_read(&mut self, offset: usize, total_len: usize) {
-        if let Self::Incremental(inc) = self
-            && offset >= inc.buffer.len()
-            && inc.buffer.len() < total_len
-        {
-            let doubled = inc
-                .buffer
-                .len()
+        let current_len = self.0.as_ref().len();
+        if offset >= current_len && current_len < total_len {
+            let doubled = current_len
                 .saturating_mul(2)
                 .max(INCREMENTAL_READ_INITIAL_CAP);
             let next_len = doubled
                 .min(total_len)
                 .max(offset.saturating_add(1).min(total_len));
-            inc.buffer.resize(next_len, 0);
+            self.0.grow_to(next_len);
         }
     }
 
     fn as_mut_slice(&mut self) -> &mut [u8] {
-        match self {
-            Self::Direct(buf) => buf.as_mut_slice(),
-            Self::Incremental(inc) => inc.buffer.as_mut_slice(),
-        }
+        self.0.as_mut_slice()
     }
 
     fn into_pooled(self) -> crate::PooledAlignedBuffer {
-        match self {
-            Self::Direct(buf) => buf,
-            Self::Incremental(inc) => {
-                let pooled =
-                    crate::PooledAlignedBuffer::from_slice(inc.buffer.as_ref(), inc.pool.clone());
-                drop(inc);
-                pooled
-            }
-        }
+        self.0
     }
 }
 
 impl AsRef<[u8]> for ReadBodyBuffer {
     fn as_ref(&self) -> &[u8] {
-        match self {
-            Self::Direct(buf) => buf.as_ref(),
-            Self::Incremental(inc) => inc.buffer.as_ref(),
-        }
+        self.0.as_ref()
     }
 }
 

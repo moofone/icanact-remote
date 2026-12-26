@@ -1,12 +1,11 @@
 use crate::{GossipError, Result};
 use bytes::{Buf, Bytes};
 use crossbeam_queue::ArrayQueue;
-use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const SERIALIZER_POOL_SIZE: usize = 64;
+const SERIALIZER_POOL_SIZE: usize = 128;
 const MAX_POOLED_BUFFER_CAPACITY: usize = 1024 * 1024; // 1MB
 const MAX_POOLED_ARENA_CAPACITY: usize = 1024 * 1024; // 1MB
 const BYTE_PAYLOAD_POOL_SIZE: usize = 4096;
@@ -44,14 +43,10 @@ impl SerializerCtx {
     }
 }
 
-thread_local! {
-    static SERIALIZER_POOL: RefCell<Vec<Box<SerializerCtx>>> = RefCell::new({
-        let mut pool = Vec::with_capacity(SERIALIZER_POOL_SIZE);
-        for _ in 0..SERIALIZER_POOL_SIZE {
-            pool.push(Box::new(SerializerCtx::new()));
-        }
-        pool
-    });
+static SERIALIZER_POOL: OnceLock<ArrayQueue<Box<SerializerCtx>>> = OnceLock::new();
+
+fn serializer_pool() -> &'static ArrayQueue<Box<SerializerCtx>> {
+    SERIALIZER_POOL.get_or_init(|| ArrayQueue::new(SERIALIZER_POOL_SIZE))
 }
 
 struct BytePayloadPool {
@@ -197,11 +192,9 @@ pub fn oversize_byte_pool_checkouts() -> usize {
 }
 
 fn acquire_ctx() -> Box<SerializerCtx> {
-    SERIALIZER_POOL.with(|pool| {
-        pool.borrow_mut()
-            .pop()
-            .unwrap_or_else(|| Box::new(SerializerCtx::new()))
-    })
+    serializer_pool()
+        .pop()
+        .unwrap_or_else(|| Box::new(SerializerCtx::new()))
 }
 
 fn release_ctx(mut ctx: Box<SerializerCtx>) {
@@ -215,12 +208,7 @@ fn release_ctx(mut ctx: Box<SerializerCtx>) {
         ctx.arena.shrink();
     }
 
-    SERIALIZER_POOL.with(|pool| {
-        let mut guard = pool.borrow_mut();
-        if guard.len() < SERIALIZER_POOL_SIZE {
-            guard.push(ctx);
-        }
-    });
+    let _ = serializer_pool().push(ctx);
 }
 
 fn try_acquire_byte_buffer(min_capacity: usize) -> Option<Vec<u8>> {
@@ -331,6 +319,67 @@ mod qa_pool_review {
         payload.advance(3);
         let bytes = payload.into_remaining_bytes();
         assert_eq!(&bytes[..], &[4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn serializer_pool_is_cross_thread_and_zero_copy() {
+        #[derive(
+            rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq,
+        )]
+        struct Msg(Vec<u8>);
+        impl WireType for Msg {
+            const TYPE_HASH: u64 = 0xA1B2_C3D4_E5F6_0718;
+            const TYPE_NAME: &'static str = "test.serializer_pool_cross_thread";
+        }
+
+        let payload = encode_typed_pooled(&Msg(vec![0x5Au8; 64])).unwrap();
+        let raw_ptr = match payload.inner.as_ref() {
+            Some(PooledPayloadInner::Serializer(ctx)) => ctx.writer.as_ptr(),
+            _ => unreachable!("encode_typed_pooled must return Serializer inner"),
+        };
+
+        // Move to another thread, convert to Bytes with zero copy, verify same backing ptr,
+        // then drop so the context returns to the shared process-wide pool.
+        let ptr_addr = raw_ptr as usize;
+        let bytes = std::thread::spawn(move || {
+            let bytes = payload.into_remaining_bytes();
+            assert_eq!(bytes.as_ptr() as usize, ptr_addr);
+            bytes
+        })
+        .join()
+        .unwrap();
+
+        let archived =
+            rkyv::access::<<Msg as rkyv::Archive>::Archived, rkyv::rancor::Error>(&bytes)
+                .expect("zero-copy Bytes from SerializerCtx must be valid archived payload");
+        assert_eq!(archived.0.as_slice(), &[0x5Au8; 64]);
+        assert_eq!(bytes.as_ptr() as usize, ptr_addr);
+        drop(bytes);
+
+        // Next checkout on a different thread must be able to reuse the pooled context.
+        let reused = std::thread::spawn(move || {
+            let mut seen = false;
+            let mut held = Vec::new();
+            for _ in 0..SERIALIZER_POOL_SIZE {
+                let ctx = acquire_ctx();
+                if ctx.writer.as_ptr() as usize == ptr_addr {
+                    seen = true;
+                    held.push(ctx);
+                    break;
+                }
+                held.push(ctx);
+            }
+            for ctx in held {
+                release_ctx(ctx);
+            }
+            seen
+        })
+        .join()
+        .unwrap();
+        assert!(
+            reused,
+            "dropped Bytes from PooledSerializerOwner must return SerializerCtx to the shared pool"
+        );
     }
 
     #[test]
@@ -494,6 +543,27 @@ impl Drop for PooledByteVecOwner {
     }
 }
 
+/// Owner for `Bytes::from_owner` that returns its serializer context to the
+/// process-wide pool on drop.
+struct PooledSerializerOwner(Option<Box<SerializerCtx>>);
+
+impl AsRef<[u8]> for PooledSerializerOwner {
+    fn as_ref(&self) -> &[u8] {
+        self.0
+            .as_deref()
+            .map(|ctx| ctx.writer.as_slice())
+            .unwrap_or(&[])
+    }
+}
+
+impl Drop for PooledSerializerOwner {
+    fn drop(&mut self) {
+        if let Some(ctx) = self.0.take() {
+            release_ctx(ctx);
+        }
+    }
+}
+
 /// Pooled payload that implements bytes::Buf without copying.
 pub struct PooledPayload {
     inner: Option<PooledPayloadInner>,
@@ -547,9 +617,14 @@ impl PooledPayload {
                 }
             }
             Some(PooledPayloadInner::Serializer(ctx)) => {
-                let bytes = Bytes::copy_from_slice(&ctx.writer[pos..len]);
-                release_ctx(ctx);
-                bytes
+                let total_len = ctx.writer.len();
+                debug_assert!(len <= total_len && pos <= len);
+                let bytes = Bytes::from_owner(PooledSerializerOwner(Some(ctx)));
+                if pos == 0 && len == total_len {
+                    bytes
+                } else {
+                    bytes.slice(pos..len)
+                }
             }
             None => Bytes::new(),
         }
@@ -981,24 +1056,18 @@ impl<T> ArchivedBytes<T> {
 
 impl<T> ArchivedBytes<T>
 where
-    T: WireType + rkyv::Archive,
-    for<'a> T::Archived: rkyv::Portable
-        + rkyv::bytecheck::CheckBytes<
-            rkyv::rancor::Strategy<
-                rkyv::validation::Validator<
-                    rkyv::validation::archive::ArchiveValidator<'a>,
-                    rkyv::validation::shared::SharedValidator,
-                >,
-                rkyv::rancor::Error,
-            >,
-        >,
+    T: rkyv::Archive,
+    T::Archived: rkyv::Portable,
 {
-    /// Access the archived payload with validation.
+    /// Access the archived payload validated at construction time.
     pub fn archived(&self) -> Result<&<T as rkyv::Archive>::Archived> {
-        Ok(rkyv::access::<
-            <T as rkyv::Archive>::Archived,
-            rkyv::rancor::Error,
-        >(self.as_bytes())?)
+        // SAFETY: `decode_typed_archived` is the sole constructor of
+        // `ArchivedBytes<T>`. It validates `T::TYPE_HASH`, alignment for
+        // `T::Archived`, and full `rkyv::access` bytecheck over
+        // `self.bytes[self.offset..]` before constructing this wrapper.
+        // `self.bytes` is an immutable `Bytes` buffer whose backing memory
+        // address and contents remain stable for the lifetime of `self`.
+        Ok(unsafe { rkyv::access_unchecked::<<T as rkyv::Archive>::Archived>(self.as_bytes()) })
     }
 }
 
