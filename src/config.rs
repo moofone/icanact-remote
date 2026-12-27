@@ -35,8 +35,11 @@ pub const DEFAULT_ASK_WINDOW: usize = 128;
 /// each other with a clean "schema hash mismatch" rejection -- rather than
 /// half-speaking two incompatible dialects of the same frame kinds. This is
 /// a flag-day cutover: every node in the fleet must upgrade together.
+///
+/// v4: `ActorClaimStamp` replaced `VectorClock` in the archived registry
+/// records (#270). Change this string with every change to an archived layout.
 pub const DEFAULT_SCHEMA_HASH: u64 =
-    crate::typed::fnv1a_hash("icanact-remote/v3/actor-stream-frame-schema/v3-boot-id");
+    crate::typed::fnv1a_hash("icanact-remote/v3/actor-stream-frame-schema/v4-claim-stamp");
 
 /// Default cap on simultaneous in-flight (post-accept, pre-identified) inbound
 /// handshakes. Bounds half-open inbound tasks.
