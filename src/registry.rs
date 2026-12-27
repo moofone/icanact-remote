@@ -12509,6 +12509,7 @@ impl<T: 'static> GossipRegistry<T> {
 
         let mut new_actors = 0;
         let mut updated_actors = 0;
+        let mut removed_actors = 0;
         let mut peer_actors = std::collections::HashSet::new();
 
         // Collect wire candidates outside the lock; validate current state while applying.
@@ -12858,6 +12859,7 @@ impl<T: 'static> GossipRegistry<T> {
                     .remove_sync(actor_name.as_str())
                     .is_some()
                 {
+                    removed_actors += 1;
                     gossip_state.release_actor_admission(actor_name);
                     pubsub_actors_changed |= crate::pubsub::is_interest_actor_name(actor_name);
                     info!(
@@ -12927,7 +12929,7 @@ impl<T: 'static> GossipRegistry<T> {
             }
         }
 
-        if new_actors + updated_actors > 0 || pubsub_actors_changed {
+        if new_actors + updated_actors + removed_actors > 0 {
             self.actor_state
                 .mark_routing_changed_with_pubsub(pubsub_actors_changed);
         }
