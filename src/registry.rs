@@ -6852,6 +6852,10 @@ impl<T: 'static> GossipRegistry<T> {
 
             let pool = &self.connection_pool;
             pool.set_discovered_peer_addr(&peer_id, peer_addr);
+            // Retiring a socket erases this route while the ownership stands,
+            // and the owner does not publish an unchanged one again. Fill the
+            // gap, or the reindex below refuses the address from then on.
+            let _ = pool.addr_to_peer_id.insert_sync(peer_addr, peer_id.clone());
             pool.reindex_connection_addr(&peer_id, peer_addr);
         }
         drop(gossip_state);

@@ -9,6 +9,7 @@ use tokio::time::sleep;
 
 mod qa_connect_publication;
 mod qa_nack_capacity;
+mod qa_simultaneous_dial_address;
 mod qa_terminal_close;
 
 struct TestActor;
