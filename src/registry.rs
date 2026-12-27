@@ -29870,6 +29870,193 @@ mod tests {
         );
     }
 
+    /// What one owner says about a name, sent by `sender`.
+    fn news(sender: &KeyPair, change: RegistryChange) -> RegistryDelta {
+        RegistryDelta {
+            since_sequence: 0,
+            current_sequence: 1,
+            changes: vec![change],
+            sender_peer_id: sender.peer_id(),
+            wall_clock_time: 0,
+            precise_timing_nanos: 0,
+        }
+    }
+
+    fn claim(owner: &KeyPair, name: &str, time: u64) -> RemoteActorLocation {
+        let mut location = RemoteActorLocation::new_with_peer(test_addr(9270), owner.peer_id());
+        location.sign_claim(owner, name, time, [1; 16], time);
+        location
+    }
+
+    fn claimed(owner: &KeyPair, name: &str, time: u64) -> RegistryChange {
+        RegistryChange::ActorAdded {
+            name: name.to_owned(),
+            location: claim(owner, name, time),
+            priority: RegistrationPriority::Normal,
+        }
+    }
+
+    fn withdrawn(owner: &KeyPair, name: &str, time: u64) -> RegistryChange {
+        RegistryChange::ActorRemoved {
+            name: name.to_owned(),
+            claim_stamp: crate::ActorClaimStamp::sign_remove(owner, name, time, [1; 16], time),
+            removing_node_id: owner.peer_id().to_node_id(),
+            priority: RegistrationPriority::Normal,
+        }
+    }
+
+    /// All orders of the news of two owners, that of each in the order it was sent.
+    fn orders(old: &[RegistryDelta], new: &[RegistryDelta]) -> Vec<Vec<RegistryDelta>> {
+        if old.is_empty() && new.is_empty() {
+            return vec![Vec::new()];
+        }
+        let mut all = Vec::new();
+        for (first, old, new) in [
+            (old.first(), old.get(1..).unwrap_or_default(), new),
+            (new.first(), old, new.get(1..).unwrap_or_default()),
+        ] {
+            for mut order in first.map_or(Vec::new(), |_| orders(old, new)) {
+                order.insert(0, first.expect("news").clone());
+                all.push(order);
+            }
+        }
+        all
+    }
+
+    /// The old owner claims its name once more before it withdraws it, and the new owner
+    /// answers with a new claim. The two are heard over different connections.
+    #[tokio::test]
+    async fn a_withdrawal_hides_no_claim_of_another_owner_in_any_order() {
+        let name = "actor.two-owners";
+        let old = KeyPair::new_for_testing("two-owners-old");
+        let new = KeyPair::new_for_testing("two-owners-new");
+        let of_old = [
+            news(&old, claimed(&old, name, 100)),
+            news(&old, claimed(&old, name, 300)),
+            news(&old, withdrawn(&old, name, 500)),
+        ];
+        let of_new = [
+            news(&new, claimed(&new, name, 200)),
+            news(&new, claimed(&new, name, 400)),
+        ];
+        let orders = orders(&of_old, &of_new);
+        assert_eq!(orders.len(), 10);
+        for (n, order) in orders.into_iter().enumerate() {
+            let reg = GossipRegistry::<()>::new(test_addr(7270), test_config());
+            for delta in order {
+                reg.apply_delta(delta).await.unwrap();
+            }
+            let found = read_known_actor(&reg, name).map(|location| location.peer_id);
+            assert_eq!(found, Some(new.peer_id()), "order {n}");
+        }
+    }
+
+    /// The old owner's last claim replaced that of the new owner, who never heard of it.
+    /// The new owner's claim counts when that owner sends it again. The old owner's claims
+    /// stay withdrawn all the same.
+    #[tokio::test]
+    async fn an_owner_is_found_again_by_its_older_claim() {
+        let name = "actor.older-claim";
+        let old = KeyPair::new_for_testing("older-claim-old");
+        let new = KeyPair::new_for_testing("older-claim-new");
+        let relay = KeyPair::new_for_testing("older-claim-relay");
+        for (by_full_sync, signed) in [(false, true), (true, true), (false, false), (true, false)] {
+            let what = format!("full sync {by_full_sync}, signed {signed}");
+            let reg = GossipRegistry::<()>::new(test_addr(7271), test_config());
+            let mut location = claim(&new, name, 200);
+            if !signed {
+                location.claim_stamp.signature = [0; 64];
+            }
+            let again = RegistryChange::ActorAdded {
+                name: name.to_owned(),
+                location: location.clone(),
+                priority: RegistrationPriority::Normal,
+            };
+            for delta in [
+                news(&new, again.clone()),
+                news(&old, claimed(&old, name, 300)),
+                news(&old, withdrawn(&old, name, 500)),
+            ] {
+                reg.apply_delta(delta).await.unwrap();
+            }
+            assert!(read_known_actor(&reg, name).is_none(), "{what}");
+
+            if by_full_sync {
+                let local = HashMap::from([(name.to_owned(), location)]);
+                reg.merge_full_sync(local, HashMap::new(), new.peer_id(), test_addr(7272), 1, 0)
+                    .await;
+            } else {
+                reg.apply_delta(news(&new, again)).await.unwrap();
+            }
+            let owner = || read_known_actor(&reg, name).map(|location| location.peer_id);
+            assert_eq!(owner(), Some(new.peer_id()), "{what}");
+
+            for sender in [&relay, &old] {
+                reg.apply_delta(news(sender, claimed(&old, name, 300)))
+                    .await
+                    .unwrap();
+                assert_eq!(owner(), Some(new.peer_id()), "{what}: a withdrawn claim");
+            }
+        }
+    }
+
+    /// One withdrawal is kept for each name. After it a relay may still repeat an older
+    /// claim that its owner has withdrawn long ago, or that of an owner that is gone.
+    #[tokio::test]
+    async fn a_relayed_older_claim_of_another_owner_stays_refused() {
+        let name = "actor.relayed-older-claim";
+        let first = KeyPair::new_for_testing("relayed-older-claim-first");
+        let last = KeyPair::new_for_testing("relayed-older-claim-last");
+        let relay = KeyPair::new_for_testing("relayed-older-claim-relay");
+        let reg = GossipRegistry::<()>::new(test_addr(7273), test_config());
+        for delta in [
+            news(&first, claimed(&first, name, 100)),
+            news(&first, withdrawn(&first, name, 200)),
+            news(&last, claimed(&last, name, 300)),
+            news(&last, withdrawn(&last, name, 500)),
+            news(&relay, claimed(&first, name, 100)),
+        ] {
+            reg.apply_delta(delta).await.unwrap();
+        }
+        assert!(read_known_actor(&reg, name).is_none(), "by a delta");
+        let known = HashMap::from([(name.to_owned(), claim(&first, name, 100))]);
+        reg.merge_full_sync(HashMap::new(), known, relay.peer_id(), test_addr(7274), 1, 0)
+            .await;
+        assert!(read_known_actor(&reg, name).is_none(), "by a full sync");
+    }
+
+    /// The withdrawal of the old owner says nothing about how the new one is lost: after a
+    /// short interruption the same claim counts again.
+    #[tokio::test]
+    async fn a_kept_withdrawal_does_not_make_a_reaped_owner_unregistered() {
+        let name = "actor.reaped-new-owner";
+        let old = KeyPair::new_for_testing("reaped-new-owner-old");
+        let new = KeyPair::new_for_testing("reaped-new-owner-new");
+        let observer = KeyPair::new_for_testing("reaped-new-owner-observer");
+        let reg = GossipRegistry::<()>::new(test_addr(7275), test_config());
+        let stamp = claim(&new, name, 200).claim_stamp;
+        let reaped = RegistryChange::ActorRemoved {
+            name: name.to_owned(),
+            claim_stamp: crate::ActorClaimStamp::unsigned_peer_death(
+                stamp.owner_node_id,
+                stamp.wall_time_ns,
+                stamp.boot_id,
+                stamp.seq,
+            ),
+            removing_node_id: observer.peer_id().to_node_id(),
+            priority: RegistrationPriority::Normal,
+        };
+        for (delta, is_known) in [
+            (news(&old, withdrawn(&old, name, 500)), false),
+            (news(&new, claimed(&new, name, 200)), true),
+            (news(&observer, reaped), false),
+            (news(&new, claimed(&new, name, 200)), true),
+        ] {
+            reg.apply_delta(delta).await.unwrap();
+            assert_eq!(read_known_actor(&reg, name).is_some(), is_known);
+        }
+    }
+
     #[tokio::test]
     async fn merge_full_sync_respects_actor_tombstones() {
         let reg = GossipRegistry::<()>::new(test_addr(7053), test_config());
