@@ -9654,7 +9654,7 @@ impl<T: 'static> GossipRegistry<T> {
                             sender_actors.remove(&name);
                             peer_actor_names_changed.insert(name.clone());
                             applied_count += 1;
-                            let _ = self.actor_state.removed_actors.upsert_sync(
+                            self.record_removal(
                                 name,
                                 RemovedActorTombstone::with_kind_owner_and_epoch(
                                     removal_stamp,
@@ -10840,6 +10840,22 @@ impl<T: 'static> GossipRegistry<T> {
         best_live.or(best_healthy)
     }
 
+    /// Keep the tombstone of a live claim that ended. One is kept for each name: of two
+    /// owners' the newer one, as it refuses the relayed claims of both.
+    fn record_removal(&self, name: String, tombstone: RemovedActorTombstone) {
+        let kept = self
+            .actor_state
+            .removed_actors
+            .read_sync(name.as_str(), |_, kept| {
+                kept.owner_node_id.is_some()
+                    && kept.owner_node_id != tombstone.owner_node_id
+                    && kept.claim_stamp.ordering_key() > tombstone.claim_stamp.ordering_key()
+            });
+        if kept != Some(true) {
+            let _ = self.actor_state.removed_actors.upsert_sync(name, tombstone);
+        }
+    }
+
     fn current_actor_upsert_plan(
         &self,
         name: &str,
@@ -11244,7 +11260,7 @@ impl<T: 'static> GossipRegistry<T> {
                                 location.claim_stamp.boot_id,
                                 location.claim_stamp.seq,
                             );
-                            let _ = self.actor_state.removed_actors.upsert_sync(
+                            self.record_removal(
                                 actor_name.clone(),
                                 RemovedActorTombstone::new_with_owner(
                                     removal_stamp,
@@ -13996,7 +14012,7 @@ impl<T: 'static> GossipRegistry<T> {
                                         location.claim_stamp.boot_id,
                                         location.claim_stamp.seq,
                                     );
-                                    let _ = self.actor_state.removed_actors.upsert_sync(
+                                    self.record_removal(
                                         actor_name.clone(),
                                         RemovedActorTombstone::new_with_owner(
                                             removal_stamp,
@@ -30089,7 +30105,12 @@ mod tests {
         let new = KeyPair::new_for_testing("next-owner-ends-new");
         let observer = KeyPair::new_for_testing("next-owner-ends-observer");
         let addr = test_addr(7277);
-        for end in ["withdrawn", "seen dead by another", "seen dead", "session closed"] {
+        for end in [
+            "withdrawn",
+            "seen dead by another",
+            "seen dead",
+            "session closed",
+        ] {
             for by_full_sync in [false, true] {
                 let what = format!("{end}, full sync {by_full_sync}");
                 let mut config = test_config();
