@@ -8578,7 +8578,7 @@ impl<T: 'static> GossipRegistry<T> {
             let mut gossip_state = self.gossip_state.lock().await;
             gossip_state.release_actor_admission(&name);
         }
-        self.register_actor_with_priority(name, location, RegistrationPriority::Normal)
+        self.register_actor_with_priority(name, location, RegistrationPriority::Immediate)
             .await
     }
 
