@@ -30186,6 +30186,29 @@ mod tests {
         }
     }
 
+    /// Who follows the directory hears of a name that a full sync removes as of one that it
+    /// adds, and of nothing when it changes nothing.
+    #[tokio::test]
+    async fn a_name_that_a_full_sync_removes_is_announced() {
+        let name = "actor.omitted";
+        let owner = KeyPair::new_for_testing("omitted-owner");
+        let reg = GossipRegistry::<()>::new(test_addr(7279), test_config());
+        let names = HashMap::from([(name.to_owned(), claim(&owner, name, 100))]);
+        for (names, is_known, is_change) in [
+            (names, true, true),
+            (HashMap::new(), false, true),
+            (HashMap::new(), false, false),
+        ] {
+            let before = reg.actor_directory_revision();
+            let from = test_addr(7280);
+            reg.merge_full_sync(names, HashMap::new(), owner.peer_id(), from, 1, 0)
+                .await;
+            assert_eq!(read_known_actor(&reg, name).is_some(), is_known);
+            let is_announced = reg.actor_directory_revision() != before;
+            assert_eq!(is_announced, is_change, "known: {is_known}");
+        }
+    }
+
     #[tokio::test]
     async fn merge_full_sync_respects_actor_tombstones() {
         let reg = GossipRegistry::<()>::new(test_addr(7053), test_config());
