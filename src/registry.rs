@@ -30079,6 +30079,92 @@ mod tests {
         }
     }
 
+    /// The new owner lives by a claim that is older than the old owner's withdrawal. However
+    /// the new owner ends, the claim that the old one withdrew stays withdrawn, and the new
+    /// owner is found again as soon as it says so itself.
+    #[tokio::test]
+    async fn a_withdrawn_claim_stays_withdrawn_however_the_next_owner_ends() {
+        let name = "actor.next-owner-ends";
+        let old = KeyPair::new_for_testing("next-owner-ends-old");
+        let new = KeyPair::new_for_testing("next-owner-ends-new");
+        let observer = KeyPair::new_for_testing("next-owner-ends-observer");
+        let addr = test_addr(7277);
+        for end in ["withdrawn", "seen dead by another", "seen dead", "session closed"] {
+            for by_full_sync in [false, true] {
+                let what = format!("{end}, full sync {by_full_sync}");
+                let mut config = test_config();
+                config.dead_peer_timeout = Duration::from_millis(50);
+                config.max_peer_failures = 3;
+                let reg = std::sync::Arc::new(GossipRegistry::<()>::new(test_addr(7276), config));
+                for delta in [
+                    news(&old, claimed(&old, name, 300)),
+                    news(&old, withdrawn(&old, name, 500)),
+                    news(&new, claimed(&new, name, 200)),
+                ] {
+                    reg.apply_delta(delta).await.unwrap();
+                }
+                let owner = || read_known_actor(&reg, name).map(|location| location.peer_id);
+                assert_eq!(owner(), Some(new.peer_id()), "{what}");
+                {
+                    let mut state = reg.gossip_state.lock().await;
+                    let mut peer = PeerInfo::local(addr);
+                    peer.node_id = Some(new.peer_id().to_node_id());
+                    peer.failures = 3;
+                    peer.last_failure_time = Some(current_timestamp().saturating_sub(10));
+                    peer.last_failure_instant = Some(Instant::now() - Duration::from_secs(10));
+                    state.peers.insert(addr, peer);
+                    let names = state.peer_to_actors.entry(addr).or_default();
+                    names.insert(name.to_owned());
+                }
+
+                match end {
+                    "withdrawn" => {
+                        let last = news(&new, withdrawn(&new, name, 250));
+                        reg.apply_delta(last).await.unwrap();
+                    }
+                    "seen dead by another" => {
+                        let stamp = claim(&new, name, 200).claim_stamp;
+                        let change = RegistryChange::ActorRemoved {
+                            name: name.to_owned(),
+                            claim_stamp: crate::ActorClaimStamp::unsigned_peer_death(
+                                stamp.owner_node_id,
+                                stamp.wall_time_ns,
+                                stamp.boot_id,
+                                stamp.seq,
+                            ),
+                            removing_node_id: observer.peer_id().to_node_id(),
+                            priority: RegistrationPriority::Normal,
+                        };
+                        reg.apply_delta(news(&observer, change)).await.unwrap();
+                    }
+                    "seen dead" => reg.cleanup_dead_peers().await,
+                    _ => {
+                        let session = reg.note_remote_role(&new.peer_id(), true).expect("session");
+                        reg.release_client_only_session(&new.peer_id(), session)
+                            .await;
+                    }
+                }
+                assert_eq!(owner(), None, "{what}: ended");
+
+                if by_full_sync {
+                    let known = HashMap::from([(name.to_owned(), claim(&old, name, 300))]);
+                    let from = test_addr(7278);
+                    reg.merge_full_sync(HashMap::new(), known, observer.peer_id(), from, 1, 0)
+                        .await;
+                } else {
+                    let relayed = news(&observer, claimed(&old, name, 300));
+                    reg.apply_delta(relayed).await.unwrap();
+                }
+                assert_eq!(owner(), None, "{what}: the withdrawn claim lives again");
+
+                let time = if end == "withdrawn" { 260 } else { 200 };
+                let again = news(&new, claimed(&new, name, time));
+                reg.apply_delta(again).await.unwrap();
+                assert_eq!(owner(), Some(new.peer_id()), "{what}: found again");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn merge_full_sync_respects_actor_tombstones() {
         let reg = GossipRegistry::<()>::new(test_addr(7053), test_config());
