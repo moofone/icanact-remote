@@ -9449,7 +9449,14 @@ impl<T: 'static> GossipRegistry<T> {
                         let existing_tombstone = self
                             .actor_state
                             .removed_actors
-                            .read_sync(name.as_str(), |_, tombstone| tombstone.clone());
+                            .read_sync(name.as_str(), |_, tombstone| tombstone.clone())
+                            // The removal of another owner's claim says nothing about how
+                            // the live one ends.
+                            .filter(|tombstone| {
+                                owner_node_id.is_none()
+                                    || tombstone.owner_node_id.is_none()
+                                    || tombstone.owner_node_id == owner_node_id
+                            });
                         let existing_kind =
                             existing_tombstone.as_ref().map(|tombstone| tombstone.kind);
                         let existing_owner_node_id = existing_tombstone
@@ -10875,13 +10882,21 @@ impl<T: 'static> GossipRegistry<T> {
                 )
             {
                 clear_tombstone = true;
-            } else {
+            } else if location.peer_id != *sender_peer_id
+                || tombstone
+                    .owner_node_id
+                    .is_none_or(|owner| owner == location.node_id)
+            {
                 debug!(
                     actor_name = %name,
                     "skipping remote actor update - actor tombstone is newer or equal"
                 );
                 return None;
             }
+            // Otherwise the removal is about another owner and says nothing about this
+            // claim. Only the claim's owner itself is believed here: a relay may repeat
+            // one that was withdrawn since. The tombstone stays, so that the other
+            // owner's removed claim, which can be newer than this one, does not return.
         }
 
         let is_update = self
@@ -30020,8 +30035,15 @@ mod tests {
         }
         assert!(read_known_actor(&reg, name).is_none(), "by a delta");
         let known = HashMap::from([(name.to_owned(), claim(&first, name, 100))]);
-        reg.merge_full_sync(HashMap::new(), known, relay.peer_id(), test_addr(7274), 1, 0)
-            .await;
+        reg.merge_full_sync(
+            HashMap::new(),
+            known,
+            relay.peer_id(),
+            test_addr(7274),
+            1,
+            0,
+        )
+        .await;
         assert!(read_known_actor(&reg, name).is_none(), "by a full sync");
     }
 
